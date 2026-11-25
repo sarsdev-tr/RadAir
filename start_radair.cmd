@@ -17,6 +17,6 @@ if exist "radair.exe" (
     start "RadAir" "radair.exe" %*
     exit /b 0
 )
-echo RadAir binary not found. Build it first with: cargo build --release -p wifi-studio --bin radair
+echo RadAir binary not found. Build it first with: cargo build --release -p radair --bin radair
 pause
 exit /b 1

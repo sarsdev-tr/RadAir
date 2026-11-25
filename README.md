@@ -33,7 +33,7 @@ You can test the desktop UI and CLI without a wireless adapter using the built-i
 
 ```bash
 cargo test --workspace
-cargo build --release -p wifi-studio
+cargo build --release -p radair
 
 # Launch the GUI with the built-in sample capture
 ./start_radair.sh --sample        # Linux / macOS
@@ -73,7 +73,7 @@ RadAir is split into four Rust crates with no external cryptography crates:
 | [`crates/wifi-oui`](crates/wifi-oui) | Embedded IEEE MA-L OUI database (`assets/oui_compact.bin`, 32,500+ OUIs with TSV runtime overrides) and `0xDD` Vendor-IE signature definitions (`assets/vendor_ies.toml`). |
 | [`crates/wifi-core`](crates/wifi-core) | Radiotap and 802.11 frame parser (`11k/11v/11r/11w` actions, TSF, 6 GHz Multiple BSSID `0x47`, hidden SSID de-cloaking), microsecond PHY airtime math (`11b/a/g/n/ac/ax/be`), pure-Rust CCMP-128/GCMP-128/GCMP-256 and SHA-1/SHA-256 KDF decryption, 1-second time buckets, 10-nibble Physical AP grouping, station forensics, What-If simulator, 16 RF/WIDS rules, Filter DSL v2, trace diffing, and synthetic `.pcapng` generation. |
 | [`crates/wifi-capture`](crates/wifi-capture) | Streaming `.pcap`/`.pcapng` reader and exporter, `>250k` packet disk spill (`PcapNgSpillWriter`), rotating ring-buffer writer (`PcapNgRingWriter`), Linux `iw`/`libpcap`/`pkexec` capture manager, Windows `wlanapi.dll`/`wpcap.dll` bridge, macOS `networksetup`/BPF backend, and remote sensor streaming (`ssh://`, `tcp://`, `fifo://`). |
-| [`crates/wifi-studio`](crates/wifi-studio) | `eframe`/`egui` desktop UI (five views, timeline scrubber, right context inspector, `config.toml` persistence, WPA keyring modal, remote sensor modal, report exports) and the headless CLI commands (`analyze`, `diff`, `frames`, `qbss`, `timeline`, `unexplained`, `whatif`, `validate`, `vendor-ie`, `capture`, `capture-multi`, `merge`, `bench-gen`, `sensor`, `trend`). |
+| [`crates/radair`](crates/radair) | `eframe`/`egui` desktop UI (five views, timeline scrubber, right context inspector, `config.toml` persistence, WPA keyring modal, remote sensor modal, report exports) and the headless CLI commands (`analyze`, `diff`, `frames`, `qbss`, `timeline`, `unexplained`, `whatif`, `validate`, `vendor-ie`, `capture`, `capture-multi`, `merge`, `bench-gen`, `sensor`, `trend`). |
 
 ## Views and features
 
@@ -136,7 +136,7 @@ radair capture-multi --spec wlan1:ch6 --spec wlan2:ch36 --duration 60 --out merg
 radair merge wlan1.pcapng wlan2.pcapng --out merged.pcapng --format md
 
 # GUI-free sensor binary and daily/weekly trend reports
-cargo build --release -p wifi-studio --no-default-features --bin radair-sensor
+cargo build --release -p radair --no-default-features --bin radair-sensor
 radair-sensor sensor --iface wlan1 --hop 5g --interval 60 --out /var/lib/radair-sensor
 radair-sensor trend /var/lib/radair-sensor --period daily --format md
 ```
@@ -161,7 +161,7 @@ Validation and release documentation:
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo build --release -p wifi-studio
+cargo build --release -p radair
 ```
 
 ## License

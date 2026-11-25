@@ -1,5 +1,5 @@
 [package]
-name = "wifi-studio"
+name = "radair"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

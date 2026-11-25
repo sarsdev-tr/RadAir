@@ -40,7 +40,7 @@ fn assert_or_update_golden(name: &str, actual: &str) {
     }
     let expected = std::fs::read_to_string(&path).unwrap_or_else(|e| {
         panic!(
-            "Missing golden baseline '{}' ({e}); run UPDATE_GOLDEN=1 cargo test -p wifi-studio --test golden_cli",
+            "Missing golden baseline '{}' ({e}); run UPDATE_GOLDEN=1 cargo test -p radair --test golden_cli",
             path.display()
         )
     });

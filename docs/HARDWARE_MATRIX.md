@@ -20,14 +20,14 @@ For unattended remote nodes (Raspberry Pi 4/5 or Linux access probes), compile o
 
 ```bash
 # Native host build (no GUI dependencies)
-cargo build --release -p wifi-studio --no-default-features --bin radair-sensor
+cargo build --release -p radair --no-default-features --bin radair-sensor
 
 # Cross-compile for 64-bit Raspberry Pi / ARM64 Linux
 rustup target add aarch64-unknown-linux-gnu
 # Ensure an aarch64 C linker + target libpcap headers are available, e.g.:
 # sudo apt install gcc-aarch64-linux-gnu
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
-  cargo build --release -p wifi-studio --no-default-features --bin radair-sensor \
+  cargo build --release -p radair --no-default-features --bin radair-sensor \
   --target aarch64-unknown-linux-gnu
 ```
 

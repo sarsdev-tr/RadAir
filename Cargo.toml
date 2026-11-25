@@ -4,7 +4,7 @@ members = [
     "crates/wifi-oui",
     "crates/wifi-core",
     "crates/wifi-capture",
-    "crates/wifi-studio",
+    "crates/radair",
 ]
 
 [workspace.package]

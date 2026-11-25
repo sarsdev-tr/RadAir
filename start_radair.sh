@@ -15,6 +15,6 @@ elif [ -x "./RadAir.app/Contents/MacOS/radair" ]; then
     exec "./RadAir.app/Contents/MacOS/radair" "$@"
 else
     echo "RadAir binary (radair) not found."
-    echo "Build it first with: cargo build --release -p wifi-studio --bin radair"
+    echo "Build it first with: cargo build --release -p radair --bin radair"
     exit 1
 fi

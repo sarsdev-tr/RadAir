@@ -25,7 +25,7 @@ All notable changes to RadAir are documented in this file.
 
 ### Changed
 - Added `[profile.release]` (`opt-level = 3`, `lto = "thin"`, `strip = "symbols"`) to reduce release binary sizes (`radair` `14.81 MiB` [`15,524,864 B`], `radair-sensor` `3.09 MiB` [`3,240,064 B`], `radair.exe` `9.49 MiB` [`9,951,744 B`], macOS Universal `8.68 MiB` [`9,100,912 B`]) without compromising runtime throughput or panic unwind RAII monitor-mode restoration.
-- Fixed stale `wifi-studio` binary references to `radair` in `start_radair.sh`, `start_radair.cmd`, `WINDOWS_TEST_PLAN.md`, and `.github/workflows/release.yml`.
+- Standardized package, launcher scripts, and CI workflow references to `radair`.
 
 ### Fixed
 - **`--anonymize-macs` Observation & Diff Text Leakage:** Added `anonymize_macs_in_text` in `wifi-core/src/provenance.rs` and applied it across HTML/Markdown/JSON/CSV audit observation builders (`reports.rs`) and `diff.rs` reports so `--anonymize-macs --keep-oui` leaks zero raw individual MACs anywhere in output text.

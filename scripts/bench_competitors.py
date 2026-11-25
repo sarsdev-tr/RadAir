@@ -37,7 +37,7 @@ def resolve_radair_bin(explicit: str | None) -> str:
         if path and os.path.isfile(path):
             return path
     raise FileNotFoundError(
-        "Could not locate 'radair' binary. Build with: cargo build --release -p wifi-studio --bin radair"
+        "Could not locate 'radair' binary. Build with: cargo build --release -p radair --bin radair"
     )
 
 
