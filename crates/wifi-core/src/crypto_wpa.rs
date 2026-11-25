@@ -304,7 +304,7 @@ pub fn aes128_cmac(key: &[u8; 16], msg: &[u8]) -> [u8; 16] {
     let last_complete = !msg.is_empty() && msg.len().is_multiple_of(16);
 
     let mut x = [0u8; 16];
-    for chunk in msg.chunks_exact(16).take(n - 1) {
+    for chunk in msg.as_chunks::<16>().0.iter().take(n - 1) {
         for (xi, &mi) in x.iter_mut().zip(chunk.iter()) {
             *xi ^= mi;
         }
@@ -426,10 +426,7 @@ pub fn aes_key_wrap(kek: &[u8; 16], plaintext: &[u8]) -> Option<Vec<u8>> {
     }
     let n = plaintext.len() / 8;
     let mut a = [0xA6u8; 8];
-    let mut r: Vec<[u8; 8]> = plaintext
-        .chunks_exact(8)
-        .map(|c| [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
-        .collect();
+    let mut r: Vec<[u8; 8]> = plaintext.as_chunks::<8>().0.to_vec();
 
     for j in 0u64..6 {
         for i in 1..=n {
@@ -462,10 +459,7 @@ pub fn aes_key_unwrap(kek: &[u8; 16], wrapped: &[u8]) -> Option<Vec<u8>> {
         wrapped[0], wrapped[1], wrapped[2], wrapped[3], wrapped[4], wrapped[5], wrapped[6],
         wrapped[7],
     ];
-    let mut r: Vec<[u8; 8]> = wrapped[8..]
-        .chunks_exact(8)
-        .map(|c| [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
-        .collect();
+    let mut r: Vec<[u8; 8]> = wrapped[8..].as_chunks::<8>().0.to_vec();
 
     for j in (0u64..6).rev() {
         for i in (1..=n).rev() {
@@ -749,16 +743,13 @@ impl Sha256Hasher {
                 self.buf_len = 0;
             }
         }
-        for chunk in data.chunks_exact(64) {
-            if let Ok(block) = <[u8; 64]>::try_from(chunk) {
-                self.compress_block(&block);
-            }
+        let (blocks, tail) = data.as_chunks::<64>();
+        for block in blocks {
+            self.compress_block(block);
         }
-        let rem = data.len() % 64;
-        if rem > 0 {
-            let tail = &data[data.len() - rem..];
-            self.buf[..rem].copy_from_slice(tail);
-            self.buf_len = rem;
+        if !tail.is_empty() {
+            self.buf[..tail.len()].copy_from_slice(tail);
+            self.buf_len = tail.len();
         }
     }
 
@@ -1135,7 +1126,7 @@ pub fn parse_hex_bytes(raw: &str) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(cleaned.len() / 2);
-    for pair in cleaned.as_bytes().chunks_exact(2) {
+    for pair in cleaned.as_bytes().as_chunks::<2>().0 {
         let s = std::str::from_utf8(pair).ok()?;
         out.push(u8::from_str_radix(s, 16).ok()?);
     }

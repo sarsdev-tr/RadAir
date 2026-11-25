@@ -206,7 +206,7 @@ Installed package disk size: `radair-sensor` **`3.09 MiB`** vs. `kismet*` **`43.
 3. **Hopper Adjacent-Channel Beacon Bleed:** Fixed via `beacon_advertised_channel()` (`ieee80211.rs`, `node_tree.rs`, `buckets.rs`, `qbss.rs`), eliminating `12 -> 0` false Evil-Twin alerts.
 4. **Graceful `BrokenPipe` (`rc=0`) on Piped Commands:** Fixed in `main.rs`, `sensor_bin.rs`, and `headless.rs`.
 5. **Disk-Full Monitor Cleanup Safety:** Fixed channel drop before `worker.join()` in `offline.rs`.
-6. **Windows `Error 50` & PowerShell 5.1 `.Handle`:** Clean passive capture continuation & exit-code recording in `live.rs` and `scripts/build_test_kit.py`.
+6. **Windows `Error 50` & PowerShell 5.1 `.Handle`:** Clean passive capture continuation & exit-code recording in `live.rs` and the Windows test harness.
 7. **Provenance Markdown SHB Hardware & Interface:** Rendered `pcapng_shb_hardware` and `pcapng_if_name` in `provenance.rs`.
 
 ### Unverified Hardware Items Remaining Out of Scope (Physical Hardware Unavailable)

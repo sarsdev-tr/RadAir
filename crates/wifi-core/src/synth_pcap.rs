@@ -1016,8 +1016,8 @@ pub fn generate_sample_pcapng_bytes() -> Vec<u8> {
 
         fn finish_ipv4_checksum(pkt: &mut [u8]) {
             let mut sum = 0u32;
-            for chunk in pkt[..20].chunks_exact(2) {
-                sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+            for &chunk in pkt[..20].as_chunks::<2>().0 {
+                sum += u32::from(u16::from_be_bytes(chunk));
             }
             while (sum >> 16) != 0 {
                 sum = (sum & 0xFFFF) + (sum >> 16);

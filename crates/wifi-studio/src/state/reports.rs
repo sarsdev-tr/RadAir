@@ -176,7 +176,7 @@ impl RadAirState {
             "bssid,oui,vendor_name,vendor_type,signature_name,category,seen_count,min_len,max_len,has_mutation,mutating_offsets,entropy_bits,ascii_strings"
         )?;
         let mut records: Vec<&VendorIeTimelineRecord> = self.matching_vendor_ie_records();
-        records.sort_by(|a, b| a.key.cmp(&b.key));
+        records.sort_by_key(|a| a.key);
         for rec in records {
             let bssid_s = format_mac_opt(rec.key.bssid, pseudo.as_ref());
             let oui_s = format!(
@@ -217,7 +217,7 @@ impl RadAirState {
     ) -> std::io::Result<()> {
         let pseudo = build_pseudonymizer(opts);
         let mut records: Vec<&VendorIeTimelineRecord> = self.matching_vendor_ie_records();
-        records.sort_by(|a, b| a.key.cmp(&b.key));
+        records.sort_by_key(|a| a.key);
         for rec in records {
             let bssid_s = format_mac_opt(rec.key.bssid, pseudo.as_ref());
             let oui_s = format!(

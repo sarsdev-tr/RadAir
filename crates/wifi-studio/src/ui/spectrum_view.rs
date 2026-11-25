@@ -236,7 +236,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     painter.rect_stroke(
         chart_rect,
         CornerRadius::ZERO,
-        Stroke::new(1.0, ThemeTokens::BORDER_HAIRLINE),
+        Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE),
         StrokeKind::Inside,
     );
 
@@ -267,7 +267,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         let y = dbm_to_y(dbm as f32);
         painter.line_segment(
             [Pos2::new(plot.min.x, y), Pos2::new(plot.max.x, y)],
-            Stroke::new(1.0, ThemeTokens::BORDER_HAIRLINE),
+            Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE),
         );
         painter.text(
             Pos2::new(plot.min.x - 6.0, y),
@@ -284,7 +284,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             let x = freq_to_x(mhz);
             painter.line_segment(
                 [Pos2::new(x, plot.min.y), Pos2::new(x, plot.max.y)],
-                Stroke::new(1.0, ThemeTokens::BORDER_HAIRLINE.gamma_multiply(0.6)),
+                Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE.gamma_multiply(0.6)),
             );
             painter.text(
                 Pos2::new(x, plot.max.y + 4.0),
@@ -360,7 +360,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         painter.add(Shape::convex_polygon(
             pts.clone(),
             base_col.gamma_multiply(fill_alpha),
-            Stroke::new(if is_selected { 2.0 } else { 1.2 }, base_col),
+            Stroke::new(if is_selected { 2.0_f32 } else { 1.2_f32 }, base_col),
         ));
 
         let cx = freq_to_x(center_mhz);
@@ -478,7 +478,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                     };
                     egui::Frame::new()
                         .fill(ThemeTokens::BG_PANEL)
-                        .stroke(Stroke::new(1.0, ThemeTokens::BORDER_HAIRLINE))
+                        .stroke(Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE))
                         .inner_margin(Margin::symmetric(8, 4))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -542,7 +542,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                         );
                         egui::Frame::new()
                             .fill(ThemeTokens::BG_PANEL)
-                            .stroke(Stroke::new(1.0, ThemeTokens::BORDER_HAIRLINE))
+                            .stroke(Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE))
                             .inner_margin(Margin::symmetric(8, 4))
                             .show(ui, |ui| {
                                 ui.horizontal_wrapped(|ui| {
@@ -637,7 +637,7 @@ fn show_rssi_sparkline(ui: &mut Ui, state: &RadAirState) {
     painter.rect_stroke(
         rect,
         CornerRadius::ZERO,
-        Stroke::new(1.0, ThemeTokens::BORDER_HAIRLINE),
+        Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE),
         StrokeKind::Inside,
     );
 
@@ -669,7 +669,7 @@ fn show_rssi_sparkline(ui: &mut Ui, state: &RadAirState) {
     for win in points.windows(2) {
         painter.line_segment(
             [win[0], win[1]],
-            Stroke::new(1.5, ThemeTokens::ACCENT_PRIMARY),
+            Stroke::new(1.5_f32, ThemeTokens::ACCENT_PRIMARY),
         );
     }
     if let (Some(&(_, first_r, _)), Some(&(_, last_r, _))) = (samples.first(), samples.last()) {
