@@ -32,9 +32,10 @@ fn run_radair(args: &[&str]) -> String {
 
 fn assert_or_update_golden(name: &str, actual: &str) {
     let path = golden_dir().join(name);
+    let actual_norm = actual.replace("\r\n", "\n");
     if std::env::var_os("UPDATE_GOLDEN").is_some() {
         std::fs::create_dir_all(golden_dir()).expect("create tests/golden");
-        std::fs::write(&path, actual).expect("write golden baseline");
+        std::fs::write(&path, &actual_norm).expect("write golden baseline");
         return;
     }
     let expected = std::fs::read_to_string(&path).unwrap_or_else(|e| {
@@ -43,7 +44,8 @@ fn assert_or_update_golden(name: &str, actual: &str) {
             path.display()
         )
     });
-    assert_eq!(actual, expected, "golden mismatch for {name}");
+    let expected_norm = expected.replace("\r\n", "\n");
+    assert_eq!(actual_norm, expected_norm, "golden mismatch for {name}");
 }
 
 #[test]
@@ -110,5 +112,7 @@ fn golden_deterministic_analyze_frames_qbss_and_validate() {
     ]);
     let _ = std::fs::remove_file(&scen_path);
     assert_eq!(v1, v2, "validate JSON must be byte-identical across runs");
-    assert_or_update_golden("sample_validate.json", &v1);
+    let scen_json = scen_str.replace('\\', "\\\\").replace('"', "\\\"");
+    let v1_norm = v1.replace(&scen_json, "/tmp/radair_golden_whatif_scenario.json");
+    assert_or_update_golden("sample_validate.json", &v1_norm);
 }

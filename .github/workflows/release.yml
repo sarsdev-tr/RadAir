@@ -112,7 +112,7 @@ jobs:
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
           cargo build --locked --release -p wifi-studio --bin radair
-          New-Item -ItemType Directory -Force -Path dist/windows/assets | Out-Null
+          New-Item -ItemType Directory -Force -Path dist/windows/stage/assets | Out-Null
           Copy-Item target/release/radair.exe dist/windows/RadAir.exe
           if ($env:WINDOWS_CERT_PFX_B64) {
             $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
@@ -134,10 +134,12 @@ jobs:
           } else {
             Write-Host "Info: WINDOWS_CERT_PFX_B64 not set; skipping Authenticode signing (SLSA build provenance + SHA256SUMS still generated)."
           }
-          Copy-Item README.md dist/windows/README.md
-          Copy-Item start_radair.cmd dist/windows/start_radair.cmd
-          Copy-Item assets/sample_capture.pcapng dist/windows/assets/sample_capture.pcapng
-          Compress-Archive -Path dist/windows/* -DestinationPath dist/windows/radair-windows-x86_64.zip -Force
+          Copy-Item dist/windows/RadAir.exe dist/windows/stage/RadAir.exe
+          Copy-Item README.md dist/windows/stage/README.md
+          Copy-Item start_radair.cmd dist/windows/stage/start_radair.cmd
+          Copy-Item assets/sample_capture.pcapng dist/windows/stage/assets/sample_capture.pcapng
+          Compress-Archive -Path dist/windows/stage/* -DestinationPath dist/windows/radair-windows-x86_64.zip -Force
+          Remove-Item -Recurse -Force dist/windows/stage
           $sums = Get-FileHash dist/windows/RadAir.exe, dist/windows/radair-windows-x86_64.zip -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)" }
           [System.IO.File]::WriteAllText(
@@ -151,7 +153,7 @@ jobs:
         run: |
           cargo build --locked --release -p wifi-studio --bin radair
           cargo build --locked --release -p wifi-studio --no-default-features --bin radair-sensor
-          cargo bundle --locked --release -p wifi-studio --bin radair --format deb
+          (cd crates/wifi-studio && CARGO_BUNDLE_SKIP_BUILD=1 cargo bundle --release -p wifi-studio --format deb)
           mkdir -p dist/linux/bundle/assets
           cp target/release/radair dist/linux/bundle/radair
           cp target/release/radair-sensor dist/linux/bundle/radair-sensor
@@ -177,7 +179,7 @@ jobs:
         run: |
           cargo build --locked --release -p wifi-studio --bin radair --target aarch64-apple-darwin
           cargo build --locked --release -p wifi-studio --bin radair --target x86_64-apple-darwin
-          cargo bundle --locked --release -p wifi-studio --bin radair --target aarch64-apple-darwin --format osx
+          (cd crates/wifi-studio && CARGO_BUNDLE_SKIP_BUILD=1 cargo bundle --release -p wifi-studio --target aarch64-apple-darwin --format osx)
           APP_BUNDLE="target/aarch64-apple-darwin/release/bundle/osx/RadAir.app"
           EXEC_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_BUNDLE/Contents/Info.plist")"
           APP_BIN="$APP_BUNDLE/Contents/MacOS/$EXEC_NAME"
