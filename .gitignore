@@ -1,0 +1,33 @@
+# Rust build outputs & local artifacts
+/target/
+dist/
+release/
+artifacts/
+*.rs.bk
+
+# Python bytecode caches
+__pycache__/
+*.py[cod]
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp
+*.log
+
+# Local wireless capture dumps & Kismet/dwell sidecars
+*.pcap
+*.pcapng
+!assets/sample_capture.pcapng
+*.cap
+*.dwell.csv
+*.kismet
+*.kismet-journal
+
+# Signing keys & certificates (never commit secrets)
+*.pfx
+*.p12
+*.key
+*.pem
+*.asc

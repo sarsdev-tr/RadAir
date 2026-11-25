@@ -1,0 +1,28 @@
+# radair_provenance: version=0.1.0 git_commit=untracked policy=frames-stream deterministic=true anonymized_macs=false keep_oui=false
+# radair_input: source=--sample bytes=4476216 sha256=77c106b443702abe76eb8a0198aa0dba6ed17ee3af7ae2be27b0c8fbb772f938
+# radair_params: filter=None args=frames --sample
+frame_no,parse_ok,ts_us,rel_ts_us,band,channel,freq_mhz,phy,rate_kbps,mcs,nss,bw_mhz,gi_ns,on_air_bytes,airtime_us,preamble_us,payload_us,ampdu_ref,ampdu_subframe,rate_estimated,retry,bad_fcs,kind,subtype,seq,qos_tid,transmitter,receiver,bssid,rssi_dbm
+1,true,0,0,5 GHz,36,5180,11a,6000,,1,20,800,276,392,20,372,,false,false,false,false,Mgmt,Beacon,0,,AA:BB:CC:DD:EE:01,FF:FF:FF:FF:FF:FF,AA:BB:CC:DD:EE:01,-48
+2,true,12000,12000,5 GHz,36,5180,11a,6000,,1,20,800,253,364,20,344,,false,false,false,false,Mgmt,Beacon,1,,AA:BB:CC:DD:EE:02,FF:FF:FF:FF:FF:FF,AA:BB:CC:DD:EE:02,-48
+3,true,24000,24000,5 GHz,36,5180,11a,6000,,1,20,800,231,332,20,312,,false,false,false,false,Mgmt,Beacon,2,,AA:BB:CC:DD:EE:03,FF:FF:FF:FF:FF:FF,AA:BB:CC:DD:EE:03,-48
+4,true,20000,20000,5 GHz,36,5180,11a,6000,,1,20,800,1450,1960,20,1940,,false,false,true,false,Data,QoS Data,0,0,AA:BB:CC:DD:EE:01,BC:D0:74:10:20:30,AA:BB:CC:DD:EE:01,-48
+5,true,23400,23400,5 GHz,36,5180,11a,6000,,1,20,800,1450,1960,20,1940,,false,false,false,false,Data,QoS Data,1,0,AA:BB:CC:DD:EE:01,BC:D0:74:10:20:30,AA:BB:CC:DD:EE:01,-48
+6,true,26800,26800,5 GHz,36,5180,11a,6000,,1,20,800,1450,1960,20,1940,,false,false,false,false,Data,QoS Data,2,0,AA:BB:CC:DD:EE:01,BC:D0:74:10:20:30,AA:BB:CC:DD:EE:01,-48
+7,true,30200,30200,5 GHz,36,5180,11a,6000,,1,20,800,1450,1960,20,1940,,false,false,false,false,Data,QoS Data,3,0,AA:BB:CC:DD:EE:01,BC:D0:74:10:20:30,AA:BB:CC:DD:EE:01,-48
+8,true,33600,33600,5 GHz,36,5180,11a,6000,,1,20,800,1450,1960,20,1940,,false,false,false,false,Data,QoS Data,4,0,AA:BB:CC:DD:EE:01,BC:D0:74:10:20:30,AA:BB:CC:DD:EE:01,-48
+9,true,37000,37000,5 GHz,36,5180,11a,6000,,1,20,800,1450,1960,20,1940,,false,false,false,false,Data,QoS Data,5,0,AA:BB:CC:DD:EE:01,BC:D0:74:10:20:30,AA:BB:CC:DD:EE:01,-48
+10,true,40400,40400,5 GHz,36,5180,11a,6000,,1,20,800,1450,1960,20,1940,,false,false,false,false,Data,QoS Data,6,0,AA:BB:CC:DD:EE:01,BC:D0:74:10:20:30,AA:BB:CC:DD:EE:01,-48
+11,true,43800,43800,5 GHz,36,5180,11a,6000,,1,20,800,1450,1960,20,1940,,false,false,false,false,Data,QoS Data,7,0,AA:BB:CC:DD:EE:01,BC:D0:74:10:20:30,AA:BB:CC:DD:EE:01,-48
+12,true,47200,47200,5 GHz,36,5180,11a,6000,,1,20,800,1450,1960,20,1940,,false,false,false,false,Data,QoS Data,8,0,AA:BB:CC:DD:EE:01,BC:D0:74:10:20:30,AA:BB:CC:DD:EE:01,-48
+13,true,50600,50600,5 GHz,36,5180,11a,6000,,1,20,800,1450,1960,20,1940,,false,false,false,false,Data,QoS Data,9,0,AA:BB:CC:DD:EE:01,BC:D0:74:10:20:30,AA:BB:CC:DD:EE:01,-48
+14,true,54000,54000,5 GHz,36,5180,11a,6000,,1,20,800,1450,1960,20,1940,,false,false,false,false,Data,QoS Data,10,0,AA:BB:CC:DD:EE:01,BC:D0:74:10:20:30,AA:BB:CC:DD:EE:01,-48
+15,true,57400,57400,5 GHz,36,5180,11a,6000,,1,20,800,1450,1960,20,1940,,false,false,false,false,Data,QoS Data,11,0,AA:BB:CC:DD:EE:01,BC:D0:74:10:20:30,AA:BB:CC:DD:EE:01,-48
+16,true,60800,60800,5 GHz,36,5180,11a,6000,,1,20,800,1450,1960,20,1940,,false,false,false,false,Data,QoS Data,12,0,AA:BB:CC:DD:EE:01,BC:D0:74:10:20:30,AA:BB:CC:DD:EE:01,-48
+17,true,64200,64200,5 GHz,36,5180,11a,6000,,1,20,800,1450,1960,20,1940,,false,false,false,false,Data,QoS Data,13,0,AA:BB:CC:DD:EE:01,BC:D0:74:10:20:30,AA:BB:CC:DD:EE:01,-48
+18,true,67600,67600,5 GHz,36,5180,11a,6000,,1,20,800,1450,1960,20,1940,,false,false,false,false,Data,QoS Data,14,0,AA:BB:CC:DD:EE:01,BC:D0:74:10:20:30,AA:BB:CC:DD:EE:01,-48
+19,true,71000,71000,5 GHz,36,5180,11a,6000,,1,20,800,1450,1960,20,1940,,false,false,false,false,Data,QoS Data,15,0,AA:BB:CC:DD:EE:01,BC:D0:74:10:20:30,AA:BB:CC:DD:EE:01,-48
+20,true,74400,74400,5 GHz,36,5180,11a,6000,,1,20,800,1450,1960,20,1940,,false,false,false,false,Data,QoS Data,16,0,AA:BB:CC:DD:EE:01,BC:D0:74:10:20:30,AA:BB:CC:DD:EE:01,-48
+21,true,77800,77800,5 GHz,36,5180,11a,6000,,1,20,800,1450,1960,20,1940,,false,false,false,false,Data,QoS Data,17,0,AA:BB:CC:DD:EE:01,BC:D0:74:10:20:30,AA:BB:CC:DD:EE:01,-48
+22,true,81200,81200,5 GHz,36,5180,11a,6000,,1,20,800,1450,1960,20,1940,,false,false,false,false,Data,QoS Data,18,0,AA:BB:CC:DD:EE:01,BC:D0:74:10:20:30,AA:BB:CC:DD:EE:01,-48
+23,true,84600,84600,5 GHz,36,5180,11a,6000,,1,20,800,1450,1960,20,1940,,false,false,false,false,Data,QoS Data,19,0,AA:BB:CC:DD:EE:01,BC:D0:74:10:20:30,AA:BB:CC:DD:EE:01,-48
+24,true,88000,88000,5 GHz,36,5180,11a,6000,,1,20,800,1450,1960,20,1940,,false,false,false,false,Data,QoS Data,20,0,AA:BB:CC:DD:EE:01,BC:D0:74:10:20:30,AA:BB:CC:DD:EE:01,-48

@@ -1,0 +1,340 @@
+name: Release & Validation
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate:
+    name: Validate (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install Linux GUI & libpcap dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libpcap-dev \
+            libgtk-3-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libssl-dev
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --locked --workspace
+
+  bundle:
+    name: Package (${{ matrix.platform }})
+    needs: validate
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x86_64
+            runner: windows-latest
+            artifact_name: radair-windows-x86_64
+          - platform: linux-x86_64
+            runner: ubuntu-latest
+            artifact_name: radair-linux-x86_64
+          - platform: macos-universal
+            runner: macos-latest
+            artifact_name: radair-macos-universal
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Add macOS Universal targets
+        if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Install Linux dependencies and cargo-bundle
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libpcap-dev \
+            libgtk-3-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libssl-dev
+          cargo install cargo-bundle --locked
+
+      - name: Install cargo-bundle on macOS
+        if: runner.os == 'macOS'
+        run: cargo install cargo-bundle --locked
+
+      - name: Build Windows standalone binary, sign (if secret set) & archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_B64: ${{ secrets.WINDOWS_CERT_PFX_B64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          cargo build --locked --release -p wifi-studio --bin radair
+          New-Item -ItemType Directory -Force -Path dist/windows/assets | Out-Null
+          Copy-Item target/release/radair.exe dist/windows/RadAir.exe
+          if ($env:WINDOWS_CERT_PFX_B64) {
+            $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) {
+              throw "signtool.exe not found on windows-latest runner"
+            }
+            $pfxPath = Join-Path $env:RUNNER_TEMP "radair-codesign.pfx"
+            try {
+              [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_B64))
+              & $signtool sign /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /fd sha256 /tr http://timestamp.digicert.com /td sha256 dist/windows/RadAir.exe
+              if ($LASTEXITCODE -ne 0) { throw "signtool sign failed with $LASTEXITCODE" }
+              & $signtool verify /pa dist/windows/RadAir.exe
+              if ($LASTEXITCODE -ne 0) { throw "signtool verify failed with $LASTEXITCODE" }
+              Write-Host "Signed dist/windows/RadAir.exe with Authenticode certificate."
+            } finally {
+              Remove-Item -Force -ErrorAction SilentlyContinue $pfxPath
+            }
+          } else {
+            Write-Host "Info: WINDOWS_CERT_PFX_B64 not set; skipping Authenticode signing (SLSA build provenance + SHA256SUMS still generated)."
+          }
+          Copy-Item README.md dist/windows/README.md
+          Copy-Item start_radair.cmd dist/windows/start_radair.cmd
+          Copy-Item assets/sample_capture.pcapng dist/windows/assets/sample_capture.pcapng
+          Compress-Archive -Path dist/windows/* -DestinationPath dist/windows/radair-windows-x86_64.zip -Force
+          $sums = Get-FileHash dist/windows/RadAir.exe, dist/windows/radair-windows-x86_64.zip -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)" }
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Resolve-Path "dist/windows").Path "SHA256SUMS.txt"),
+            ($sums -join "`n") + "`n",
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+      - name: Build Linux .deb & portable tarball
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked --release -p wifi-studio --bin radair
+          cargo build --locked --release -p wifi-studio --no-default-features --bin radair-sensor
+          cargo bundle --locked --release -p wifi-studio --bin radair --format deb
+          mkdir -p dist/linux/bundle/assets
+          cp target/release/radair dist/linux/bundle/radair
+          cp target/release/radair-sensor dist/linux/bundle/radair-sensor
+          cp packaging/radair-sensor.service dist/linux/bundle/radair-sensor.service
+          cp README.md dist/linux/bundle/README.md
+          cp start_radair.sh dist/linux/bundle/start_radair.sh
+          chmod +x dist/linux/bundle/start_radair.sh
+          cp assets/sample_capture.pcapng dist/linux/bundle/assets/sample_capture.pcapng
+          cp target/release/bundle/deb/*.deb dist/linux/
+          tar -czf dist/linux/radair-linux-x86_64.tar.gz -C dist/linux/bundle .
+          rm -rf dist/linux/bundle
+          (cd dist/linux && sha256sum *.deb radair-linux-x86_64.tar.gz > SHA256SUMS.txt)
+
+      - name: Build macOS Universal .app, sign/notarize (if secrets set) & .dmg bundle
+        if: runner.os == 'macOS'
+        env:
+          MACOS_CERT_P12_B64: ${{ secrets.MACOS_CERT_P12_B64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          cargo build --locked --release -p wifi-studio --bin radair --target aarch64-apple-darwin
+          cargo build --locked --release -p wifi-studio --bin radair --target x86_64-apple-darwin
+          cargo bundle --locked --release -p wifi-studio --bin radair --target aarch64-apple-darwin --format osx
+          APP_BUNDLE="target/aarch64-apple-darwin/release/bundle/osx/RadAir.app"
+          EXEC_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_BUNDLE/Contents/Info.plist")"
+          APP_BIN="$APP_BUNDLE/Contents/MacOS/$EXEC_NAME"
+          if [ -z "$EXEC_NAME" ] || [ ! -f "$APP_BIN" ]; then
+            echo "Error: Bundle executable not found at '$APP_BIN'" >&2
+            exit 1
+          fi
+          lipo -create \
+            target/aarch64-apple-darwin/release/radair \
+            target/x86_64-apple-darwin/release/radair \
+            -output "$APP_BIN"
+          lipo -info "$APP_BIN"
+          rm -rf dist/macos
+          mkdir -p dist/macos/dmg
+          cp -Rp "$APP_BUNDLE" dist/macos/dmg/
+          cp assets/sample_capture.pcapng dist/macos/dmg/sample_capture.pcapng
+          find dist/macos/dmg/RadAir.app -name '.DS_Store' -delete
+          NOTARIZE_ENABLED=0
+          if [ -n "$MACOS_CERT_P12_B64" ]; then
+            KEYCHAIN_PATH="$RUNNER_TEMP/radair-signing.keychain-db"
+            KEYCHAIN_PASS="$(openssl rand -hex 24)"
+            P12_PATH="$RUNNER_TEMP/radair-devid.p12"
+            cleanup_macos_keychain() {
+              rm -f "$P12_PATH" "$RUNNER_TEMP/radair-notarize.zip"
+              security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
+            }
+            trap cleanup_macos_keychain EXIT
+            printf '%s' "$MACOS_CERT_P12_B64" | base64 --decode > "$P12_PATH"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$P12_PATH" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            SIGN_ID="${MACOS_SIGN_IDENTITY:-$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n1)}"
+            if [ -z "$SIGN_ID" ]; then
+              echo "Error: Developer ID Application identity not found in MACOS_CERT_P12_B64" >&2
+              exit 1
+            fi
+            codesign --force --deep --options runtime --timestamp --keychain "$KEYCHAIN_PATH" --sign "$SIGN_ID" dist/macos/dmg/RadAir.app
+            NOTARIZE_ENABLED=1
+          else
+            echo "Info: MACOS_CERT_P12_B64 not set; using ad-hoc codesign - (SLSA build provenance + SHA256SUMS still generated)."
+            codesign --force --deep --sign - dist/macos/dmg/RadAir.app
+          fi
+          codesign --verify --deep --strict --verbose=2 dist/macos/dmg/RadAir.app
+          if [ "$NOTARIZE_ENABLED" -eq 1 ] && [ -n "$APPLE_ID" ] && [ -n "$APPLE_TEAM_ID" ] && [ -n "$APPLE_APP_PASSWORD" ]; then
+            ditto -c -k --keepParent dist/macos/dmg/RadAir.app "$RUNNER_TEMP/radair-notarize.zip"
+            xcrun notarytool submit "$RUNNER_TEMP/radair-notarize.zip" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
+            xcrun stapler staple dist/macos/dmg/RadAir.app
+          fi
+          ln -s /Applications dist/macos/dmg/Applications
+          hdiutil create -volname "RadAir" -srcfolder dist/macos/dmg -ov -format UDZO dist/macos/RadAir-macos-universal.dmg
+          rm -rf dist/macos/dmg
+          if [ "$NOTARIZE_ENABLED" -eq 1 ] && [ -n "$APPLE_ID" ] && [ -n "$APPLE_TEAM_ID" ] && [ -n "$APPLE_APP_PASSWORD" ]; then
+            codesign --force --timestamp --keychain "$KEYCHAIN_PATH" --sign "$SIGN_ID" dist/macos/RadAir-macos-universal.dmg
+            xcrun notarytool submit dist/macos/RadAir-macos-universal.dmg --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
+            xcrun stapler staple dist/macos/RadAir-macos-universal.dmg
+          fi
+          (cd dist/macos && shasum -a 256 RadAir-macos-universal.dmg > SHA256SUMS.txt)
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: dist/
+
+  release:
+    name: Publish GitHub Release
+    needs: bundle
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Stage release assets and generate SHA256SUMS.txt
+        run: |
+          rm -rf release && mkdir -p release
+          cp artifacts/radair-windows-x86_64/windows/RadAir.exe release/
+          cp artifacts/radair-windows-x86_64/windows/radair-windows-x86_64.zip release/
+          cp artifacts/radair-linux-x86_64/linux/*.deb release/
+          cp artifacts/radair-linux-x86_64/linux/radair-linux-x86_64.tar.gz release/
+          cp artifacts/radair-macos-universal/macos/RadAir-macos-universal.dmg release/
+          cp docs/TEST_REPORT.md release/TEST_REPORT.md
+          (cd release && sha256sum * > SHA256SUMS.txt)
+
+      - name: Sign SHA256SUMS.txt with GPG (if secret configured)
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          if [ -n "$GPG_PRIVATE_KEY" ]; then
+            printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
+            KEY_FPR="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')"
+            if [ -z "$KEY_FPR" ]; then
+              echo "Error: Failed to resolve imported GPG key fingerprint" >&2
+              exit 1
+            fi
+            if [ -n "$GPG_PASSPHRASE" ]; then
+              printf '%s' "$GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --local-user "$KEY_FPR" --armor --detach-sign --output release/SHA256SUMS.txt.asc release/SHA256SUMS.txt
+            else
+              gpg --batch --yes --local-user "$KEY_FPR" --armor --detach-sign --output release/SHA256SUMS.txt.asc release/SHA256SUMS.txt
+            fi
+            gpg --verify release/SHA256SUMS.txt.asc release/SHA256SUMS.txt
+          else
+            echo "Info: GPG_PRIVATE_KEY not set; skipping detached GPG signature (SLSA provenance attestation enabled)."
+          fi
+
+      - name: Attest Build Provenance (SLSA / Sigstore)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release/RadAir.exe
+            release/radair-windows-x86_64.zip
+            release/*.deb
+            release/radair-linux-x86_64.tar.gz
+            release/RadAir-macos-universal.dmg
+            release/TEST_REPORT.md
+            release/SHA256SUMS.txt
+
+      - name: Prepare release notes body
+        run: |
+          TAG_NOTES="docs/RELEASE_NOTES_${GITHUB_REF_NAME}.md"
+          if [ -f "$TAG_NOTES" ]; then
+            cp "$TAG_NOTES" release_notes.md
+            echo "HAS_RELEASE_NOTES=true" >> "$GITHUB_ENV"
+          else
+            echo "HAS_RELEASE_NOTES=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Publish Release (with custom release notes)
+        if: env.HAS_RELEASE_NOTES == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          body_path: release_notes.md
+          generate_release_notes: true
+          files: |
+            release/*
+
+      - name: Publish Release (auto-generated notes fallback)
+        if: env.HAS_RELEASE_NOTES != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          files: |
+            release/*

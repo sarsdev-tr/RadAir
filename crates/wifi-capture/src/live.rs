@@ -1,0 +1,2063 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Dynamic `libloading`-backed `wpcap.dll` / `libpcap` live 802.11 capture loop.
+//!
+//! Avoids compile-time dependency on Npcap Developer SDK `.lib` files on Windows
+//! while seamlessly binding `wpcap.dll` when Npcap Runtime is installed.
+
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+#[cfg(target_os = "linux")]
+use std::io::BufReader;
+use std::io::{BufWriter, Read, Write};
+use std::ptr::null;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crossbeam_channel::Sender;
+#[cfg(not(windows))]
+use libloading::Library;
+#[cfg(windows)]
+use libloading::{
+    Library,
+    os::windows::{
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, Library as WinLibrary,
+    },
+};
+
+#[cfg(any(target_os = "linux", test))]
+use crate::CaptureProgress;
+use crate::{
+    ActionableCaptureError, CaptureEvent, CaptureMode, set_adapter_channel,
+    set_adapter_channel_with_width, set_adapter_monitor_mode,
+};
+
+/// Monitor-mode channel bandwidth for wide 802.11n/ac/ax/be captures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelWidth {
+    Ht20,
+    Ht40Plus,
+    Ht40Minus,
+    Width80,
+    Width160,
+}
+
+impl ChannelWidth {
+    pub fn mhz(self) -> u16 {
+        match self {
+            Self::Ht20 => 20,
+            Self::Ht40Plus | Self::Ht40Minus => 40,
+            Self::Width80 => 80,
+            Self::Width160 => 160,
+        }
+    }
+
+    pub fn iw_token(self) -> &'static str {
+        match self {
+            Self::Ht20 => "HT20",
+            Self::Ht40Plus => "HT40+",
+            Self::Ht40Minus => "HT40-",
+            Self::Width80 => "80MHz",
+            Self::Width160 => "160MHz",
+        }
+    }
+
+    pub fn from_token(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "20" | "ht20" | "20mhz" => Some(Self::Ht20),
+            "40+" | "ht40+" => Some(Self::Ht40Plus),
+            "40-" | "ht40-" => Some(Self::Ht40Minus),
+            "80" | "80mhz" | "vht80" => Some(Self::Width80),
+            "160" | "160mhz" | "he160" => Some(Self::Width160),
+            _ => None,
+        }
+    }
+}
+
+/// Channel control mode during live capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveChannelPlan {
+    /// Automatically hops across 2.4 GHz, 5 GHz (+DFS), and 6 GHz PSC channels every 250 ms.
+    Hopper,
+    /// Hops across 2.4 GHz channels only.
+    Hopper24Ghz,
+    /// Hops across 5 GHz (UNII-1/2/3 + DFS) channels only.
+    Hopper5Ghz,
+    /// Hops across 6 GHz Preferred Scanning Channels (PSC, MHz).
+    Hopper6Ghz,
+    /// Locks capture to a specific IEEE 802.11 channel number (or 6 GHz MHz) at default 20 MHz.
+    Fixed(u32),
+    /// Locks capture to a specific channel/MHz with explicit wide bandwidth (`40/80/160 MHz`).
+    FixedWithWidth(u32, ChannelWidth),
+}
+
+impl LiveChannelPlan {
+    pub fn is_hopper(self) -> bool {
+        matches!(
+            self,
+            Self::Hopper | Self::Hopper24Ghz | Self::Hopper5Ghz | Self::Hopper6Ghz
+        )
+    }
+
+    pub fn hopper_channels(self) -> &'static [u32] {
+        match self {
+            Self::Hopper => &HOP_CHANNELS,
+            Self::Hopper24Ghz => &HOP_CHANNELS_24G,
+            Self::Hopper5Ghz => &HOP_CHANNELS_5G,
+            Self::Hopper6Ghz => &HOP_CHANNELS_6G,
+            Self::Fixed(_) | Self::FixedWithWidth(_, _) => &HOP_CHANNELS,
+        }
+    }
+
+    /// Serializes the channel plan for `--capture-worker` subprocess arguments.
+    pub fn to_cli_arg(self) -> String {
+        match self {
+            LiveChannelPlan::Hopper => "hopper".to_owned(),
+            LiveChannelPlan::Hopper24Ghz => "hopper:2.4".to_owned(),
+            LiveChannelPlan::Hopper5Ghz => "hopper:5".to_owned(),
+            LiveChannelPlan::Hopper6Ghz => "hopper:6".to_owned(),
+            LiveChannelPlan::Fixed(ch) => format!("fixed:{ch}"),
+            LiveChannelPlan::FixedWithWidth(ch, bw) => format!("fixed:{ch}:{}", bw.iw_token()),
+        }
+    }
+
+    /// Parses a `--capture-worker` channel plan argument (defaults to [`LiveChannelPlan::Hopper`]).
+    pub fn from_cli_arg(arg: &str) -> Self {
+        match arg.trim() {
+            "hopper:2.4" => return LiveChannelPlan::Hopper24Ghz,
+            "hopper:5" => return LiveChannelPlan::Hopper5Ghz,
+            "hopper:6" => return LiveChannelPlan::Hopper6Ghz,
+            _ => {}
+        }
+        if let Some(rest) = arg.strip_prefix("fixed:") {
+            if let Some((ch_s, bw_s)) = rest.split_once(':')
+                && let Ok(ch) = ch_s.parse::<u32>()
+                && ch > 0
+                && let Some(bw) = ChannelWidth::from_token(bw_s)
+            {
+                return LiveChannelPlan::FixedWithWidth(ch, bw);
+            }
+            if let Ok(ch) = rest.parse::<u32>()
+                && ch > 0
+            {
+                return LiveChannelPlan::Fixed(ch);
+            }
+        }
+        LiveChannelPlan::Hopper
+    }
+
+    /// Parses user-facing channel/hop CLI flags such as `all`, `2.4g`, `5g`, `6g`, `ch6`, `6`, `36/80`, or `36/80MHz`.
+    pub fn parse_user_arg(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        match lower.as_str() {
+            "all" | "hopper" => return Ok(LiveChannelPlan::Hopper),
+            "2.4" | "2.4g" | "2.4ghz" | "hopper:2.4" => return Ok(LiveChannelPlan::Hopper24Ghz),
+            "5g" | "5ghz" | "hopper:5" => return Ok(LiveChannelPlan::Hopper5Ghz),
+            "6g" | "6ghz" | "hopper:6" => return Ok(LiveChannelPlan::Hopper6Ghz),
+            _ => {}
+        }
+        if lower.starts_with("fixed:") {
+            return Ok(Self::from_cli_arg(trimmed));
+        }
+        let ch_spec = lower.strip_prefix("ch").unwrap_or(&lower);
+        if let Some((ch_s, bw_s)) = ch_spec.split_once('/') {
+            let ch = ch_s
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| format!("Invalid channel number in '{raw}'."))?;
+            if ch == 0 {
+                return Err(format!("Channel must be > 0 in '{raw}'."));
+            }
+            let bw = ChannelWidth::from_token(bw_s)
+                .or_else(|| (bw_s.trim() == "40").then_some(ChannelWidth::Ht40Plus))
+                .ok_or_else(|| {
+                    format!(
+                        "Unsupported width '{bw_s}' in '{raw}'. Expected 20, 40+, 40-, 80, or 160."
+                    )
+                })?;
+            return Ok(LiveChannelPlan::FixedWithWidth(ch, bw));
+        }
+        if let Ok(ch) = ch_spec.trim().parse::<u32>()
+            && ch > 0
+        {
+            return Ok(LiveChannelPlan::Fixed(ch));
+        }
+        Err(format!(
+            "Invalid channel plan '{raw}'. Expected all|2.4g|5g|6g or N[/WIDTH] (e.g. 6, 36/80)."
+        ))
+    }
+}
+
+const HOP_CHANNELS: [u32; 24] = [
+    1, 6, 11, 36, 40, 44, 48, 149, 52, 56, 60, 64, 100, 153, 157, 161, 5975, 6055, 6135, 6215, 2,
+    3, 7, 9,
+];
+const HOP_CHANNELS_24G: [u32; 8] = [1, 6, 11, 2, 3, 7, 9, 13];
+const HOP_CHANNELS_5G: [u32; 13] = [36, 40, 44, 48, 52, 56, 60, 64, 100, 149, 153, 157, 161];
+const HOP_CHANNELS_6G: [u32; 6] = [5975, 6055, 6135, 6215, 6295, 6375];
+
+const DLT_IEEE802_11_RADIO: c_int = 127;
+
+#[cfg(windows)]
+#[repr(C)]
+struct PcapTimeval {
+    tv_sec: i32,
+    tv_usec: i32,
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[repr(C)]
+struct PcapTimeval {
+    tv_sec: std::ffi::c_long,
+    tv_usec: std::ffi::c_int,
+}
+
+#[cfg(all(not(windows), not(any(target_os = "macos", target_os = "ios"))))]
+#[repr(C)]
+struct PcapTimeval {
+    tv_sec: std::ffi::c_long,
+    tv_usec: std::ffi::c_long,
+}
+
+#[repr(C)]
+struct PcapPkthdr {
+    ts: PcapTimeval,
+    caplen: u32,
+    len: u32,
+}
+
+type FnPcapCreate = unsafe extern "C" fn(*const c_char, *mut c_char) -> *mut c_void;
+type FnPcapSetInt = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+type FnPcapActivate = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnPcapDatalink = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnPcapNextEx =
+    unsafe extern "C" fn(*mut c_void, *mut *const PcapPkthdr, *mut *const u8) -> c_int;
+type FnPcapClose = unsafe extern "C" fn(*mut c_void);
+type FnPcapGetErr = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+type FnPcapStatusToStr = unsafe extern "C" fn(c_int) -> *const c_char;
+
+struct DynPcap {
+    _lib: Library,
+    create: FnPcapCreate,
+    set_snaplen: FnPcapSetInt,
+    set_promisc: FnPcapSetInt,
+    #[cfg(not(target_os = "linux"))]
+    set_rfmon: FnPcapSetInt,
+    set_timeout: FnPcapSetInt,
+    set_immediate_mode: Option<FnPcapSetInt>,
+    activate: FnPcapActivate,
+    datalink: FnPcapDatalink,
+    next_ex: FnPcapNextEx,
+    close: FnPcapClose,
+    geterr: Option<FnPcapGetErr>,
+    statustostr: Option<FnPcapStatusToStr>,
+}
+
+impl DynPcap {
+    fn load() -> Result<Self, ActionableCaptureError> {
+        #[cfg(windows)]
+        let candidates: Vec<String> = {
+            let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+            vec![
+                format!(r"{root}\System32\Npcap\wpcap.dll"),
+                format!(r"{root}\System32\wpcap.dll"),
+            ]
+        };
+        #[cfg(target_os = "linux")]
+        let candidates = ["libpcap.so.0.8", "libpcap.so"];
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let candidates = ["/usr/lib/libpcap.A.dylib", "libpcap.dylib"];
+
+        let mut loaded = None;
+        let mut last_err = String::new();
+        for cand in candidates {
+            #[cfg(windows)]
+            // SAFETY: Loads wpcap.dll from System32/Npcap using explicit safe search flags.
+            let res = unsafe {
+                WinLibrary::load_with_flags(
+                    &cand,
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+                .map(Library::from)
+            };
+            #[cfg(not(windows))]
+            // SAFETY: Loads system libpcap shared library using standard OS loader resolution.
+            let res = unsafe { Library::new(cand) };
+            match res {
+                Ok(l) => {
+                    loaded = Some(l);
+                    break;
+                }
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+
+        #[cfg(windows)]
+        let why_load = format!("Could not load wpcap.dll / Packet.dll on this host: {last_err}");
+        #[cfg(not(windows))]
+        let why_load = format!("Could not load libpcap on this host: {last_err}");
+
+        let lib = loaded.ok_or_else(|| ActionableCaptureError {
+            what_happened: "Live packet capture library (Npcap / libpcap) not found.".into(),
+            why_it_happened: why_load,
+            what_to_do_next: "On Windows, install Npcap with 'Raw 802.11 traffic' enabled, or open an offline .pcapng trace.".into(),
+            can_fallback_to_offline: true,
+            requires_elevation: false,
+        })?;
+
+        // SAFETY: Symbol signatures match the C ABI of libpcap/Npcap; `_lib` keeps the library alive for `Self`.
+        unsafe {
+            Ok(Self {
+                create: *lib
+                    .get::<FnPcapCreate>(b"pcap_create\0")
+                    .map_err(|e| sym_err(&e))?,
+                set_snaplen: *lib
+                    .get::<FnPcapSetInt>(b"pcap_set_snaplen\0")
+                    .map_err(|e| sym_err(&e))?,
+                set_promisc: *lib
+                    .get::<FnPcapSetInt>(b"pcap_set_promisc\0")
+                    .map_err(|e| sym_err(&e))?,
+                #[cfg(not(target_os = "linux"))]
+                set_rfmon: *lib
+                    .get::<FnPcapSetInt>(b"pcap_set_rfmon\0")
+                    .map_err(|e| sym_err(&e))?,
+                set_timeout: *lib
+                    .get::<FnPcapSetInt>(b"pcap_set_timeout\0")
+                    .map_err(|e| sym_err(&e))?,
+                set_immediate_mode: lib
+                    .get::<FnPcapSetInt>(b"pcap_set_immediate_mode\0")
+                    .ok()
+                    .map(|sym| *sym),
+                activate: *lib
+                    .get::<FnPcapActivate>(b"pcap_activate\0")
+                    .map_err(|e| sym_err(&e))?,
+                datalink: *lib
+                    .get::<FnPcapDatalink>(b"pcap_datalink\0")
+                    .map_err(|e| sym_err(&e))?,
+                next_ex: *lib
+                    .get::<FnPcapNextEx>(b"pcap_next_ex\0")
+                    .map_err(|e| sym_err(&e))?,
+                close: *lib
+                    .get::<FnPcapClose>(b"pcap_close\0")
+                    .map_err(|e| sym_err(&e))?,
+                geterr: lib
+                    .get::<FnPcapGetErr>(b"pcap_geterr\0")
+                    .ok()
+                    .map(|sym| *sym),
+                statustostr: lib
+                    .get::<FnPcapStatusToStr>(b"pcap_statustostr\0")
+                    .ok()
+                    .map(|sym| *sym),
+                _lib: lib,
+            })
+        }
+    }
+}
+
+/// Formats libpcap/Npcap diagnostics using `pcap_statustostr` and `pcap_geterr`.
+///
+/// # Safety
+/// `handle` must be either null or an open, unclosed `pcap_t` handle from `pcap.create`.
+unsafe fn format_pcap_error(pcap: &DynPcap, handle: *mut c_void, code: c_int) -> String {
+    let mut parts = vec![format!("code {code}")];
+    if let Some(status_fn) = pcap.statustostr {
+        // SAFETY: pcap_statustostr accepts any c_int and returns a static NUL-terminated string or null.
+        let ptr = unsafe { status_fn(code) };
+        if !ptr.is_null() {
+            // SAFETY: `ptr` was verified non-null and points to a static NUL-terminated C string.
+            let text = unsafe { CStr::from_ptr(ptr) }
+                .to_string_lossy()
+                .trim()
+                .to_owned();
+            if !text.is_empty() {
+                parts.push(text);
+            }
+        }
+    }
+    if !handle.is_null()
+        && let Some(geterr_fn) = pcap.geterr
+    {
+        // SAFETY: Caller guarantees `handle` is an open, unclosed `pcap_t`.
+        let ptr = unsafe { geterr_fn(handle) };
+        if !ptr.is_null() {
+            // SAFETY: `ptr` was verified non-null and points to `handle`'s NUL-terminated error buffer.
+            let text = unsafe { CStr::from_ptr(ptr) }
+                .to_string_lossy()
+                .trim()
+                .to_owned();
+            if !text.is_empty() && !parts.iter().any(|p| p == &text) {
+                parts.push(text);
+            }
+        }
+    }
+    parts.join(": ")
+}
+
+/// Combines an earlier Windows `set_adapter_monitor_mode` failure with a subsequent
+/// Npcap `pcap_set_rfmon` / `pcap_activate` / `datalink` failure while preserving
+/// `"Administrator"` in `why_it_happened` only when elevation was genuinely implicated.
+pub(crate) fn combine_windows_monitor_and_npcap_error(
+    win_monitor_err: Option<ActionableCaptureError>,
+    npcap_err: ActionableCaptureError,
+) -> ActionableCaptureError {
+    let Some(os_err) = win_monitor_err else {
+        return npcap_err;
+    };
+
+    let needs_admin = os_err.requires_elevation || npcap_err.requires_elevation;
+
+    let mut why_it_happened = format!(
+        "Windows OS monitor mode failed ({}) and Npcap pcap_set_rfmon fallback failed ({}).",
+        os_err.why_it_happened.trim_end_matches('.'),
+        npcap_err.why_it_happened.trim_end_matches('.'),
+    );
+    if needs_admin && !why_it_happened.contains("Administrator") {
+        why_it_happened.push_str(" Administrator privileges may be required.");
+    }
+
+    let what_to_do_next = if needs_admin {
+        format!(
+            "Use 'Relaunch as Admin (UAC)' / 'Run as Administrator', and verify Npcap 'Support raw 802.11 traffic' is enabled. {}",
+            npcap_err.what_to_do_next
+        )
+    } else {
+        format!("{} {}", npcap_err.what_to_do_next, os_err.what_to_do_next)
+    };
+
+    ActionableCaptureError {
+        what_happened: format!(
+            "Windows Monitor Mode & Npcap fallback failed: {}",
+            npcap_err.what_happened
+        ),
+        why_it_happened,
+        what_to_do_next,
+        can_fallback_to_offline: os_err.can_fallback_to_offline
+            || npcap_err.can_fallback_to_offline,
+        requires_elevation: needs_admin,
+    }
+}
+
+fn sym_err(e: &libloading::Error) -> ActionableCaptureError {
+    ActionableCaptureError {
+        what_happened: "Missing Npcap/libpcap symbol.".into(),
+        why_it_happened: e.to_string(),
+        what_to_do_next:
+            "Install an up-to-date Npcap/libpcap version or open an offline .pcapng trace.".into(),
+        can_fallback_to_offline: true,
+        requires_elevation: false,
+    }
+}
+
+/// Runs a blocking live capture loop on `npf_device` with the specified [`LiveChannelPlan`]
+/// until `stop_flag` turns `true`.
+///
+/// On Linux, if the process is not running as root, automatically elevates a `--capture-worker`
+/// helper via `sudo -n` or PolKit (`pkexec`) so desktop users only authenticate once.
+pub fn run_live_capture_loop_with_channel(
+    adapter_guid: &str,
+    npf_device: &str,
+    channel_plan: LiveChannelPlan,
+    stop_flag: &Arc<AtomicBool>,
+    tx: &Sender<CaptureEvent>,
+) {
+    #[cfg(target_os = "linux")]
+    if !crate::radio_linux::is_effective_root() {
+        run_elevated_worker_linux(adapter_guid, npf_device, channel_plan, stop_flag, tx);
+        return;
+    }
+
+    run_live_capture_loop_direct(adapter_guid, npf_device, channel_plan, stop_flag, tx);
+}
+
+fn prepare_live_adapter(
+    adapter_guid: &str,
+    npf_device: &str,
+    stop_flag: &AtomicBool,
+) -> Result<Option<(String, String)>, ActionableCaptureError> {
+    #[cfg(target_os = "linux")]
+    {
+        if !crate::radio_linux::is_safe_adapter_ident(adapter_guid)
+            || !crate::radio_linux::is_safe_adapter_ident(npf_device)
+        {
+            return Err(ActionableCaptureError {
+                what_happened: "Rejected unsafe adapter identifier.".into(),
+                why_it_happened: "Adapter identifier contains disallowed characters.".into(),
+                what_to_do_next: "Refresh detected interfaces and select a valid adapter.".into(),
+                can_fallback_to_offline: true,
+                requires_elevation: false,
+            });
+        }
+        let iface = crate::radio_linux::ensure_usb_driver_ready(adapter_guid)?;
+        if stop_flag.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let dev = if npf_device.starts_with("usb-recover:") {
+            iface.clone()
+        } else {
+            npf_device.to_owned()
+        };
+        Ok(Some((iface, dev)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = stop_flag;
+        Ok(Some((adapter_guid.to_owned(), npf_device.to_owned())))
+    }
+}
+
+fn open_activated_radiotap_handle(
+    pcap: &DynPcap,
+    npf_device: &str,
+    win_monitor_err: Option<ActionableCaptureError>,
+) -> Result<*mut c_void, ActionableCaptureError> {
+    let c_dev = CString::new(npf_device).map_err(|e| {
+        combine_windows_monitor_and_npcap_error(
+            win_monitor_err.clone(),
+            ActionableCaptureError {
+                what_happened: "Invalid adapter device name.".into(),
+                why_it_happened: e.to_string(),
+                what_to_do_next: "Select another wireless adapter.".into(),
+                can_fallback_to_offline: true,
+                requires_elevation: false,
+            },
+        )
+    })?;
+
+    let mut errbuf = [0u8; 256];
+    // SAFETY: `c_dev` is a valid NUL-terminated CString and `errbuf` is a 256-byte writable buffer.
+    let handle = unsafe { (pcap.create)(c_dev.as_ptr(), errbuf.as_mut_ptr() as *mut c_char) };
+    if handle.is_null() {
+        // SAFETY: `pcap_create` populates `errbuf` with a NUL-terminated diagnostic string on failure.
+        let msg = unsafe { CStr::from_ptr(errbuf.as_ptr() as *const c_char) }
+            .to_string_lossy()
+            .into_owned();
+        return Err(combine_windows_monitor_and_npcap_error(
+            win_monitor_err,
+            ActionableCaptureError {
+                what_happened: format!("Failed to open Npcap/libpcap device ({npf_device})."),
+                why_it_happened: msg,
+                what_to_do_next:
+                    "Run with Administrator/root privileges and verify the capture service is active."
+                        .into(),
+                can_fallback_to_offline: true,
+                requires_elevation: false,
+            },
+        ));
+    }
+
+    // SAFETY: `handle` is non-null and open; configuration/activation/datalink calls match libpcap ABI.
+    unsafe {
+        let _ = (pcap.set_snaplen)(handle, 65535);
+        let _ = (pcap.set_promisc)(handle, 1);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let rfmon_rc = (pcap.set_rfmon)(handle, 1);
+            if rfmon_rc != 0 {
+                let detail = format_pcap_error(pcap, handle, rfmon_rc);
+                (pcap.close)(handle);
+                #[cfg(windows)]
+                let err = combine_windows_monitor_and_npcap_error(
+                    win_monitor_err,
+                    ActionableCaptureError {
+                        what_happened: "Failed to enable Npcap Monitor Mode (pcap_set_rfmon)."
+                            .into(),
+                        why_it_happened: format!("Npcap pcap_set_rfmon(1) failed ({detail})."),
+                        what_to_do_next:
+                            "Run with Administrator privileges, verify Npcap 'Support raw 802.11 traffic' is enabled, and confirm adapter Monitor Mode support."
+                                .into(),
+                        can_fallback_to_offline: true,
+                        requires_elevation: false,
+                    },
+                );
+                #[cfg(not(windows))]
+                let err = ActionableCaptureError {
+                    what_happened: format!(
+                        "Failed to enable macOS Monitor Mode (pcap_set_rfmon on {npf_device})."
+                    ),
+                    why_it_happened: format!("libpcap pcap_set_rfmon(1) failed ({detail})."),
+                    what_to_do_next:
+                        "Install ChmodBPF or launch with sudo so /dev/bpf* is readable, or connect a Remote Sensor ('ssh://' / 'tcp://')."
+                            .into(),
+                    can_fallback_to_offline: true,
+                    requires_elevation: false,
+                };
+                return Err(err);
+            }
+        }
+        let _ = (pcap.set_timeout)(handle, 50);
+        if let Some(set_imm) = pcap.set_immediate_mode {
+            let _ = set_imm(handle, 1);
+        }
+        let act = (pcap.activate)(handle);
+        if act < 0 {
+            let detail = format_pcap_error(pcap, handle, act);
+            (pcap.close)(handle);
+            return Err(combine_windows_monitor_and_npcap_error(
+                win_monitor_err,
+                ActionableCaptureError {
+                    what_happened: "Failed to activate live capture (pcap_activate error).".into(),
+                    why_it_happened: format!("libpcap/Npcap pcap_activate failed ({detail})."),
+                    what_to_do_next:
+                        "Run with Administrator/root privileges and verify your adapter supports Monitor Mode."
+                            .into(),
+                    can_fallback_to_offline: true,
+                    requires_elevation: act == -8,
+                },
+            ));
+        }
+
+        let dlt = (pcap.datalink)(handle);
+        if dlt != DLT_IEEE802_11_RADIO {
+            (pcap.close)(handle);
+            return Err(combine_windows_monitor_and_npcap_error(
+                win_monitor_err,
+                ActionableCaptureError {
+                    what_happened: "Adapter did not provide Radiotap (DLT 127) raw 802.11 frames."
+                        .into(),
+                    why_it_happened: format!(
+                        "Received datalink DLT={dlt}. The driver may be translating Monitor Mode frames to Ethernet."
+                    ),
+                    what_to_do_next:
+                        "Enable 'Support raw 802.11 traffic' in Npcap on Windows, or use a Monitor-capable USB adapter on Linux."
+                            .into(),
+                    can_fallback_to_offline: true,
+                    requires_elevation: false,
+                },
+            ));
+        }
+    }
+
+    Ok(handle)
+}
+
+fn resolve_effective_hopper_channels(
+    adapter_guid: &str,
+    channel_plan: LiveChannelPlan,
+) -> Result<Vec<u32>, ActionableCaptureError> {
+    if !channel_plan.is_hopper() {
+        return Ok(Vec::new());
+    }
+    let base = channel_plan.hopper_channels();
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(supported) = crate::radio_linux::query_supported_channels(adapter_guid) {
+            let filtered = crate::radio_linux::filter_hopper_channels(base, &supported);
+            if filtered.is_empty() {
+                return Err(ActionableCaptureError {
+                    what_happened: format!(
+                        "Adapter {adapter_guid} does not support any channels in the selected band plan."
+                    ),
+                    why_it_happened:
+                        "None of the requested channels are enabled in this hardware wiphy capability list ('iw phy info')."
+                            .into(),
+                    what_to_do_next:
+                        "Select a band supported by your adapter (e.g. 2.4 GHz or 5 GHz for dual-band hardware like MT7612U)."
+                            .into(),
+                    can_fallback_to_offline: true,
+                    requires_elevation: false,
+                });
+            }
+            return Ok(filtered);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = adapter_guid;
+    Ok(base.to_vec())
+}
+
+fn should_fallback_on_channel_tune_error(is_windows: bool, err: &ActionableCaptureError) -> bool {
+    is_windows
+        && (err.why_it_happened.contains("error code 50")
+            || err.why_it_happened.contains("ERROR_NOT_SUPPORTED"))
+}
+
+fn should_suppress_error_50_switch(
+    is_windows: bool,
+    res: &Result<(), ActionableCaptureError>,
+) -> bool {
+    res.as_ref()
+        .err()
+        .is_some_and(|e| should_fallback_on_channel_tune_error(is_windows, e))
+}
+
+fn apply_initial_channel_plan(
+    adapter_guid: &str,
+    channel_plan: LiveChannelPlan,
+    initial_hop_channel: Option<u32>,
+    fail_on_fixed_err: bool,
+    retry_once_on_windows: bool,
+    tx: Option<&Sender<CaptureEvent>>,
+) -> Result<(), ActionableCaptureError> {
+    let (target_ch, width) = match channel_plan {
+        LiveChannelPlan::Fixed(ch) => (ch, None),
+        LiveChannelPlan::FixedWithWidth(ch, bw) => (ch, Some(bw)),
+        other => (
+            initial_hop_channel.unwrap_or_else(|| other.hopper_channels()[0]),
+            None,
+        ),
+    };
+    let mut res = set_adapter_channel_with_width(adapter_guid, target_ch, width);
+    if retry_once_on_windows
+        && cfg!(windows)
+        && res.is_err()
+        && !should_suppress_error_50_switch(true, &res)
+    {
+        std::thread::sleep(Duration::from_millis(50));
+        res = set_adapter_channel_with_width(adapter_guid, target_ch, width);
+    }
+    if !should_suppress_error_50_switch(cfg!(windows), &res)
+        && let Some(sender) = tx
+    {
+        let _ = sender.send(CaptureEvent::ChannelSwitch {
+            ts_us: fallback_now_us(),
+            channel: target_ch,
+            width_mhz: width.map_or(20, ChannelWidth::mhz),
+            ok: res.is_ok(),
+        });
+    }
+    if !channel_plan.is_hopper() && fail_on_fixed_err {
+        match res {
+            Ok(()) => Ok(()),
+            Err(ref err) if should_fallback_on_channel_tune_error(cfg!(windows), err) => {
+                eprintln!(
+                    "[radair capture] Warning: Windows driver rejected fixed channel {target_ch} (ERROR_NOT_SUPPORTED / 50); continuing passive capture on current adapter channel."
+                );
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    } else {
+        Ok(())
+    }
+}
+
+fn spawn_channel_hopper(
+    adapter_guid: &str,
+    channels: Vec<u32>,
+    stop_flag: Arc<AtomicBool>,
+    tx: Sender<CaptureEvent>,
+) -> std::thread::JoinHandle<()> {
+    let guid_hop = adapter_guid.to_owned();
+    std::thread::spawn(move || {
+        if channels.is_empty() {
+            return;
+        }
+        let mut hop_idx = 0usize;
+        let mut consecutive_failures = 0usize;
+        let mut any_succeeded = false;
+        let mut dwell = true;
+        while !stop_flag.load(Ordering::Relaxed) {
+            if dwell {
+                std::thread::sleep(Duration::from_millis(250));
+                if stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+            hop_idx = (hop_idx + 1) % channels.len();
+            let ch = channels[hop_idx];
+            match set_adapter_channel(&guid_hop, ch) {
+                Ok(()) => {
+                    consecutive_failures = 0;
+                    any_succeeded = true;
+                    dwell = true;
+                    let _ = tx.send(CaptureEvent::ChannelSwitch {
+                        ts_us: fallback_now_us(),
+                        channel: ch,
+                        width_mhz: 20,
+                        ok: true,
+                    });
+                }
+                Err(err) => {
+                    if should_fallback_on_channel_tune_error(cfg!(windows), &err) {
+                        eprintln!(
+                            "[radair capture] Warning: Windows driver rejected channel hopping (ERROR_NOT_SUPPORTED / 50); continuing passive capture on current adapter channel."
+                        );
+                        break;
+                    }
+                    consecutive_failures += 1;
+                    let _ = tx.send(CaptureEvent::ChannelSwitch {
+                        ts_us: fallback_now_us(),
+                        channel: ch,
+                        width_mhz: 20,
+                        ok: false,
+                    });
+                    if !any_succeeded && consecutive_failures >= channels.len() * 2 {
+                        break;
+                    }
+                    dwell = consecutive_failures.is_multiple_of(channels.len());
+                }
+            }
+        }
+    })
+}
+
+fn pump_live_packets(
+    pcap: &DynPcap,
+    handle: *mut c_void,
+    stop_flag: &AtomicBool,
+    tx: &Sender<CaptureEvent>,
+) -> (u64, Option<ActionableCaptureError>) {
+    let mut total = 0u64;
+    let mut disconnect_err = None;
+    while !stop_flag.load(Ordering::Relaxed) {
+        let mut hdr_ptr: *const PcapPkthdr = null();
+        let mut data_ptr: *const u8 = null();
+        // SAFETY: `handle` is active and `hdr_ptr`/`data_ptr` are valid stack out-pointers.
+        let rc = unsafe { (pcap.next_ex)(handle, &mut hdr_ptr, &mut data_ptr) };
+        if rc == 1 && !hdr_ptr.is_null() && !data_ptr.is_null() {
+            // SAFETY: `rc == 1` guarantees non-null `hdr_ptr` and `data_ptr` valid for `caplen` bytes until the next pcap call.
+            let (ts_us, slice) = unsafe {
+                let hdr = &*hdr_ptr;
+                let sec = u64::try_from(hdr.ts.tv_sec).unwrap_or(0);
+                let usec = u64::try_from(hdr.ts.tv_usec).unwrap_or(0);
+                let us = sec.saturating_mul(1_000_000).saturating_add(usec);
+                let len = (hdr.caplen as usize).min(65_535);
+                let bytes = std::slice::from_raw_parts(data_ptr, len).to_vec();
+                (if us > 0 { us } else { fallback_now_us() }, bytes)
+            };
+            total += 1;
+            if tx
+                .send(CaptureEvent::Packet { ts_us, data: slice })
+                .is_err()
+            {
+                stop_flag.store(true, Ordering::Relaxed);
+                break;
+            }
+        } else if rc < 0 {
+            stop_flag.store(true, Ordering::Relaxed);
+            disconnect_err = Some(ActionableCaptureError {
+                what_happened: "Live capture stream interrupted (adapter disconnected or driver error)."
+                    .into(),
+                why_it_happened: format!("pcap_next_ex returned status code {rc}."),
+                what_to_do_next:
+                    "Verify adapter USB/driver connection and restart Live Capture, or inspect collected packets.".into(),
+                can_fallback_to_offline: true,
+                requires_elevation: false,
+            });
+            break;
+        }
+    }
+    (total, disconnect_err)
+}
+
+/// Runs the live capture worker directly inside the current process (used when already privileged
+/// or inside `--capture-worker`). Never spawns another subprocess.
+pub fn run_live_capture_loop_direct(
+    adapter_guid: &str,
+    npf_device: &str,
+    channel_plan: LiveChannelPlan,
+    stop_flag: &Arc<AtomicBool>,
+    tx: &Sender<CaptureEvent>,
+) {
+    let (effective_guid_owned, effective_dev_owned) =
+        match prepare_live_adapter(adapter_guid, npf_device, stop_flag) {
+            Ok(Some(pair)) => pair,
+            Ok(None) => {
+                let _ = tx.send(CaptureEvent::Completed {
+                    total_packets: 0,
+                    duration_ms: 0,
+                });
+                return;
+            }
+            Err(err) => {
+                let _ = tx.send(CaptureEvent::Error(err));
+                return;
+            }
+        };
+
+    let adapter_guid = effective_guid_owned.as_str();
+    let npf_device = effective_dev_owned.as_str();
+
+    let pcap = match DynPcap::load() {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = tx.send(CaptureEvent::Error(err));
+            return;
+        }
+    };
+
+    let effective_hop_channels = match resolve_effective_hopper_channels(adapter_guid, channel_plan)
+    {
+        Ok(list) => list,
+        Err(err) => {
+            let _ = tx.send(CaptureEvent::Error(err));
+            return;
+        }
+    };
+    let initial_hop_channel = effective_hop_channels.first().copied();
+
+    #[cfg(windows)]
+    let (entered_monitor, win_monitor_err): (bool, Option<ActionableCaptureError>) =
+        match set_adapter_monitor_mode(adapter_guid, CaptureMode::Monitor) {
+            Ok(()) => (true, None),
+            Err(err) => (false, Some(err)),
+        };
+    #[cfg(not(windows))]
+    let (entered_monitor, win_monitor_err): (bool, Option<ActionableCaptureError>) =
+        match set_adapter_monitor_mode(adapter_guid, CaptureMode::Monitor) {
+            Ok(()) => (true, None),
+            Err(err) => {
+                let _ = tx.send(CaptureEvent::Error(err));
+                return;
+            }
+        };
+
+    let mut cleanup_guard = MonitorRestoreOnDrop {
+        adapter_guid: adapter_guid.to_owned(),
+        restore: cfg!(windows) || entered_monitor,
+    };
+
+    #[cfg(not(windows))]
+    if entered_monitor
+        && let Err(err) = apply_initial_channel_plan(
+            adapter_guid,
+            channel_plan,
+            initial_hop_channel,
+            cfg!(target_os = "linux"),
+            false,
+            Some(tx),
+        )
+    {
+        cleanup_guard.restore_now();
+        let _ = tx.send(CaptureEvent::Error(err));
+        return;
+    }
+
+    let handle = match open_activated_radiotap_handle(&pcap, npf_device, win_monitor_err) {
+        Ok(h) => h,
+        Err(err) => {
+            cleanup_guard.restore_now();
+            let _ = tx.send(CaptureEvent::Error(err));
+            return;
+        }
+    };
+
+    if (cfg!(windows) || !entered_monitor)
+        && let Err(err) = apply_initial_channel_plan(
+            adapter_guid,
+            channel_plan,
+            initial_hop_channel,
+            true,
+            true,
+            Some(tx),
+        )
+    {
+        // SAFETY: `handle` is non-null, open, and not closed elsewhere before returning.
+        unsafe {
+            (pcap.close)(handle);
+        }
+        cleanup_guard.restore_now();
+        let _ = tx.send(CaptureEvent::Error(err));
+        return;
+    }
+
+    let capture_started = Instant::now();
+    let hopper_handle = channel_plan.is_hopper().then(|| {
+        spawn_channel_hopper(
+            adapter_guid,
+            effective_hop_channels,
+            Arc::clone(stop_flag),
+            tx.clone(),
+        )
+    });
+
+    let (total, disconnect_err) = pump_live_packets(&pcap, handle, stop_flag, tx);
+
+    stop_flag.store(true, Ordering::Relaxed);
+    if let Some(h) = hopper_handle {
+        let _ = h.join();
+    }
+    // SAFETY: The hopper thread has joined and `handle` is still open and owned solely by this function.
+    unsafe {
+        (pcap.close)(handle);
+    }
+    cleanup_guard.restore_now();
+    if let Some(err) = disconnect_err {
+        let _ = tx.send(CaptureEvent::Error(err));
+    } else {
+        let _ = tx.send(CaptureEvent::Completed {
+            total_packets: total,
+            duration_ms: capture_started.elapsed().as_millis() as u64,
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+static WORKER_SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+extern "C" fn handle_worker_signal(_sig: c_int) {
+    WORKER_SIGNAL_STOP.store(true, Ordering::SeqCst);
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
+}
+
+/// Entrypoint for `--capture-worker <adapter_guid> <npf_device> <plan>`:
+/// streams framed [`CaptureEvent`] messages over `stdout` until `stdin` closes.
+pub fn run_privileged_worker_stdio(
+    adapter_guid: &str,
+    npf_device: &str,
+    channel_plan: LiveChannelPlan,
+) -> i32 {
+    #[cfg(target_os = "linux")]
+    if !crate::radio_linux::is_safe_adapter_ident(adapter_guid)
+        || !crate::radio_linux::is_safe_adapter_ident(npf_device)
+    {
+        return 1;
+    }
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    #[cfg(target_os = "linux")]
+    let sig_handle = {
+        WORKER_SIGNAL_STOP.store(false, Ordering::SeqCst);
+        // SAFETY: `handle_worker_signal` is an async-signal-safe `extern "C"` handler that only writes an `AtomicBool`.
+        unsafe {
+            let _ = signal(2, handle_worker_signal); // SIGINT
+            let _ = signal(15, handle_worker_signal); // SIGTERM
+        }
+        let sig_stop = Arc::clone(&stop_flag);
+        Some(std::thread::spawn(move || {
+            while !sig_stop.load(Ordering::Relaxed) {
+                if WORKER_SIGNAL_STOP.load(Ordering::Relaxed) {
+                    sig_stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let sig_handle: Option<std::thread::JoinHandle<()>> = None;
+    let stop_for_stdin = Arc::clone(&stop_flag);
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin().lock();
+        let mut buf = [0u8; 64];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) | Err(_) => {
+                    stop_for_stdin.store(true, Ordering::Relaxed);
+                    break;
+                }
+                Ok(n) => {
+                    if buf[..n].contains(&b'q') || buf[..n].contains(&b'S') {
+                        stop_for_stdin.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let (tx, rx) = crossbeam_channel::bounded::<CaptureEvent>(4_096);
+    let guid = adapter_guid.to_owned();
+    let dev = npf_device.to_owned();
+    let stop_for_cap = Arc::clone(&stop_flag);
+    let worker = std::thread::spawn(move || {
+        run_live_capture_loop_direct(&guid, &dev, channel_plan, &stop_for_cap, &tx);
+    });
+
+    let stdout = std::io::stdout();
+    let mut writer = BufWriter::new(stdout.lock());
+    let mut saw_error = false;
+    while let Ok(ev) = rx.recv() {
+        if matches!(ev, CaptureEvent::Error(_)) {
+            saw_error = true;
+        }
+        if write_capture_event(&mut writer, &ev).is_err() {
+            stop_flag.store(true, Ordering::Relaxed);
+            break;
+        }
+        if writer.flush().is_err() {
+            stop_flag.store(true, Ordering::Relaxed);
+            break;
+        }
+    }
+    let _ = writer.flush();
+    stop_flag.store(true, Ordering::Relaxed);
+    // Drop receiver before joining worker so bounded `tx.send()` unblocks if stdout pipe broke.
+    drop(rx);
+    let _ = worker.join();
+    if let Some(h) = sig_handle {
+        let _ = h.join();
+    }
+    if saw_error { 1 } else { 0 }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KillDisposition {
+    ReapAndJoin,
+    NonBlockingEperm,
+    NonBlockingOtherError,
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn classify_kill_result(
+    kill_result: &std::io::Result<()>,
+    child_already_exited: bool,
+) -> KillDisposition {
+    match kill_result {
+        Ok(()) => KillDisposition::ReapAndJoin,
+        Err(_) if child_already_exited => KillDisposition::ReapAndJoin,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            KillDisposition::NonBlockingEperm
+        }
+        Err(_) => KillDisposition::NonBlockingOtherError,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn elevated_stop_timeout_error(
+    disposition: KillDisposition,
+    stderr_text: &str,
+    kill_error: Option<&str>,
+) -> ActionableCaptureError {
+    let stderr_trimmed = stderr_text.trim();
+    match disposition {
+        KillDisposition::ReapAndJoin => ActionableCaptureError {
+            what_happened: "Live capture worker timed out during stop and was terminated.".into(),
+            why_it_happened: if stderr_trimmed.is_empty() {
+                "The privileged worker did not finish shutting down within 1.5s after stop was requested."
+                    .into()
+            } else {
+                stderr_trimmed.to_owned()
+            },
+            what_to_do_next:
+                "Refresh detected adapters to verify your interface returned to Normal mode.".into(),
+            can_fallback_to_offline: true,
+            requires_elevation: false,
+        },
+        KillDisposition::NonBlockingEperm => ActionableCaptureError {
+            what_happened:
+                "Privileged live capture shutdown could not terminate the elevated helper.".into(),
+            why_it_happened:
+                "OS denied signal permission (EPERM) to terminate the setuid pkexec/sudo process (an authentication dialog or elevated helper may still be open)."
+                    .into(),
+            what_to_do_next:
+                "Cancel any open authentication dialog, wait for the helper to exit, and refresh adapters."
+                    .into(),
+            can_fallback_to_offline: true,
+            requires_elevation: false,
+        },
+        KillDisposition::NonBlockingOtherError => ActionableCaptureError {
+            what_happened:
+                "Live capture worker timed out during stop and could not be terminated cleanly."
+                    .into(),
+            why_it_happened: match (kill_error, stderr_trimmed.is_empty()) {
+                (Some(kerr), false) => format!("kill error: {kerr}; {stderr_trimmed}"),
+                (Some(kerr), true) => format!("kill error: {kerr}"),
+                (None, false) => stderr_trimmed.to_owned(),
+                (None, true) => {
+                    "The privileged worker did not exit within the 1.5s shutdown grace period."
+                        .into()
+                }
+            },
+            what_to_do_next: "Refresh detected adapters or inspect an offline .pcapng trace.".into(),
+            can_fallback_to_offline: true,
+            requires_elevation: false,
+        },
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_stop_watcher(
+    child_stdin: Option<std::process::ChildStdin>,
+    stop_flag: Arc<AtomicBool>,
+    stop_done: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut stdin_guard = child_stdin;
+        while !stop_done.load(Ordering::Relaxed) {
+            if stop_flag.load(Ordering::Relaxed) {
+                if let Some(mut s) = stdin_guard.take() {
+                    let _ = s.write_all(b"q\n");
+                    let _ = s.flush();
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+enum ElevatedWaitOutcome {
+    FinishedNormally {
+        saw_terminal: bool,
+        status: Option<std::process::ExitStatus>,
+        stderr_text: String,
+    },
+    TimedOutHandled,
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn wait_or_kill_elevated_child(
+    mut child: std::process::Child,
+    stop_flag: &AtomicBool,
+    stop_done: &AtomicBool,
+    stop_watcher: std::thread::JoinHandle<()>,
+    stdout_done: &AtomicBool,
+    saw_terminal_flag: &AtomicBool,
+    stdout_handle: Option<std::thread::JoinHandle<bool>>,
+    stderr_handle: Option<std::thread::JoinHandle<String>>,
+    tx: &Sender<CaptureEvent>,
+    grace: Duration,
+) -> ElevatedWaitOutcome {
+    let mut stop_deadline: Option<Instant> = None;
+    loop {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        if stop_flag.load(Ordering::Relaxed) || stdout_done.load(Ordering::Relaxed) {
+            let deadline = *stop_deadline.get_or_insert_with(|| Instant::now() + grace);
+            if Instant::now() >= deadline {
+                stop_done.store(true, Ordering::Relaxed);
+                let _ = stop_watcher.join();
+
+                let kill_res = child.kill();
+                let already_exited = if kill_res.is_err() {
+                    matches!(child.try_wait(), Ok(Some(_)))
+                } else {
+                    false
+                };
+                let disposition = classify_kill_result(&kill_res, already_exited);
+                let kill_err_str = kill_res.as_ref().err().map(ToString::to_string);
+
+                match disposition {
+                    KillDisposition::ReapAndJoin => {
+                        let _ = child.wait();
+                        let saw_terminal_stdout =
+                            stdout_handle.and_then(|h| h.join().ok()).unwrap_or(false);
+                        let stderr_text = stderr_handle
+                            .and_then(|h| h.join().ok())
+                            .unwrap_or_default()
+                            .trim()
+                            .to_owned();
+                        if !saw_terminal_stdout && !saw_terminal_flag.load(Ordering::Relaxed) {
+                            let _ = tx.send_timeout(
+                                CaptureEvent::Error(elevated_stop_timeout_error(
+                                    disposition,
+                                    &stderr_text,
+                                    kill_err_str.as_deref(),
+                                )),
+                                Duration::from_millis(200),
+                            );
+                        }
+                    }
+                    KillDisposition::NonBlockingEperm | KillDisposition::NonBlockingOtherError => {
+                        if !saw_terminal_flag.load(Ordering::Relaxed) {
+                            let _ = tx.send_timeout(
+                                CaptureEvent::Error(elevated_stop_timeout_error(
+                                    disposition,
+                                    "",
+                                    kill_err_str.as_deref(),
+                                )),
+                                Duration::from_millis(200),
+                            );
+                        }
+                        let _ = std::thread::Builder::new()
+                            .name("radair-pkexec-reaper".into())
+                            .spawn(move || {
+                                let _ = child.wait();
+                                if let Some(h) = stdout_handle {
+                                    let _ = h.join();
+                                }
+                                if let Some(h) = stderr_handle {
+                                    let _ = h.join();
+                                }
+                            });
+                    }
+                }
+                return ElevatedWaitOutcome::TimedOutHandled;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let saw_terminal = stdout_handle.and_then(|h| h.join().ok()).unwrap_or(false);
+    stop_done.store(true, Ordering::Relaxed);
+    let _ = stop_watcher.join();
+    let status = child
+        .try_wait()
+        .ok()
+        .flatten()
+        .or_else(|| child.wait().ok());
+    let stderr_text = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+
+    ElevatedWaitOutcome::FinishedNormally {
+        saw_terminal,
+        status,
+        stderr_text,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_elevated_worker_linux(
+    adapter_guid: &str,
+    npf_device: &str,
+    channel_plan: LiveChannelPlan,
+    stop_flag: &Arc<AtomicBool>,
+    tx: &Sender<CaptureEvent>,
+) {
+    use std::process::{Command, Stdio};
+
+    if stop_flag.load(Ordering::Relaxed) {
+        return;
+    }
+
+    if !crate::radio_linux::is_safe_adapter_ident(adapter_guid)
+        || !crate::radio_linux::is_safe_adapter_ident(npf_device)
+    {
+        let _ = tx.send(CaptureEvent::Error(ActionableCaptureError {
+            what_happened: "Rejected unsafe adapter identifier before elevation.".into(),
+            why_it_happened: "Adapter identifier contains disallowed characters.".into(),
+            what_to_do_next: "Refresh detected interfaces and select a valid adapter.".into(),
+            can_fallback_to_offline: true,
+            requires_elevation: false,
+        }));
+        return;
+    }
+
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = tx.send(CaptureEvent::Error(ActionableCaptureError {
+                what_happened: "Application binary path not found.".into(),
+                why_it_happened: e.to_string(),
+                what_to_do_next: "Launch RadAir with 'sudo -E' or open an offline .pcapng trace."
+                    .into(),
+                can_fallback_to_offline: true,
+                requires_elevation: false,
+            }));
+            return;
+        }
+    };
+
+    let plan_arg = channel_plan.to_cli_arg();
+    let sudo_bin = crate::radio_linux::resolve_tool("sudo");
+    let pkexec_bin = crate::radio_linux::resolve_tool("pkexec");
+    let can_sudo_nopass = Command::new(&sudo_bin)
+        .args(["-n", "true"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+
+    let mut cmd = if can_sudo_nopass {
+        let mut c = Command::new(&sudo_bin);
+        c.arg("-n").arg(&exe);
+        c
+    } else {
+        let mut c = Command::new(&pkexec_bin);
+        c.arg(&exe);
+        c
+    };
+
+    cmd.args(["--capture-worker", adapter_guid, npf_device, &plan_arg])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tx.send(CaptureEvent::Error(ActionableCaptureError {
+                what_happened: "Failed to launch privilege elevation helper (pkexec / sudo)."
+                    .into(),
+                why_it_happened: e.to_string(),
+                what_to_do_next:
+                    "Install PolKit (pkexec), run RadAir with 'sudo -E', or open an offline .pcapng trace."
+                        .into(),
+                can_fallback_to_offline: true,
+                requires_elevation: false,
+            }));
+            return;
+        }
+    };
+
+    let child_stdin = child.stdin.take();
+    let stop_done = Arc::new(AtomicBool::new(false));
+    let stop_watcher =
+        spawn_stop_watcher(child_stdin, Arc::clone(stop_flag), Arc::clone(&stop_done));
+
+    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = err_pipe.read_to_string(&mut text);
+            text
+        })
+    });
+
+    let saw_terminal_flag = Arc::new(AtomicBool::new(false));
+    let saw_terminal_reader = Arc::clone(&saw_terminal_flag);
+    let stdout_done = Arc::new(AtomicBool::new(false));
+    let stdout_done_reader = Arc::clone(&stdout_done);
+    let tx_stdout = tx.clone();
+    let stop_for_stdout = Arc::clone(stop_flag);
+    let stdout_handle = child.stdout.take().map(|stdout_pipe| {
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout_pipe);
+            let mut terminal = false;
+            let mut tx_stdout_opt = Some(tx_stdout);
+            while let Ok(Some(ev)) = read_capture_event(&mut reader) {
+                if matches!(ev, CaptureEvent::Completed { .. } | CaptureEvent::Error(_)) {
+                    terminal = true;
+                    saw_terminal_reader.store(true, Ordering::Relaxed);
+                }
+                if let Some(ref sender) = tx_stdout_opt
+                    && sender.send(ev).is_err()
+                {
+                    tx_stdout_opt = None;
+                    stop_for_stdout.store(true, Ordering::Relaxed);
+                }
+            }
+            stdout_done_reader.store(true, Ordering::Relaxed);
+            terminal
+        })
+    });
+
+    // Wait while running; once stopped, give worker/MonitorRestore up to 1.5s to finish cleanly
+    // without deadlocking GUI shutdown if a PolKit password dialog is still waiting.
+    let outcome = wait_or_kill_elevated_child(
+        child,
+        stop_flag,
+        &stop_done,
+        stop_watcher,
+        &stdout_done,
+        &saw_terminal_flag,
+        stdout_handle,
+        stderr_handle,
+        tx,
+        Duration::from_millis(1_500),
+    );
+
+    let ElevatedWaitOutcome::FinishedNormally {
+        saw_terminal,
+        status,
+        stderr_text,
+    } = outcome
+    else {
+        return;
+    };
+
+    if !saw_terminal {
+        let code = status.and_then(|s| s.code());
+        if matches!(code, Some(126) | Some(127)) && !can_sudo_nopass {
+            let _ = tx.send(CaptureEvent::Error(ActionableCaptureError {
+                what_happened: "Administrator permission for live capture was not granted.".into(),
+                why_it_happened: if stderr_text.is_empty() {
+                    format!("PolKit (pkexec) authorization was cancelled or denied (code: {code:?}).")
+                } else {
+                    stderr_text
+                },
+                what_to_do_next:
+                    "Restart live capture and enter your system password, or open an offline .pcapng trace."
+                        .into(),
+                can_fallback_to_offline: true,
+                requires_elevation: false,
+            }));
+        } else {
+            let _ = tx.send(CaptureEvent::Error(ActionableCaptureError {
+                what_happened: "Privileged live capture worker exited unexpectedly.".into(),
+                why_it_happened: if stderr_text.is_empty() {
+                    format!("Worker subprocess exit code: {code:?}")
+                } else {
+                    stderr_text
+                },
+                what_to_do_next: "Check your adapter connection or open an offline .pcapng trace."
+                    .into(),
+                can_fallback_to_offline: true,
+                requires_elevation: false,
+            }));
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+const MAX_STDIO_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+
+fn write_len_bytes<W: Write>(w: &mut W, bytes: &[u8]) -> std::io::Result<()> {
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    w.write_all(&len.to_le_bytes())?;
+    w.write_all(&bytes[..len as usize])
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_len_bytes<R: Read>(r: &mut R) -> std::io::Result<Vec<u8>> {
+    let mut len_buf = [0u8; 4];
+    r.read_exact(&mut len_buf)?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len > MAX_STDIO_PAYLOAD_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "capture worker frame exceeds size limit",
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+pub(crate) fn write_capture_event<W: Write>(w: &mut W, ev: &CaptureEvent) -> std::io::Result<()> {
+    match ev {
+        CaptureEvent::Packet { ts_us, data } => {
+            w.write_all(&[1u8])?;
+            w.write_all(&ts_us.to_le_bytes())?;
+            write_len_bytes(w, data)
+        }
+        CaptureEvent::Completed {
+            total_packets,
+            duration_ms,
+        } => {
+            w.write_all(&[2u8])?;
+            w.write_all(&total_packets.to_le_bytes())?;
+            w.write_all(&duration_ms.to_le_bytes())
+        }
+        CaptureEvent::Error(err) => {
+            let flags =
+                u8::from(err.can_fallback_to_offline) | (u8::from(err.requires_elevation) << 1);
+            w.write_all(&[3u8, flags])?;
+            write_len_bytes(w, err.what_happened.as_bytes())?;
+            write_len_bytes(w, err.why_it_happened.as_bytes())?;
+            write_len_bytes(w, err.what_to_do_next.as_bytes())
+        }
+        CaptureEvent::Progress(p) => {
+            w.write_all(&[4u8])?;
+            w.write_all(&p.bytes_read.to_le_bytes())?;
+            w.write_all(&p.total_bytes.to_le_bytes())?;
+            w.write_all(&p.packets_read.to_le_bytes())
+        }
+        CaptureEvent::ChannelSwitch {
+            ts_us,
+            channel,
+            width_mhz,
+            ok,
+        } => {
+            w.write_all(&[5u8])?;
+            w.write_all(&ts_us.to_le_bytes())?;
+            w.write_all(&channel.to_le_bytes())?;
+            w.write_all(&width_mhz.to_le_bytes())?;
+            w.write_all(&[u8::from(*ok)])
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn read_capture_event<R: Read>(r: &mut R) -> std::io::Result<Option<CaptureEvent>> {
+    let mut tag = [0u8; 1];
+    match r.read_exact(&mut tag) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+
+    match tag[0] {
+        1 => {
+            let mut ts_buf = [0u8; 8];
+            r.read_exact(&mut ts_buf)?;
+            let data = read_len_bytes(r)?;
+            Ok(Some(CaptureEvent::Packet {
+                ts_us: u64::from_le_bytes(ts_buf),
+                data,
+            }))
+        }
+        2 => {
+            let mut b1 = [0u8; 8];
+            let mut b2 = [0u8; 8];
+            r.read_exact(&mut b1)?;
+            r.read_exact(&mut b2)?;
+            Ok(Some(CaptureEvent::Completed {
+                total_packets: u64::from_le_bytes(b1),
+                duration_ms: u64::from_le_bytes(b2),
+            }))
+        }
+        3 => {
+            let mut flag = [0u8; 1];
+            r.read_exact(&mut flag)?;
+            let what = String::from_utf8_lossy(&read_len_bytes(r)?).into_owned();
+            let why = String::from_utf8_lossy(&read_len_bytes(r)?).into_owned();
+            let next = String::from_utf8_lossy(&read_len_bytes(r)?).into_owned();
+            Ok(Some(CaptureEvent::Error(ActionableCaptureError {
+                what_happened: what,
+                why_it_happened: why,
+                what_to_do_next: next,
+                can_fallback_to_offline: (flag[0] & 0x01) != 0,
+                requires_elevation: (flag[0] & 0x02) != 0,
+            })))
+        }
+        4 => {
+            let mut b1 = [0u8; 8];
+            let mut b2 = [0u8; 8];
+            let mut b3 = [0u8; 8];
+            r.read_exact(&mut b1)?;
+            r.read_exact(&mut b2)?;
+            r.read_exact(&mut b3)?;
+            Ok(Some(CaptureEvent::Progress(CaptureProgress {
+                bytes_read: u64::from_le_bytes(b1),
+                total_bytes: u64::from_le_bytes(b2),
+                packets_read: u64::from_le_bytes(b3),
+            })))
+        }
+        5 => {
+            let mut ts = [0u8; 8];
+            let mut ch = [0u8; 4];
+            let mut bw = [0u8; 2];
+            let mut ok = [0u8; 1];
+            r.read_exact(&mut ts)?;
+            r.read_exact(&mut ch)?;
+            r.read_exact(&mut bw)?;
+            r.read_exact(&mut ok)?;
+            Ok(Some(CaptureEvent::ChannelSwitch {
+                ts_us: u64::from_le_bytes(ts),
+                channel: u32::from_le_bytes(ch),
+                width_mhz: u16::from_le_bytes(bw),
+                ok: ok[0] != 0,
+            }))
+        }
+        other => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unknown capture worker event tag: {other}"),
+        )),
+    }
+}
+
+fn fallback_now_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0)
+}
+
+struct MonitorRestoreOnDrop {
+    adapter_guid: String,
+    restore: bool,
+}
+
+impl MonitorRestoreOnDrop {
+    fn restore_now(&mut self) {
+        if self.restore {
+            let _ = set_adapter_monitor_mode(&self.adapter_guid, CaptureMode::Normal);
+            self.restore = false;
+        }
+    }
+}
+
+impl Drop for MonitorRestoreOnDrop {
+    fn drop(&mut self) {
+        self.restore_now();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    #[test]
+    fn channel_plan_cli_arg_roundtrips() {
+        assert_eq!(LiveChannelPlan::Hopper.to_cli_arg(), "hopper");
+        assert_eq!(LiveChannelPlan::Hopper24Ghz.to_cli_arg(), "hopper:2.4");
+        assert_eq!(LiveChannelPlan::Hopper5Ghz.to_cli_arg(), "hopper:5");
+        assert_eq!(LiveChannelPlan::Hopper6Ghz.to_cli_arg(), "hopper:6");
+        assert_eq!(LiveChannelPlan::Fixed(36).to_cli_arg(), "fixed:36");
+        assert_eq!(
+            LiveChannelPlan::FixedWithWidth(36, ChannelWidth::Width80).to_cli_arg(),
+            "fixed:36:80MHz"
+        );
+        assert_eq!(
+            LiveChannelPlan::from_cli_arg("hopper:5"),
+            LiveChannelPlan::Hopper5Ghz
+        );
+        assert_eq!(
+            LiveChannelPlan::from_cli_arg("fixed:36:80MHz"),
+            LiveChannelPlan::FixedWithWidth(36, ChannelWidth::Width80)
+        );
+        assert_eq!(
+            LiveChannelPlan::from_cli_arg("hopper"),
+            LiveChannelPlan::Hopper
+        );
+        assert_eq!(
+            LiveChannelPlan::from_cli_arg("fixed:36"),
+            LiveChannelPlan::Fixed(36)
+        );
+        assert_eq!(
+            LiveChannelPlan::from_cli_arg("invalid"),
+            LiveChannelPlan::Hopper
+        );
+    }
+
+    #[test]
+    fn stdio_capture_event_framing_roundtrips_all_variants() {
+        let events = vec![
+            CaptureEvent::Progress(CaptureProgress {
+                bytes_read: 1024,
+                total_bytes: 4096,
+                packets_read: 12,
+            }),
+            CaptureEvent::Packet {
+                ts_us: 1_700_000_000_123_456,
+                data: vec![0x00, 0x00, 0x18, 0x00, 0x80, 0x00, 0xff],
+            },
+            CaptureEvent::Error(ActionableCaptureError {
+                what_happened: "Test error".into(),
+                why_it_happened: "Reason".into(),
+                what_to_do_next: "Action".into(),
+                can_fallback_to_offline: true,
+                requires_elevation: true,
+            }),
+            CaptureEvent::Completed {
+                total_packets: 42,
+                duration_ms: 2500,
+            },
+            CaptureEvent::ChannelSwitch {
+                ts_us: 1_700_000_000_500_000,
+                channel: 36,
+                width_mhz: 80,
+                ok: true,
+            },
+        ];
+
+        let mut buf = Vec::new();
+        for ev in &events {
+            write_capture_event(&mut buf, ev).expect("write framed event");
+        }
+
+        let mut cursor = Cursor::new(buf);
+        let mut decoded = Vec::new();
+        while let Some(ev) = read_capture_event(&mut cursor).expect("read framed event") {
+            decoded.push(ev);
+        }
+
+        assert_eq!(decoded.len(), events.len());
+        match (
+            &decoded[0],
+            &decoded[1],
+            &decoded[2],
+            &decoded[3],
+            &decoded[4],
+        ) {
+            (
+                CaptureEvent::Progress(p),
+                CaptureEvent::Packet { ts_us, data },
+                CaptureEvent::Error(err),
+                CaptureEvent::Completed {
+                    total_packets,
+                    duration_ms,
+                },
+                CaptureEvent::ChannelSwitch {
+                    ts_us: sw_ts,
+                    channel,
+                    width_mhz,
+                    ok,
+                },
+            ) => {
+                assert_eq!(p.bytes_read, 1024);
+                assert_eq!(p.total_bytes, 4096);
+                assert_eq!(p.packets_read, 12);
+                assert_eq!(*ts_us, 1_700_000_000_123_456);
+                assert_eq!(data, &[0x00, 0x00, 0x18, 0x00, 0x80, 0x00, 0xff]);
+                assert_eq!(err.what_happened, "Test error");
+                assert!(err.can_fallback_to_offline);
+                assert!(err.requires_elevation);
+                assert_eq!(*total_packets, 42);
+                assert_eq!(*duration_ms, 2500);
+                assert_eq!(*sw_ts, 1_700_000_000_500_000);
+                assert_eq!(*channel, 36);
+                assert_eq!(*width_mhz, 80);
+                assert!(*ok);
+            }
+            other => panic!("unexpected decoded variants: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn combine_windows_monitor_and_npcap_error_passthrough_when_os_err_none() {
+        let npcap_err = ActionableCaptureError {
+            what_happened: "Failed to activate live capture (pcap_activate error).".into(),
+            why_it_happened: "libpcap/Npcap pcap_activate failed (code -1).".into(),
+            what_to_do_next:
+                "Run with Administrator/root privileges and verify your adapter supports Monitor Mode."
+                    .into(),
+            can_fallback_to_offline: true,
+            requires_elevation: false,
+        };
+        let combined = combine_windows_monitor_and_npcap_error(None, npcap_err.clone());
+        assert_eq!(combined, npcap_err);
+    }
+
+    #[test]
+    fn combine_windows_monitor_and_npcap_error_preserves_administrator_for_uac() {
+        let os_err = ActionableCaptureError {
+            what_happened: "Failed to change Monitor Mode ({GUID}).".into(),
+            why_it_happened: "Windows NDIS/wlanapi requires Administrator privileges.".into(),
+            what_to_do_next:
+                "Launch RadAir via 'Run as Administrator' or inspect an offline .pcapng trace."
+                    .into(),
+            can_fallback_to_offline: true,
+            requires_elevation: true,
+        };
+        let npcap_err = ActionableCaptureError {
+            what_happened: "Failed to activate live capture (pcap_activate error).".into(),
+            why_it_happened: "libpcap/Npcap pcap_activate failed (code -8: permission denied)."
+                .into(),
+            what_to_do_next:
+                "Run with Administrator/root privileges and verify your adapter supports Monitor Mode."
+                    .into(),
+            can_fallback_to_offline: false,
+            requires_elevation: true,
+        };
+
+        let combined = combine_windows_monitor_and_npcap_error(Some(os_err), npcap_err);
+        assert!(combined.requires_elevation);
+        assert!(
+            combined.why_it_happened.contains("Administrator"),
+            "why_it_happened must preserve 'Administrator': {}",
+            combined.why_it_happened
+        );
+        assert!(
+            combined
+                .why_it_happened
+                .contains("Windows NDIS/wlanapi requires Administrator privileges")
+        );
+        assert!(
+            combined
+                .why_it_happened
+                .contains("pcap_activate failed (code -8: permission denied)")
+        );
+        assert!(combined.what_to_do_next.contains("Relaunch as Admin (UAC)"));
+        assert!(combined.can_fallback_to_offline);
+    }
+
+    #[test]
+    fn combine_windows_monitor_and_npcap_error_does_not_inject_admin_from_npcap_boilerplate() {
+        let os_err = ActionableCaptureError {
+            what_happened: "Adapter rejected Monitor Mode.".into(),
+            why_it_happened:
+                "Windows driver returned error code 50 for WlanSetInterface (Native 802.11 NetMon may be unsupported)."
+                    .into(),
+            what_to_do_next: "Use a Monitor-capable USB adapter or open a .pcapng trace.".into(),
+            can_fallback_to_offline: true,
+            requires_elevation: false,
+        };
+        let npcap_err = ActionableCaptureError {
+            what_happened: "Failed to activate live capture (pcap_activate error).".into(),
+            why_it_happened: "libpcap/Npcap pcap_activate failed (code -6: interface not up)."
+                .into(),
+            // Generic boilerplate contains "Administrator" — must NOT trigger UAC
+            what_to_do_next:
+                "Run with Administrator/root privileges and verify your adapter supports Monitor Mode."
+                    .into(),
+            can_fallback_to_offline: true,
+            requires_elevation: false,
+        };
+
+        let combined = combine_windows_monitor_and_npcap_error(Some(os_err), npcap_err);
+        assert!(!combined.requires_elevation);
+        assert!(
+            !combined.why_it_happened.contains("Administrator"),
+            "non-admin driver failure must not inject 'Administrator' into why_it_happened: {}",
+            combined.why_it_happened
+        );
+        assert!(
+            combined
+                .why_it_happened
+                .contains("Windows driver returned error code 50")
+        );
+        assert!(
+            combined
+                .why_it_happened
+                .contains("pcap_activate failed (code -6: interface not up)")
+        );
+    }
+
+    #[test]
+    fn elevated_kill_classification_handles_ok_eperm_and_other() {
+        assert_eq!(
+            classify_kill_result(&Ok(()), false),
+            KillDisposition::ReapAndJoin
+        );
+        assert_eq!(
+            classify_kill_result(
+                &Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "already exited"
+                )),
+                true
+            ),
+            KillDisposition::ReapAndJoin
+        );
+        assert_eq!(
+            classify_kill_result(
+                &Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "EPERM"
+                )),
+                false
+            ),
+            KillDisposition::NonBlockingEperm
+        );
+        assert_eq!(
+            classify_kill_result(&Err(std::io::Error::other("unexpected kill error")), false),
+            KillDisposition::NonBlockingOtherError
+        );
+    }
+
+    #[test]
+    fn elevated_stop_timeout_error_messages_are_actionable() {
+        let reap_err = elevated_stop_timeout_error(KillDisposition::ReapAndJoin, "", None);
+        assert!(reap_err.what_happened.contains("timed out"));
+        assert!(reap_err.why_it_happened.contains("1.5s"));
+        assert!(reap_err.can_fallback_to_offline);
+
+        let eperm_err = elevated_stop_timeout_error(KillDisposition::NonBlockingEperm, "", None);
+        assert!(eperm_err.why_it_happened.contains("EPERM"));
+        assert!(eperm_err.what_to_do_next.contains("authentication dialog"));
+        assert!(eperm_err.can_fallback_to_offline);
+
+        let other_err = elevated_stop_timeout_error(
+            KillDisposition::NonBlockingOtherError,
+            "stderr detail",
+            Some("ESRCH"),
+        );
+        assert!(other_err.why_it_happened.contains("ESRCH"));
+        assert!(other_err.why_it_happened.contains("stderr detail"));
+        assert!(other_err.can_fallback_to_offline);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn elevated_child_timeout_kills_reaps_joins_and_emits_error() {
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sleep child");
+
+        let stop_flag = Arc::new(AtomicBool::new(true));
+        let stop_done = Arc::new(AtomicBool::new(false));
+        let stop_watcher = spawn_stop_watcher(
+            child.stdin.take(),
+            Arc::clone(&stop_flag),
+            Arc::clone(&stop_done),
+        );
+
+        let saw_terminal_flag = Arc::new(AtomicBool::new(false));
+        let stdout_done = Arc::new(AtomicBool::new(false));
+        let stdout_done_reader = Arc::clone(&stdout_done);
+        let stdout_handle = child.stdout.take().map(|stdout_pipe| {
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stdout_pipe);
+                while let Ok(Some(_)) = read_capture_event(&mut reader) {}
+                stdout_done_reader.store(true, Ordering::Relaxed);
+                false
+            })
+        });
+        let stderr_handle = child.stderr.take().map(|mut err_pipe| {
+            std::thread::spawn(move || {
+                let mut text = String::new();
+                let _ = err_pipe.read_to_string(&mut text);
+                text
+            })
+        });
+
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        let outcome = wait_or_kill_elevated_child(
+            child,
+            &stop_flag,
+            &stop_done,
+            stop_watcher,
+            &stdout_done,
+            &saw_terminal_flag,
+            stdout_handle,
+            stderr_handle,
+            &tx,
+            Duration::from_millis(50),
+        );
+
+        assert!(matches!(outcome, ElevatedWaitOutcome::TimedOutHandled));
+        assert!(stdout_done.load(Ordering::Relaxed));
+        match rx.try_recv() {
+            Ok(CaptureEvent::Error(err)) => {
+                assert!(err.what_happened.contains("timed out"));
+                assert!(err.can_fallback_to_offline);
+            }
+            other => panic!("expected CaptureEvent::Error on forced kill timeout, got {other:?}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stop_watcher_handles_missing_and_closed_stdin_cleanly() {
+        use std::process::{Command, Stdio};
+
+        // Case 1: missing stdin (None)
+        let stop_flag = Arc::new(AtomicBool::new(true));
+        let stop_done = Arc::new(AtomicBool::new(false));
+        let handle = spawn_stop_watcher(None, Arc::clone(&stop_flag), Arc::clone(&stop_done));
+        handle
+            .join()
+            .expect("stop_watcher with None stdin must join cleanly");
+
+        // Case 2: child exits immediately so write_all hits broken pipe (EPIPE)
+        let mut child = Command::new("true")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn true");
+        let child_stdin = child.stdin.take();
+        let _ = child.wait();
+
+        let stop_flag2 = Arc::new(AtomicBool::new(true));
+        let stop_done2 = Arc::new(AtomicBool::new(false));
+        let handle2 = spawn_stop_watcher(
+            child_stdin,
+            Arc::clone(&stop_flag2),
+            Arc::clone(&stop_done2),
+        );
+        handle2
+            .join()
+            .expect("stop_watcher with closed stdin (EPIPE) must join cleanly");
+    }
+
+    #[test]
+    fn windows_error_50_channel_tune_falls_back_without_aborting() {
+        let err_50 = ActionableCaptureError {
+            what_happened: "Failed to set channel 6.".into(),
+            why_it_happened:
+                "WlanSetInterface error code 50 (ERROR_NOT_SUPPORTED: Windows driver does not support programmatic channel tuning)"
+                    .into(),
+            what_to_do_next: String::new(),
+            can_fallback_to_offline: true,
+            requires_elevation: false,
+        };
+        let err_5 = ActionableCaptureError {
+            what_happened: "Failed to set channel 6.".into(),
+            why_it_happened: "WlanSetInterface error code 5 (Access Denied)".into(),
+            what_to_do_next: String::new(),
+            can_fallback_to_offline: true,
+            requires_elevation: true,
+        };
+
+        assert!(should_fallback_on_channel_tune_error(true, &err_50));
+        assert!(!should_fallback_on_channel_tune_error(true, &err_5));
+        assert!(!should_fallback_on_channel_tune_error(false, &err_50));
+        assert!(should_suppress_error_50_switch(true, &Err(err_50.clone())));
+        assert!(!should_suppress_error_50_switch(true, &Ok(())));
+        assert!(!should_suppress_error_50_switch(true, &Err(err_5)));
+        assert!(!should_suppress_error_50_switch(false, &Err(err_50)));
+    }
+}

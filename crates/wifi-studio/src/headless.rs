@@ -1,0 +1,1682 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Headless CLI automation (`analyze`, `diff`, `frames`, `qbss`, `timeline`, `unexplained`,
+//! `whatif`, `validate`, `vendor-ie`) without spawning a GUI window.
+
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+use wifi_core::filter::FilterPredicate;
+use wifi_core::{
+    CaptureAnalyzer, FRAME_EXPORT_CSV_HEADER, FcsFilterMode, FilterQuery, FrameExportRow,
+    MacPseudonymizer, ObservationSeverity, ProvenanceMetadata, RfPolicyProfile, WhatIfConfig,
+    WhatIfScenarioReport, compute_unexplained_occupancy, diff_snapshots, synth_pcap,
+    validate_what_if_before_after, write_frame_csv_row, write_frame_jsonl_row,
+};
+
+use crate::state::{RadAirState, ReportExportOptions};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadlessFormat {
+    Json,
+    Markdown,
+    Html,
+    Csv,
+    Jsonl,
+    PrescriptionMd,
+    PrescriptionHtml,
+    PrescriptionJson,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnalyzeCliArgs {
+    pub input: String,
+    pub format: HeadlessFormat,
+    pub out_path: Option<PathBuf>,
+    pub filter: Option<String>,
+    pub policy: RfPolicyProfile,
+    pub psk: Option<String>,
+    pub anonymize_key: Option<String>,
+    pub keep_oui: bool,
+    pub deterministic: bool,
+    pub no_header_comments: bool,
+    pub fail_on_wids: bool,
+    pub fail_on_critical: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffCliArgs {
+    pub before: String,
+    pub after: String,
+    pub format: HeadlessFormat,
+    pub out_path: Option<PathBuf>,
+    pub filter: Option<String>,
+    pub anonymize_key: Option<String>,
+    pub keep_oui: bool,
+    pub deterministic: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FramesCliArgs {
+    pub input: String,
+    pub jsonl: bool,
+    pub out_path: Option<PathBuf>,
+    pub filter: Option<String>,
+    pub psk: Option<String>,
+    pub anonymize_key: Option<String>,
+    pub keep_oui: bool,
+    pub deterministic: bool,
+    pub no_header_comments: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QbssCliArgs {
+    pub input: String,
+    pub jsonl: bool,
+    pub out_path: Option<PathBuf>,
+    pub anonymize_key: Option<String>,
+    pub keep_oui: bool,
+    pub deterministic: bool,
+    pub no_header_comments: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineCliArgs {
+    pub input: String,
+    pub jsonl: bool,
+    pub out_path: Option<PathBuf>,
+    pub filter: Option<String>,
+    pub deterministic: bool,
+    pub no_header_comments: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnexplainedCliArgs {
+    pub input: String,
+    pub format: HeadlessFormat,
+    pub out_path: Option<PathBuf>,
+    pub filter: Option<String>,
+    pub deterministic: bool,
+    pub no_header_comments: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WhatIfCliArgs {
+    pub input: String,
+    pub disable_11b: bool,
+    pub retry_cap_pct: Option<f32>,
+    pub beacon_mult: u8,
+    pub filter: Option<String>,
+    pub out_path: Option<PathBuf>,
+    pub anonymize_key: Option<String>,
+    pub keep_oui: bool,
+    pub deterministic: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidateCliArgs {
+    pub scenario_path: PathBuf,
+    pub before: String,
+    pub after: String,
+    pub format: HeadlessFormat,
+    pub out_path: Option<PathBuf>,
+    pub anonymize_key: Option<String>,
+    pub keep_oui: bool,
+    pub deterministic: bool,
+    pub no_header_comments: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VendorIeCliArgs {
+    pub input: String,
+    pub jsonl: bool,
+    pub out_path: Option<PathBuf>,
+    pub filter: Option<String>,
+    pub anonymize_key: Option<String>,
+    pub keep_oui: bool,
+    pub deterministic: bool,
+    pub no_header_comments: bool,
+}
+
+fn parse_format(raw: &str) -> Result<HeadlessFormat, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "json" => Ok(HeadlessFormat::Json),
+        "jsonl" => Ok(HeadlessFormat::Jsonl),
+        "md" | "markdown" => Ok(HeadlessFormat::Markdown),
+        "html" | "htm" => Ok(HeadlessFormat::Html),
+        "csv" => Ok(HeadlessFormat::Csv),
+        "prescription-md" => Ok(HeadlessFormat::PrescriptionMd),
+        "prescription-html" => Ok(HeadlessFormat::PrescriptionHtml),
+        "prescription-json" => Ok(HeadlessFormat::PrescriptionJson),
+        other => Err(format!(
+            "Unsupported --format '{other}'. Expected json, md, html, csv, jsonl, prescription-md, prescription-html, or prescription-json."
+        )),
+    }
+}
+
+fn write_output_file(path: &Path, body: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create output dir: {e}"))?;
+    }
+    std::fs::write(path, body)
+        .map_err(|e| format!("Failed to write output '{}': {e}", path.display()))
+}
+
+/// Parses arguments following `radair analyze ...`.
+pub fn parse_analyze_args(args: &[String]) -> Result<AnalyzeCliArgs, String> {
+    let mut input: Option<String> = None;
+    let mut format = HeadlessFormat::Json;
+    let mut out_path = None;
+    let mut filter = None;
+    let mut policy = RfPolicyProfile::Default;
+    let mut psk = None;
+    let mut anonymize_key = None;
+    let mut keep_oui = false;
+    let mut deterministic = false;
+    let mut no_header_comments = false;
+    let mut fail_on_wids = false;
+    let mut fail_on_critical = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sample" => input = Some("--sample".to_owned()),
+            "--format" | "-f" => {
+                i += 1;
+                format = parse_format(args.get(i).ok_or("--format requires a value")?)?;
+            }
+            "--out" | "-o" => {
+                i += 1;
+                out_path = Some(PathBuf::from(
+                    args.get(i).ok_or("--out requires a file path")?,
+                ));
+            }
+            "--filter" => {
+                i += 1;
+                filter = Some(
+                    args.get(i)
+                        .ok_or("--filter requires a Filter DSL string")?
+                        .clone(),
+                );
+            }
+            "--policy" => {
+                i += 1;
+                policy = RfPolicyProfile::from_slug(
+                    args.get(i).ok_or("--policy requires a profile name")?,
+                );
+            }
+            "--psk" => {
+                i += 1;
+                psk = Some(
+                    args.get(i)
+                        .ok_or("--psk requires 'SSID:passphrase' or 'PMK:<hex>'")?
+                        .clone(),
+                );
+            }
+            "--anonymize-macs" => {
+                i += 1;
+                anonymize_key = Some(args.get(i).ok_or("--anonymize-macs requires KEY")?.clone());
+            }
+            "--keep-oui" => keep_oui = true,
+            "--deterministic" => deterministic = true,
+            "--no-header-comments" => no_header_comments = true,
+            "--fail-on-wids" => fail_on_wids = true,
+            "--fail-on-critical" => fail_on_critical = true,
+            other if other.starts_with('-') => {
+                return Err(format!("Unknown option for 'analyze': {other}"));
+            }
+            positional => {
+                if input.is_none() {
+                    input = Some(positional.to_owned());
+                } else {
+                    return Err(format!(
+                        "Unexpected extra positional argument: {positional}"
+                    ));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let input = input.ok_or("Missing input trace path (or '--sample') for 'analyze'.")?;
+    Ok(AnalyzeCliArgs {
+        input,
+        format,
+        out_path,
+        filter,
+        policy,
+        psk,
+        anonymize_key,
+        keep_oui,
+        deterministic,
+        no_header_comments,
+        fail_on_wids,
+        fail_on_critical,
+    })
+}
+
+/// Parses arguments following `radair diff <BEFORE> <AFTER> ...`.
+pub fn parse_diff_args(args: &[String]) -> Result<DiffCliArgs, String> {
+    let mut positionals: Vec<String> = Vec::new();
+    let mut format = HeadlessFormat::Markdown;
+    let mut out_path = None;
+    let mut filter = None;
+    let mut anonymize_key = None;
+    let mut keep_oui = false;
+    let mut deterministic = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sample" => positionals.push("--sample".to_owned()),
+            "--format" | "-f" => {
+                i += 1;
+                format = parse_format(args.get(i).ok_or("--format requires a value")?)?;
+            }
+            "--out" | "-o" => {
+                i += 1;
+                out_path = Some(PathBuf::from(
+                    args.get(i).ok_or("--out requires a file path")?,
+                ));
+            }
+            "--filter" => {
+                i += 1;
+                filter = Some(
+                    args.get(i)
+                        .ok_or("--filter requires a Filter DSL string")?
+                        .clone(),
+                );
+            }
+            "--anonymize-macs" => {
+                i += 1;
+                anonymize_key = Some(args.get(i).ok_or("--anonymize-macs requires KEY")?.clone());
+            }
+            "--keep-oui" => keep_oui = true,
+            "--deterministic" => deterministic = true,
+            other if other.starts_with('-') => {
+                return Err(format!("Unknown option for 'diff': {other}"));
+            }
+            positional => positionals.push(positional.to_owned()),
+        }
+        i += 1;
+    }
+
+    if positionals.len() != 2 {
+        return Err(
+            "Expected exactly 2 trace inputs for 'diff': radair diff <BEFORE> <AFTER>".into(),
+        );
+    }
+
+    Ok(DiffCliArgs {
+        before: positionals[0].clone(),
+        after: positionals[1].clone(),
+        format,
+        out_path,
+        filter,
+        anonymize_key,
+        keep_oui,
+        deterministic,
+    })
+}
+
+/// Parses arguments following `radair frames ...`.
+pub fn parse_frames_args(args: &[String]) -> Result<FramesCliArgs, String> {
+    let mut input: Option<String> = None;
+    let mut jsonl = false;
+    let mut out_path = None;
+    let mut filter = None;
+    let mut psk = None;
+    let mut anonymize_key = None;
+    let mut keep_oui = false;
+    let mut deterministic = false;
+    let mut no_header_comments = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sample" => input = Some("--sample".to_owned()),
+            "--format" | "-f" => {
+                i += 1;
+                let v = args.get(i).ok_or("--format requires csv or jsonl")?;
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "csv" => jsonl = false,
+                    "jsonl" => jsonl = true,
+                    other => {
+                        return Err(format!(
+                            "Unsupported --format '{other}' for 'frames'. Expected csv or jsonl."
+                        ));
+                    }
+                }
+            }
+            "--out" | "-o" => {
+                i += 1;
+                out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires path")?));
+            }
+            "--filter" => {
+                i += 1;
+                filter = Some(args.get(i).ok_or("--filter requires DSL")?.clone());
+            }
+            "--psk" => {
+                i += 1;
+                psk = Some(args.get(i).ok_or("--psk requires key spec")?.clone());
+            }
+            "--anonymize-macs" => {
+                i += 1;
+                anonymize_key = Some(args.get(i).ok_or("--anonymize-macs requires KEY")?.clone());
+            }
+            "--keep-oui" => keep_oui = true,
+            "--deterministic" => deterministic = true,
+            "--no-header-comments" => no_header_comments = true,
+            other if other.starts_with('-') => {
+                return Err(format!("Unknown option for 'frames': {other}"));
+            }
+            pos => {
+                if input.is_none() {
+                    input = Some(pos.to_owned());
+                } else {
+                    return Err(format!("Unexpected extra argument: {pos}"));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    Ok(FramesCliArgs {
+        input: input.ok_or("Missing trace path or '--sample' for 'frames'.")?,
+        jsonl,
+        out_path,
+        filter,
+        psk,
+        anonymize_key,
+        keep_oui,
+        deterministic,
+        no_header_comments,
+    })
+}
+
+/// Parses arguments following `radair qbss ...`.
+pub fn parse_qbss_args(args: &[String]) -> Result<QbssCliArgs, String> {
+    let mut input: Option<String> = None;
+    let mut jsonl = false;
+    let mut out_path = None;
+    let mut anonymize_key = None;
+    let mut keep_oui = false;
+    let mut deterministic = false;
+    let mut no_header_comments = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sample" => input = Some("--sample".to_owned()),
+            "--format" | "-f" => {
+                i += 1;
+                let v = args.get(i).ok_or("--format requires csv or jsonl")?;
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "csv" => jsonl = false,
+                    "jsonl" => jsonl = true,
+                    other => return Err(format!("Unsupported --format '{other}' for 'qbss'.")),
+                }
+            }
+            "--out" | "-o" => {
+                i += 1;
+                out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires path")?));
+            }
+            "--anonymize-macs" => {
+                i += 1;
+                anonymize_key = Some(args.get(i).ok_or("--anonymize-macs requires KEY")?.clone());
+            }
+            "--keep-oui" => keep_oui = true,
+            "--deterministic" => deterministic = true,
+            "--no-header-comments" => no_header_comments = true,
+            other if other.starts_with('-') => {
+                return Err(format!("Unknown option for 'qbss': {other}"));
+            }
+            pos => {
+                if input.is_none() {
+                    input = Some(pos.to_owned());
+                } else {
+                    return Err(format!("Unexpected extra argument: {pos}"));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    Ok(QbssCliArgs {
+        input: input.ok_or("Missing trace path or '--sample' for 'qbss'.")?,
+        jsonl,
+        out_path,
+        anonymize_key,
+        keep_oui,
+        deterministic,
+        no_header_comments,
+    })
+}
+
+/// Parses arguments following `radair timeline ...`.
+pub fn parse_timeline_args(args: &[String]) -> Result<TimelineCliArgs, String> {
+    let mut input: Option<String> = None;
+    let mut jsonl = false;
+    let mut out_path = None;
+    let mut filter = None;
+    let mut deterministic = false;
+    let mut no_header_comments = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sample" => input = Some("--sample".to_owned()),
+            "--per-second" => {}
+            "--format" | "-f" => {
+                i += 1;
+                let v = args.get(i).ok_or("--format requires csv or jsonl")?;
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "csv" => jsonl = false,
+                    "jsonl" => jsonl = true,
+                    other => {
+                        return Err(format!("Unsupported --format '{other}' for 'timeline'."));
+                    }
+                }
+            }
+            "--out" | "-o" => {
+                i += 1;
+                out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires path")?));
+            }
+            "--filter" => {
+                i += 1;
+                filter = Some(args.get(i).ok_or("--filter requires DSL")?.clone());
+            }
+            "--deterministic" => deterministic = true,
+            "--no-header-comments" => no_header_comments = true,
+            other if other.starts_with('-') => {
+                return Err(format!("Unknown option for 'timeline': {other}"));
+            }
+            pos => {
+                if input.is_none() {
+                    input = Some(pos.to_owned());
+                } else {
+                    return Err(format!("Unexpected extra argument: {pos}"));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    Ok(TimelineCliArgs {
+        input: input.ok_or("Missing trace path or '--sample' for 'timeline'.")?,
+        jsonl,
+        out_path,
+        filter,
+        deterministic,
+        no_header_comments,
+    })
+}
+
+/// Parses arguments following `radair unexplained ...`.
+pub fn parse_unexplained_args(args: &[String]) -> Result<UnexplainedCliArgs, String> {
+    let mut input: Option<String> = None;
+    let mut format = HeadlessFormat::Csv;
+    let mut out_path = None;
+    let mut filter = None;
+    let mut deterministic = false;
+    let mut no_header_comments = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sample" => input = Some("--sample".to_owned()),
+            "--format" | "-f" => {
+                i += 1;
+                format = parse_format(args.get(i).ok_or("--format requires csv, json, or md")?)?;
+            }
+            "--out" | "-o" => {
+                i += 1;
+                out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires path")?));
+            }
+            "--filter" => {
+                i += 1;
+                filter = Some(args.get(i).ok_or("--filter requires DSL")?.clone());
+            }
+            "--deterministic" => deterministic = true,
+            "--no-header-comments" => no_header_comments = true,
+            other if other.starts_with('-') => {
+                return Err(format!("Unknown option for 'unexplained': {other}"));
+            }
+            pos => {
+                if input.is_none() {
+                    input = Some(pos.to_owned());
+                } else {
+                    return Err(format!("Unexpected extra argument: {pos}"));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    Ok(UnexplainedCliArgs {
+        input: input.ok_or("Missing trace path or '--sample' for 'unexplained'.")?,
+        format,
+        out_path,
+        filter,
+        deterministic,
+        no_header_comments,
+    })
+}
+
+/// Parses arguments following `radair whatif ...`.
+pub fn parse_whatif_args(args: &[String]) -> Result<WhatIfCliArgs, String> {
+    let mut input: Option<String> = None;
+    let mut disable_11b = false;
+    let mut retry_cap_pct = None;
+    let mut beacon_mult = 1u8;
+    let mut filter = None;
+    let mut out_path = None;
+    let mut anonymize_key = None;
+    let mut keep_oui = false;
+    let mut deterministic = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sample" => input = Some("--sample".to_owned()),
+            "--disable-11b" => disable_11b = true,
+            "--retry-cap" => {
+                i += 1;
+                let v = args.get(i).ok_or("--retry-cap requires percentage")?;
+                retry_cap_pct = Some(
+                    v.parse::<f32>()
+                        .map_err(|_| format!("Invalid --retry-cap '{v}'"))?
+                        .clamp(1.0, 99.0),
+                );
+            }
+            "--beacon-mult" => {
+                i += 1;
+                let v = args.get(i).ok_or("--beacon-mult requires 1, 2, or 3")?;
+                beacon_mult = v
+                    .parse::<u8>()
+                    .map_err(|_| format!("Invalid --beacon-mult '{v}'"))?
+                    .clamp(1, 4);
+            }
+            "--filter" => {
+                i += 1;
+                filter = Some(args.get(i).ok_or("--filter requires DSL")?.clone());
+            }
+            "--out" | "-o" => {
+                i += 1;
+                out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires path")?));
+            }
+            "--anonymize-macs" => {
+                i += 1;
+                anonymize_key = Some(args.get(i).ok_or("--anonymize-macs requires KEY")?.clone());
+            }
+            "--keep-oui" => keep_oui = true,
+            "--deterministic" => deterministic = true,
+            other if other.starts_with('-') => {
+                return Err(format!("Unknown option for 'whatif': {other}"));
+            }
+            pos => {
+                if input.is_none() {
+                    input = Some(pos.to_owned());
+                } else {
+                    return Err(format!("Unexpected extra argument: {pos}"));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    Ok(WhatIfCliArgs {
+        input: input.ok_or("Missing trace path or '--sample' for 'whatif'.")?,
+        disable_11b,
+        retry_cap_pct,
+        beacon_mult,
+        filter,
+        out_path,
+        anonymize_key,
+        keep_oui,
+        deterministic,
+    })
+}
+
+/// Parses arguments following `radair validate ...`.
+pub fn parse_validate_args(args: &[String]) -> Result<ValidateCliArgs, String> {
+    let mut scenario_path = None;
+    let mut before = None;
+    let mut after = None;
+    let mut format = HeadlessFormat::Markdown;
+    let mut out_path = None;
+    let mut anonymize_key = None;
+    let mut keep_oui = false;
+    let mut deterministic = false;
+    let mut no_header_comments = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--scenario" | "-s" => {
+                i += 1;
+                scenario_path = Some(PathBuf::from(
+                    args.get(i).ok_or("--scenario requires JSON file path")?,
+                ));
+            }
+            "--before" | "-b" => {
+                i += 1;
+                before = Some(args.get(i).ok_or("--before requires trace path")?.clone());
+            }
+            "--after" | "-a" => {
+                i += 1;
+                after = Some(args.get(i).ok_or("--after requires trace path")?.clone());
+            }
+            "--format" | "-f" => {
+                i += 1;
+                format = parse_format(args.get(i).ok_or("--format requires md, json, or csv")?)?;
+            }
+            "--out" | "-o" => {
+                i += 1;
+                out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires path")?));
+            }
+            "--anonymize-macs" => {
+                i += 1;
+                anonymize_key = Some(args.get(i).ok_or("--anonymize-macs requires KEY")?.clone());
+            }
+            "--keep-oui" => keep_oui = true,
+            "--deterministic" => deterministic = true,
+            "--no-header-comments" => no_header_comments = true,
+            other => return Err(format!("Unknown option for 'validate': {other}")),
+        }
+        i += 1;
+    }
+
+    Ok(ValidateCliArgs {
+        scenario_path: scenario_path.ok_or("Missing --scenario SCENARIO.json for 'validate'.")?,
+        before: before.ok_or("Missing --before A.pcapng for 'validate'.")?,
+        after: after.ok_or("Missing --after B.pcapng for 'validate'.")?,
+        format,
+        out_path,
+        anonymize_key,
+        keep_oui,
+        deterministic,
+        no_header_comments,
+    })
+}
+
+/// Parses arguments following `radair vendor-ie ...`.
+pub fn parse_vendor_ie_args(args: &[String]) -> Result<VendorIeCliArgs, String> {
+    let mut input: Option<String> = None;
+    let mut jsonl = false;
+    let mut out_path = None;
+    let mut filter = None;
+    let mut anonymize_key = None;
+    let mut keep_oui = false;
+    let mut deterministic = false;
+    let mut no_header_comments = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sample" => input = Some("--sample".to_owned()),
+            "--format" | "-f" => {
+                i += 1;
+                let v = args.get(i).ok_or("--format requires csv or jsonl")?;
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "csv" => jsonl = false,
+                    "jsonl" => jsonl = true,
+                    other => {
+                        return Err(format!("Unsupported --format '{other}' for 'vendor-ie'."));
+                    }
+                }
+            }
+            "--out" | "-o" => {
+                i += 1;
+                out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires path")?));
+            }
+            "--filter" => {
+                i += 1;
+                filter = Some(args.get(i).ok_or("--filter requires DSL")?.clone());
+            }
+            "--anonymize-macs" => {
+                i += 1;
+                anonymize_key = Some(args.get(i).ok_or("--anonymize-macs requires KEY")?.clone());
+            }
+            "--keep-oui" => keep_oui = true,
+            "--deterministic" => deterministic = true,
+            "--no-header-comments" => no_header_comments = true,
+            other if other.starts_with('-') => {
+                return Err(format!("Unknown option for 'vendor-ie': {other}"));
+            }
+            pos => {
+                if input.is_none() {
+                    input = Some(pos.to_owned());
+                } else {
+                    return Err(format!("Unexpected extra argument: {pos}"));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    Ok(VendorIeCliArgs {
+        input: input.ok_or("Missing trace path or '--sample' for 'vendor-ie'.")?,
+        jsonl,
+        out_path,
+        filter,
+        anonymize_key,
+        keep_oui,
+        deterministic,
+        no_header_comments,
+    })
+}
+
+fn load_state_sync(
+    source: &str,
+    policy: RfPolicyProfile,
+    psk: Option<&str>,
+    filter: Option<&str>,
+) -> Result<RadAirState, String> {
+    let mut state = RadAirState::new();
+    let mut obs_policy = wifi_core::ObservationPolicy::from_profile(policy);
+    obs_policy.authorized_aps = state.config.authorized_aps.clone();
+    state.analyzer.policy = obs_policy;
+
+    if source == "--sample" {
+        state.load_sample_capture();
+        if let Some(p) = psk {
+            state.wpa_psk_input = p.to_owned();
+            state.apply_wpa_psk();
+        }
+        if let Some(f) = filter {
+            state.filter_text = f.to_owned();
+            state.rebuild_snapshot();
+        }
+        return Ok(state);
+    }
+
+    if let Some(p) = psk {
+        state.stage_wpa_keyring_from_str(p);
+    }
+    let query = filter.map(FilterQuery::parse).unwrap_or_default();
+    let keep_raw = query
+        .predicates
+        .iter()
+        .any(|p| matches!(p, FilterPredicate::DecryptedOnly));
+
+    let path = Path::new(source);
+    let dwell_path = wifi_capture::offline::dwell_sidecar_path(path);
+    if let Ok(segs) = wifi_capture::offline::read_dwell_csv(&dwell_path) {
+        state.analyzer.set_dwell_segments(segs);
+    }
+
+    let mut loaded = 0usize;
+    wifi_capture::offline::read_file_packets(
+        path,
+        |ts_us, mut data| {
+            if data.len() > crate::state::MAX_PACKET_BYTES {
+                data.truncate(crate::state::MAX_PACKET_BYTES);
+                data.shrink_to_fit();
+            }
+            let meta = state
+                .analyzer
+                .ingest_radiotap_packet(&data, ts_us)
+                .map(|f| crate::state::PacketFilterMeta::from_frame(&f));
+            if keep_raw {
+                while !state.raw_packets.is_empty()
+                    && (state.raw_packets.len() >= crate::state::MAX_RAW_PACKETS
+                        || state.raw_buffer_bytes.saturating_add(data.len())
+                            > crate::state::MAX_RAW_BUFFER_BYTES)
+                {
+                    if let Some((_, evicted)) = state.raw_packets.pop_front() {
+                        state.raw_buffer_bytes =
+                            state.raw_buffer_bytes.saturating_sub(evicted.len());
+                    }
+                    state.raw_packet_meta.pop_front();
+                }
+                state.raw_buffer_bytes = state.raw_buffer_bytes.saturating_add(data.len());
+                state.raw_packets.push_back((ts_us, data));
+                state.raw_packet_meta.push_back(meta);
+            }
+            loaded += 1;
+            true
+        },
+        |_| {},
+    )
+    .map_err(|e| format!("{}: {}", e.what_happened, e.why_it_happened))?;
+
+    state.last_file_metadata = wifi_capture::offline::read_pcapng_capture_metadata(path).ok();
+    state.source_label = format!("{source} ({loaded} frames)");
+    if let Some(f) = filter {
+        state.filter_text = f.to_owned();
+    }
+    state.rebuild_snapshot();
+    Ok(state)
+}
+
+/// Runs headless `analyze`, returning `(exit_code, report_text)` on success.
+pub fn execute_analyze(args: &AnalyzeCliArgs) -> Result<(i32, String), String> {
+    let state = load_state_sync(
+        &args.input,
+        args.policy,
+        args.psk.as_deref(),
+        args.filter.as_deref(),
+    )?;
+    let opts = ReportExportOptions {
+        cli_args: format!("analyze {}", args.input),
+        anonymize_key: args.anonymize_key.clone(),
+        keep_oui: args.keep_oui,
+        deterministic: args.deterministic,
+        include_csv_comments: !args.no_header_comments,
+    };
+    let report = match args.format {
+        HeadlessFormat::Json => state.build_audit_report_json_with_opts(&opts),
+        HeadlessFormat::Markdown => state.build_audit_report_markdown_with_opts(&opts),
+        HeadlessFormat::Html => state.build_audit_report_html_with_opts(&opts),
+        HeadlessFormat::Csv => state.build_audit_report_csv_with_opts(&opts),
+        HeadlessFormat::PrescriptionMd => state.build_prescription_report_markdown(&opts),
+        HeadlessFormat::PrescriptionHtml => state.build_prescription_report_html(&opts),
+        HeadlessFormat::PrescriptionJson => state.build_prescription_report_json(&opts),
+        HeadlessFormat::Jsonl => state.build_audit_report_json_with_opts(&opts),
+    };
+    if let Some(ref out_path) = args.out_path {
+        write_output_file(out_path, &report)?;
+    }
+
+    let has_wids = state.snapshot.observations.iter().any(|o| o.kind.is_wids());
+    let has_crit = state
+        .snapshot
+        .observations
+        .iter()
+        .any(|o| o.severity == ObservationSeverity::Critical);
+    let code = if (args.fail_on_wids && has_wids) || (args.fail_on_critical && has_crit) {
+        2
+    } else {
+        0
+    };
+    Ok((code, report))
+}
+
+/// Runs headless `diff`, returning `(exit_code, report_text)` on success.
+pub fn execute_diff(args: &DiffCliArgs) -> Result<(i32, String), String> {
+    let before_state = load_state_sync(
+        &args.before,
+        RfPolicyProfile::Default,
+        None,
+        args.filter.as_deref(),
+    )?;
+    let after_state = load_state_sync(
+        &args.after,
+        RfPolicyProfile::Default,
+        None,
+        args.filter.as_deref(),
+    )?;
+    let opts = ReportExportOptions {
+        cli_args: format!("diff {} {}", args.before, args.after),
+        anonymize_key: args.anonymize_key.clone(),
+        keep_oui: args.keep_oui,
+        deterministic: args.deterministic,
+        include_csv_comments: true,
+    };
+    let pseudo = args
+        .anonymize_key
+        .as_deref()
+        .map(|k| MacPseudonymizer::new(k, args.keep_oui));
+    let prov = before_state.build_provenance(&opts);
+    let diff = diff_snapshots(&before_state.snapshot, &after_state.snapshot);
+    let report = match args.format {
+        HeadlessFormat::Json => {
+            diff.to_json_with_opts(&args.before, &args.after, Some(&prov), pseudo.as_ref())
+        }
+        _ => diff.to_markdown_with_opts(&args.before, &args.after, Some(&prov), pseudo.as_ref()),
+    };
+    if let Some(ref out_path) = args.out_path {
+        write_output_file(out_path, &report)?;
+    }
+    Ok((0, report))
+}
+
+fn build_streaming_provenance(args: &FramesCliArgs) -> ProvenanceMetadata {
+    let mut prov = ProvenanceMetadata::new(&args.input, "frames-stream", args.deterministic);
+    prov.cli_args = format!("frames {}", args.input);
+    prov.filter_dsl = args.filter.clone();
+    prov.anonymized_macs = args.anonymize_key.is_some();
+    prov.keep_oui = args.keep_oui;
+    if args.input == "--sample" {
+        let b = synth_pcap::generate_sample_pcapng_bytes();
+        prov.input_bytes = Some(b.len() as u64);
+        prov.input_sha256 = Some(wifi_core::sha256_hex_bytes(&b));
+    } else if let Ok(meta) =
+        wifi_capture::offline::read_pcapng_capture_metadata(Path::new(&args.input))
+    {
+        prov.input_bytes = Some(meta.file_bytes);
+        prov.input_sha256 = Some(meta.file_sha256);
+        prov.pcapng_shb_hardware = meta.shb_hardware;
+        prov.pcapng_shb_os = meta.shb_os;
+        prov.pcapng_if_name = meta.if_name;
+    }
+    prov
+}
+
+fn frame_matches_filter(
+    query: &FilterQuery,
+    frame: &wifi_core::ParsedFrame,
+    raw: &[u8],
+    analyzer: &CaptureAnalyzer,
+) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let meta_opt = frame.bssid.and_then(|b| analyzer.catalog.get(&b));
+    let ssid_lower = meta_opt
+        .map(|m| m.ssid.to_ascii_lowercase())
+        .or_else(|| {
+            frame
+                .ies
+                .as_ref()
+                .and_then(|ies| ies.ssid.as_ref())
+                .map(|s| s.to_ascii_lowercase())
+        })
+        .unwrap_or_default();
+    let bssid_lower = frame
+        .bssid
+        .map(|m| m.to_string().to_ascii_lowercase())
+        .unwrap_or_default();
+    let sta_lower = frame
+        .station_mac
+        .map(|m| m.to_string().to_ascii_lowercase())
+        .unwrap_or_default();
+    let subtype_lower = frame.subtype.label().to_ascii_lowercase();
+    let phy_lower = frame.airtime.phy.short_label().to_ascii_lowercase();
+
+    query.eval_with(|pred| match pred {
+        FilterPredicate::Channel(ch) => frame.channel == *ch,
+        FilterPredicate::Band(b) => frame.band == *b,
+        FilterPredicate::ChannelWidthMhz(w) => frame.airtime.bw_mhz == *w,
+        FilterPredicate::PhyContains(q) => phy_lower.contains(q),
+        FilterPredicate::FrameKindMatch(k) => frame.kind == *k,
+        FilterPredicate::SubtypeContains(q) => subtype_lower.contains(q),
+        FilterPredicate::StationContains(q) => sta_lower.contains(q),
+        FilterPredicate::BssidContains(q) => bssid_lower.contains(q),
+        FilterPredicate::SsidContains(q) => ssid_lower.contains(q),
+        FilterPredicate::VendorContains(q) => {
+            meta_opt.is_some_and(|m| m.vendor_short.to_ascii_lowercase().contains(q))
+        }
+        FilterPredicate::SecurityContains(q) => {
+            meta_opt.is_some_and(|m| m.security.label().to_ascii_lowercase().contains(q))
+        }
+        FilterPredicate::MinRssiDbm(min) => frame.rssi_dbm.is_some_and(|r| r >= *min),
+        FilterPredicate::MaxRssiDbm(max) => frame.rssi_dbm.is_some_and(|r| r <= *max),
+        FilterPredicate::HasIeTag(tag) => frame
+            .ies
+            .as_ref()
+            .is_some_and(|ies| ies.ies.iter().any(|d| d.tag_id == *tag)),
+        FilterPredicate::HasVendorOui(oui) => frame.ies.as_ref().is_some_and(|ies| {
+            ies.ies
+                .iter()
+                .any(|d| d.tag_id == 0xDD && d.raw_payload.get(0..3) == Some(&oui[..]))
+        }),
+        FilterPredicate::DecryptedOnly => {
+            frame.protected && analyzer.wpa_decryptor.try_decrypt_frame(raw).is_some()
+        }
+        FilterPredicate::FreeText(q) => {
+            ssid_lower.contains(q)
+                || bssid_lower.contains(q)
+                || sta_lower.contains(q)
+                || meta_opt.is_some_and(|m| m.vendor_short.to_ascii_lowercase().contains(q))
+        }
+        FilterPredicate::MinRetryPct(_)
+        | FilterPredicate::MinAirtimePct(_)
+        | FilterPredicate::HasWarning
+        | FilterPredicate::HasWids => true,
+    })
+}
+
+/// Streams per-frame metrics directly to `writer` in O(1) memory with 1-based `frame_no`.
+pub fn execute_frames_to_writer<W: Write>(
+    args: &FramesCliArgs,
+    writer: &mut W,
+) -> Result<u64, String> {
+    let mut analyzer = if let Some(ref psk) = args.psk {
+        let mut st = RadAirState::new();
+        st.stage_wpa_keyring_from_str(psk);
+        std::mem::take(&mut st.analyzer)
+    } else {
+        CaptureAnalyzer::new(FcsFilterMode::AcceptValidOnly)
+    };
+    let query = args
+        .filter
+        .as_deref()
+        .map(FilterQuery::parse)
+        .unwrap_or_default();
+    let pseudo = args
+        .anonymize_key
+        .as_deref()
+        .map(|k| MacPseudonymizer::new(k, args.keep_oui));
+
+    if !args.jsonl {
+        if !args.no_header_comments {
+            let prov = build_streaming_provenance(args);
+            if let Err(e) = writer.write_all(prov.to_csv_comment_header().as_bytes()) {
+                if e.kind() == std::io::ErrorKind::BrokenPipe {
+                    return Ok(0);
+                }
+                return Err(format!("Failed writing CSV provenance: {e}"));
+            }
+        }
+        if let Err(e) = write!(writer, "{FRAME_EXPORT_CSV_HEADER}") {
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                return Ok(0);
+            }
+            return Err(format!("Failed writing frames CSV header: {e}"));
+        }
+    }
+
+    let mut frame_no = 0u64;
+    let mut first_ts: Option<u64> = None;
+    let mut write_err: Option<String> = None;
+    let mut broken_pipe = false;
+    let mut emit_pkt = |ts_us: u64, data: &[u8]| -> bool {
+        frame_no += 1;
+        let f_start = *first_ts.get_or_insert(ts_us);
+        let rel_ts_us = ts_us.saturating_sub(f_start);
+        match analyzer.ingest_radiotap_packet(data, ts_us) {
+            Some(parsed) => {
+                if !frame_matches_filter(&query, &parsed, data, &analyzer) {
+                    return true;
+                }
+                let row =
+                    FrameExportRow::from_parsed(frame_no, rel_ts_us, &parsed, pseudo.as_ref());
+                let res = if args.jsonl {
+                    write_frame_jsonl_row(writer, &row)
+                } else {
+                    write_frame_csv_row(writer, &row)
+                };
+                if let Err(e) = res {
+                    if e.kind() == std::io::ErrorKind::BrokenPipe {
+                        broken_pipe = true;
+                    } else {
+                        write_err = Some(format!("Failed writing frame row: {e}"));
+                    }
+                    return false;
+                }
+            }
+            None => {
+                if !query.is_empty() {
+                    return true;
+                }
+                let row = FrameExportRow::parse_error(frame_no, ts_us, rel_ts_us);
+                let res = if args.jsonl {
+                    write_frame_jsonl_row(writer, &row)
+                } else {
+                    write_frame_csv_row(writer, &row)
+                };
+                if let Err(e) = res {
+                    if e.kind() == std::io::ErrorKind::BrokenPipe {
+                        broken_pipe = true;
+                    } else {
+                        write_err = Some(format!("Failed writing parse_error row: {e}"));
+                    }
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
+    if args.input == "--sample" {
+        let bytes = synth_pcap::generate_sample_pcapng_bytes();
+        let packets = wifi_core::extract_raw_packets_from_bytes(&bytes)
+            .map_err(|e| format!("Sample decode failed: {e}"))?;
+        for (ts_us, data) in &packets {
+            if !emit_pkt(*ts_us, data) {
+                break;
+            }
+        }
+    } else {
+        wifi_capture::offline::read_file_packets(
+            Path::new(&args.input),
+            |ts_us, data| emit_pkt(ts_us, &data),
+            |_| {},
+        )
+        .map_err(|e| format!("{}: {}", e.what_happened, e.why_it_happened))?;
+    }
+
+    if let Some(err) = write_err {
+        return Err(err);
+    }
+    if !broken_pipe
+        && let Err(e) = writer.flush()
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        return Err(format!("Failed flushing frames output: {e}"));
+    }
+    Ok(frame_no)
+}
+
+/// Runs headless `frames`, writing directly to `out_path` or stdout in O(1) memory.
+pub fn execute_frames_cli(args: &FramesCliArgs) -> Result<(), String> {
+    if let Some(ref out_path) = args.out_path {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create output dir: {e}"))?;
+        }
+        let file = std::fs::File::create(out_path)
+            .map_err(|e| format!("Failed creating '{}': {e}", out_path.display()))?;
+        let mut w = BufWriter::with_capacity(128 * 1024, file);
+        let _ = execute_frames_to_writer(args, &mut w)?;
+    } else {
+        let stdout = std::io::stdout();
+        let mut w = BufWriter::with_capacity(128 * 1024, stdout.lock());
+        let _ = execute_frames_to_writer(args, &mut w)?;
+    }
+    Ok(())
+}
+
+/// Runs headless `qbss` export.
+pub fn execute_qbss(args: &QbssCliArgs) -> Result<String, String> {
+    let state = load_state_sync(&args.input, RfPolicyProfile::Default, None, None)?;
+    let opts = ReportExportOptions {
+        cli_args: format!("qbss {}", args.input),
+        anonymize_key: args.anonymize_key.clone(),
+        keep_oui: args.keep_oui,
+        deterministic: args.deterministic,
+        include_csv_comments: !args.no_header_comments,
+    };
+    let pseudo = args
+        .anonymize_key
+        .as_deref()
+        .map(|k| MacPseudonymizer::new(k, args.keep_oui));
+    let prov = state.build_provenance(&opts);
+    let mut buf = Vec::new();
+    if args.jsonl {
+        state
+            .analyzer
+            .qbss_store
+            .write_jsonl(&mut buf, pseudo.as_ref())
+            .map_err(|e| format!("Failed writing QBSS JSONL: {e}"))?;
+    } else {
+        let prov_opt = (!args.no_header_comments).then_some(&prov);
+        state
+            .analyzer
+            .qbss_store
+            .write_csv(&mut buf, prov_opt, pseudo.as_ref())
+            .map_err(|e| format!("Failed writing QBSS CSV: {e}"))?;
+    }
+    let out_str = String::from_utf8(buf).map_err(|e| e.to_string())?;
+    if let Some(ref p) = args.out_path {
+        write_output_file(p, &out_str)?;
+    }
+    Ok(out_str)
+}
+
+/// Runs headless `timeline --per-second` export.
+pub fn execute_timeline(args: &TimelineCliArgs) -> Result<String, String> {
+    let state = load_state_sync(
+        &args.input,
+        RfPolicyProfile::Default,
+        None,
+        args.filter.as_deref(),
+    )?;
+    let opts = ReportExportOptions {
+        cli_args: format!("timeline {}", args.input),
+        anonymize_key: None,
+        keep_oui: false,
+        deterministic: args.deterministic,
+        include_csv_comments: !args.no_header_comments,
+    };
+    let prov = state.build_provenance(&opts);
+    let report = compute_unexplained_occupancy(
+        &state.snapshot,
+        &state.analyzer.store,
+        state.time_range_start_us,
+        state.time_range_end_us,
+        &state.analyzer.dwell_segments,
+    );
+    let mut buf = Vec::new();
+    if args.jsonl {
+        report
+            .write_timeline_jsonl(&mut buf)
+            .map_err(|e| format!("Failed writing timeline JSONL: {e}"))?;
+    } else {
+        let prov_opt = (!args.no_header_comments).then_some(&prov);
+        report
+            .write_timeline_csv(&mut buf, prov_opt)
+            .map_err(|e| format!("Failed writing timeline CSV: {e}"))?;
+    }
+    let out_str = String::from_utf8(buf).map_err(|e| e.to_string())?;
+    if let Some(ref p) = args.out_path {
+        write_output_file(p, &out_str)?;
+    }
+    Ok(out_str)
+}
+
+/// Runs headless `unexplained` occupancy report.
+pub fn execute_unexplained(args: &UnexplainedCliArgs) -> Result<String, String> {
+    let state = load_state_sync(
+        &args.input,
+        RfPolicyProfile::Default,
+        None,
+        args.filter.as_deref(),
+    )?;
+    let opts = ReportExportOptions {
+        cli_args: format!("unexplained {}", args.input),
+        anonymize_key: None,
+        keep_oui: false,
+        deterministic: args.deterministic,
+        include_csv_comments: !args.no_header_comments,
+    };
+    let prov = state.build_provenance(&opts);
+    let report = compute_unexplained_occupancy(
+        &state.snapshot,
+        &state.analyzer.store,
+        state.time_range_start_us,
+        state.time_range_end_us,
+        &state.analyzer.dwell_segments,
+    );
+    let out_str = match args.format {
+        HeadlessFormat::Json | HeadlessFormat::Jsonl => report.to_json(Some(&prov)),
+        HeadlessFormat::Markdown | HeadlessFormat::PrescriptionMd => {
+            report.to_markdown(Some(&prov))
+        }
+        _ => {
+            let prov_opt = (!args.no_header_comments).then_some(&prov);
+            report.to_csv(prov_opt)
+        }
+    };
+    if let Some(ref p) = args.out_path {
+        write_output_file(p, &out_str)?;
+    }
+    Ok(out_str)
+}
+
+/// Runs headless `whatif` scenario snapshot generator.
+pub fn execute_whatif(args: &WhatIfCliArgs) -> Result<String, String> {
+    let mut state = load_state_sync(
+        &args.input,
+        RfPolicyProfile::Default,
+        None,
+        args.filter.as_deref(),
+    )?;
+    state.what_if_config = WhatIfConfig {
+        disable_11b_rates: args.disable_11b,
+        retry_cap_pct: args.retry_cap_pct,
+        beacon_interval_multiplier: args.beacon_mult,
+    };
+    let opts = ReportExportOptions {
+        cli_args: format!("whatif {}", args.input),
+        anonymize_key: args.anonymize_key.clone(),
+        keep_oui: args.keep_oui,
+        deterministic: args.deterministic,
+        include_csv_comments: false,
+    };
+    let json = state.build_what_if_scenario_json(&opts);
+    if let Some(ref p) = args.out_path {
+        write_output_file(p, &json)?;
+    }
+    Ok(json)
+}
+
+/// Runs headless `validate` Before/After comparison against a saved What-If scenario JSON.
+pub fn execute_validate(args: &ValidateCliArgs) -> Result<String, String> {
+    let raw_scen = std::fs::read_to_string(&args.scenario_path).map_err(|e| {
+        format!(
+            "Failed reading scenario '{}': {e}",
+            args.scenario_path.display()
+        )
+    })?;
+    let scenario = WhatIfScenarioReport::from_json(&raw_scen)?;
+    let policy = RfPolicyProfile::from_slug(&scenario.provenance.policy_profile);
+    let filter_opt = scenario.provenance.filter_dsl.as_deref();
+
+    let before_state = load_state_sync(&args.before, policy, None, filter_opt)?;
+    let after_state = load_state_sync(&args.after, policy, None, filter_opt)?;
+
+    let opts = ReportExportOptions {
+        cli_args: format!(
+            "validate --scenario {} --before {} --after {}",
+            args.scenario_path.display(),
+            args.before,
+            args.after
+        ),
+        anonymize_key: args.anonymize_key.clone(),
+        keep_oui: args.keep_oui,
+        deterministic: args.deterministic,
+        include_csv_comments: !args.no_header_comments,
+    };
+    let pseudo = args
+        .anonymize_key
+        .as_deref()
+        .map(|k| MacPseudonymizer::new(k, args.keep_oui));
+    let prov = after_state.build_provenance(&opts);
+    let report = validate_what_if_before_after(
+        &scenario,
+        &before_state.snapshot,
+        &after_state.snapshot,
+        prov,
+        pseudo.as_ref(),
+    );
+    let out_str = match args.format {
+        HeadlessFormat::Json | HeadlessFormat::Jsonl => report.to_json(),
+        HeadlessFormat::Csv => {
+            let csv = report.to_csv();
+            if args.no_header_comments {
+                csv.lines()
+                    .filter(|l| !l.starts_with('#'))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + "\n"
+            } else {
+                csv
+            }
+        }
+        _ => report.to_markdown(),
+    };
+    if let Some(ref p) = args.out_path {
+        write_output_file(p, &out_str)?;
+    }
+    Ok(out_str)
+}
+
+/// Runs headless `vendor-ie` (`0xDD`) forensics table export.
+pub fn execute_vendor_ie(args: &VendorIeCliArgs) -> Result<String, String> {
+    let state = load_state_sync(
+        &args.input,
+        RfPolicyProfile::Default,
+        None,
+        args.filter.as_deref(),
+    )?;
+    let opts = ReportExportOptions {
+        cli_args: format!("vendor-ie {}", args.input),
+        anonymize_key: args.anonymize_key.clone(),
+        keep_oui: args.keep_oui,
+        deterministic: args.deterministic,
+        include_csv_comments: !args.no_header_comments,
+    };
+    let mut buf = Vec::new();
+    if args.jsonl {
+        state
+            .write_vendor_ie_jsonl(&mut buf, &opts)
+            .map_err(|e| format!("Failed writing Vendor-IE JSONL: {e}"))?;
+    } else {
+        state
+            .write_vendor_ie_csv(&mut buf, &opts)
+            .map_err(|e| format!("Failed writing Vendor-IE CSV: {e}"))?;
+    }
+    let out_str = String::from_utf8(buf).map_err(|e| e.to_string())?;
+    if let Some(ref p) = args.out_path {
+        write_output_file(p, &out_str)?;
+    }
+    Ok(out_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headless_analyze_produces_json_and_triggers_fail_on_wids_exit_code() {
+        let args = parse_analyze_args(&[
+            "--sample".into(),
+            "--format".into(),
+            "json".into(),
+            "--psk".into(),
+            "Corp-Voice:radair2026".into(),
+            "--fail-on-wids".into(),
+        ])
+        .expect("parse analyze args");
+        let (code, json) = execute_analyze(&args).expect("run headless analyze");
+        assert_eq!(
+            code, 2,
+            "sample trace includes WIDS alerts so --fail-on-wids exits 2"
+        );
+        assert!(json.contains("\"eapol_handshakes\": 1"));
+        assert!(json.contains("\"observations\": ["));
+        assert!(json.contains("\"provenance\":"));
+        assert!(json.contains("\"measurement_quality\":"));
+        assert!(json.contains("\"prescriptions\": ["));
+    }
+
+    #[test]
+    fn headless_diff_compares_two_captures_cleanly() {
+        let args = parse_diff_args(&[
+            "--sample".into(),
+            "--sample".into(),
+            "--format".into(),
+            "md".into(),
+        ])
+        .expect("parse diff args");
+        let (code, md) = execute_diff(&args).expect("run headless diff");
+        assert_eq!(code, 0);
+        assert!(md.contains("# RadAir RF Trace Diff Report"));
+        assert!(md.contains("(+0.0%)"));
+    }
+
+    #[test]
+    fn headless_frames_qbss_timeline_unexplained_and_vendor_ie_work_on_sample() {
+        let f_args = parse_frames_args(&[
+            "--sample".into(),
+            "--format".into(),
+            "csv".into(),
+            "--deterministic".into(),
+            "--no-header-comments".into(),
+        ])
+        .expect("parse frames");
+        let mut csv_buf = Vec::new();
+        let n = execute_frames_to_writer(&f_args, &mut csv_buf).expect("run frames csv");
+        assert_eq!(n as usize, synth_pcap::SAMPLE_PACKET_COUNT);
+        let csv_str = String::from_utf8(csv_buf).expect("utf8");
+        let lines: Vec<&str> = csv_str.lines().collect();
+        assert_eq!(lines[0], FRAME_EXPORT_CSV_HEADER.trim_end());
+        assert_eq!(lines.len(), 1 + synth_pcap::SAMPLE_PACKET_COUNT);
+
+        let fj_args = parse_frames_args(&[
+            "--sample".into(),
+            "--format".into(),
+            "jsonl".into(),
+            "--anonymize-macs".into(),
+            "secret-k".into(),
+            "--keep-oui".into(),
+        ])
+        .expect("parse jsonl");
+        let mut jsonl_buf = Vec::new();
+        let n2 = execute_frames_to_writer(&fj_args, &mut jsonl_buf).expect("run jsonl");
+        assert_eq!(n2 as usize, synth_pcap::SAMPLE_PACKET_COUNT);
+        let jsonl_str = String::from_utf8(jsonl_buf).expect("utf8");
+        assert_eq!(jsonl_str.lines().count(), synth_pcap::SAMPLE_PACKET_COUNT);
+        assert!(wifi_core::parse_json(jsonl_str.lines().next().expect("line 1")).is_ok());
+
+        let qbss = execute_qbss(
+            &parse_qbss_args(&[
+                "--sample".into(),
+                "--format".into(),
+                "csv".into(),
+                "--no-header-comments".into(),
+            ])
+            .expect("parse qbss"),
+        )
+        .expect("qbss");
+        assert!(qbss.starts_with("ts_us,rel_ts_us,bssid,ssid,band,channel,"));
+
+        let tl = execute_timeline(
+            &parse_timeline_args(&[
+                "--sample".into(),
+                "--per-second".into(),
+                "--format".into(),
+                "csv".into(),
+                "--no-header-comments".into(),
+            ])
+            .expect("parse tl"),
+        )
+        .expect("timeline");
+        assert!(tl.starts_with("sec_idx,start_ts_us,band,channel,"));
+
+        let unexp = execute_unexplained(
+            &parse_unexplained_args(&[
+                "--sample".into(),
+                "--format".into(),
+                "json".into(),
+                "--deterministic".into(),
+            ])
+            .expect("parse unexp"),
+        )
+        .expect("unexp");
+        assert!(unexp.contains("\"unexplained_pct\""));
+
+        let vie = execute_vendor_ie(
+            &parse_vendor_ie_args(&[
+                "--sample".into(),
+                "--format".into(),
+                "csv".into(),
+                "--no-header-comments".into(),
+            ])
+            .expect("parse vie"),
+        )
+        .expect("vie");
+        assert!(vie.starts_with("bssid,oui,vendor_name,"));
+    }
+
+    #[test]
+    fn headless_whatif_and_validate_verify_synthetic_11b_removal_accuracy() {
+        let dir = std::env::temp_dir().join(format!("radair_validate_cli_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let bef = dir.join("before.pcapng");
+        let aft = dir.join("after.pcapng");
+        let scen = dir.join("scenario.json");
+
+        synth_pcap::write_what_if_validation_pair(&bef, &aft).expect("write pair");
+
+        let wif_args = parse_whatif_args(&[
+            bef.to_string_lossy().into_owned(),
+            "--disable-11b".into(),
+            "--deterministic".into(),
+            "--out".into(),
+            scen.to_string_lossy().into_owned(),
+        ])
+        .expect("parse whatif");
+        let scen_json = execute_whatif(&wif_args).expect("exec whatif");
+        let parsed = WhatIfScenarioReport::from_json(&scen_json).expect("valid scenario json");
+        assert!(parsed.overall_reduction_pct > 20.0);
+
+        let val_args = parse_validate_args(&[
+            "--scenario".into(),
+            scen.to_string_lossy().into_owned(),
+            "--before".into(),
+            bef.to_string_lossy().into_owned(),
+            "--after".into(),
+            aft.to_string_lossy().into_owned(),
+            "--format".into(),
+            "json".into(),
+            "--deterministic".into(),
+        ])
+        .expect("parse validate");
+        let val_json = execute_validate(&val_args).expect("exec validate");
+        let val = wifi_core::parse_json(&val_json).expect("valid validate json");
+        let rows = val
+            .as_obj()
+            .and_then(|o| o.get("rows"))
+            .and_then(|c| c.as_arr())
+            .expect("rows array");
+        assert!(!rows.is_empty());
+        let first = rows[0].as_obj().expect("row obj");
+        let err_pp = match first.get("error_pp") {
+            Some(wifi_core::JsonVal::Num(n)) => n.abs(),
+            _ => panic!("missing error_pp"),
+        };
+        assert!(
+            err_pp < 2.0,
+            "synthetic 2M CCK -> 12M OFDM validation error_pp should be < 2.0 pp, got {err_pp}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn anonymization_preserves_broadcast_is_consistent_and_keeps_oui() {
+        for fmt in [
+            HeadlessFormat::Json,
+            HeadlessFormat::Markdown,
+            HeadlessFormat::Html,
+            HeadlessFormat::Csv,
+        ] {
+            let args = AnalyzeCliArgs {
+                input: "--sample".into(),
+                format: fmt,
+                out_path: None,
+                filter: None,
+                policy: RfPolicyProfile::Default,
+                psk: None,
+                anonymize_key: Some("key-123".into()),
+                keep_oui: false,
+                deterministic: true,
+                no_header_comments: false,
+                fail_on_wids: false,
+                fail_on_critical: false,
+            };
+            let (_, r1) = execute_analyze(&args).expect("exec 1");
+            let (_, r2) = execute_analyze(&args).expect("exec 2");
+            assert_eq!(r1, r2, "deterministic anonymized {fmt:?} must match");
+            for leaked in [
+                "DE:AD:BE:00:00:01",
+                "AA:BB:CC:DD:EE:01",
+                "00:E0:4C:55:66:77",
+                "F8:E7:1E:AA:BB:01",
+                "66:55:44:33:22:11",
+                "BC:D0:74:10:20:30",
+            ] {
+                assert!(
+                    !r1.contains(leaked),
+                    "raw MAC {leaked} leaked in anonymized {fmt:?}"
+                );
+            }
+            if fmt != HeadlessFormat::Csv {
+                assert!(r1.contains("DE:AD:BE"), "3-octet OUI must remain visible");
+            }
+        }
+
+        let (_, diff_md) = execute_diff(
+            &parse_diff_args(&[
+                "--sample".into(),
+                "--sample".into(),
+                "--anonymize-macs".into(),
+                "key-123".into(),
+                "--deterministic".into(),
+            ])
+            .expect("parse diff"),
+        )
+        .expect("exec diff");
+        assert!(!diff_md.contains("F8:E7:1E:AA:BB:01"));
+    }
+
+    #[test]
+    fn execute_frames_handles_broken_pipe_cleanly_without_error() {
+        struct PipeLimitWriter {
+            limit: usize,
+            written: usize,
+        }
+        impl Write for PipeLimitWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.written >= self.limit {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "pipe closed",
+                    ));
+                }
+                let take = (self.limit - self.written).min(buf.len());
+                self.written += take;
+                Ok(take)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let f_args = parse_frames_args(&["--sample".into(), "--no-header-comments".into()])
+            .expect("parse frames");
+        let mut w = PipeLimitWriter {
+            limit: 400,
+            written: 0,
+        };
+        let n = execute_frames_to_writer(&f_args, &mut w).expect("BrokenPipe must stop cleanly");
+        assert!(n > 0 && n < synth_pcap::SAMPLE_PACKET_COUNT as u64);
+    }
+}

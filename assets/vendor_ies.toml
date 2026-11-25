@@ -1,0 +1,528 @@
+# RadAir Open Vendor-Specific Information Element (0xDD) Dictionary
+# Byte offsets inside [[signatures.fields]] are relative to the start of the
+# Vendor IE payload AFTER the 3-byte OUI (i.e., offset 0 = vendor_type byte).
+
+[[signatures]]
+oui = "00:50:F2"
+vendor_type = 1
+vendor = "Microsoft"
+name = "WPA1 Information Element"
+category = "Security"
+summary = "Legacy Wi-Fi Protected Access (WPA v1) cipher and AKM suite advertisement"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "0x01 = WPA" },
+  { name = "WPA Version", offset = 1, kind = "u16le", description = "Protocol version (expected 1)" },
+  { name = "Multicast Cipher", offset = 3, kind = "bytes4", description = "Group cipher OUI+suite (00:50:F2:02 = TKIP)" },
+]
+
+[[signatures]]
+oui = "00:50:F2"
+vendor_type = 2
+vendor = "Microsoft"
+name = "WMM / WME (Wireless Multimedia)"
+category = "QoS"
+summary = "IEEE 802.11e QoS / U-APSD power save and Access Category EDCA parameters"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "0x02 = WMM/WME" },
+  { name = "WMM Subtype", offset = 1, kind = "u8", description = "0x00 = Info, 0x01 = Parameter" },
+  { name = "WMM Version", offset = 2, kind = "u8", description = "WMM specification version (0x01)" },
+  { name = "QoS Info", offset = 3, kind = "bitmask", description = "Parameter Set Count (bits 0..3) and U-APSD support (bit 7)" },
+  { name = "U-APSD Supported", offset = 3, bitmask = 0x80, kind = "bool_bit", description = "AP supports Unscheduled Automatic Power Save Delivery" },
+]
+
+[[signatures]]
+oui = "00:50:F2"
+vendor_type = 4
+vendor = "Microsoft"
+name = "Wi-Fi Protected Setup (WPS)"
+category = "Provisioning"
+summary = "Big-endian Type-Length-Value attributes describing device manufacturer, model and PIN state"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "0x04 = WPS" },
+  { name = "TLV Payload", offset = 1, kind = "wps_tlv", description = "Sequence of 16-bit Type + 16-bit Length attributes" },
+]
+
+[[signatures]]
+oui = "00:50:F2"
+vendor_type = 8
+vendor = "Microsoft"
+name = "Microsoft Corporate Network IE"
+category = "Enterprise"
+summary = "Microsoft enterprise wireless discovery capability tag"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "0x08 = MSFT Corp" },
+]
+
+[[signatures]]
+oui = "50:6F:9A"
+vendor_type = 9
+vendor = "Wi-Fi Alliance"
+name = "Wi-Fi Direct (P2P)"
+category = "PeerToPeer"
+summary = "Wi-Fi Peer-to-Peer discovery and Group Owner negotiation attributes"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "0x09 = WFA P2P" },
+  { name = "P2P Attributes", offset = 1, kind = "tlv8_le16", description = "P2P Capability, Device ID and Listen Channel attributes" },
+]
+
+[[signatures]]
+oui = "50:6F:9A"
+vendor_type = 16
+vendor = "Wi-Fi Alliance"
+name = "Agile Multiband (MBO)"
+category = "Roaming"
+summary = "Multi-Band Operation roaming guidance and association-disallowed reason codes"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "0x10 = MBO" },
+]
+
+[[signatures]]
+oui = "50:6F:9A"
+vendor_type = 19
+vendor = "Wi-Fi Alliance"
+name = "OWE Transition Mode"
+category = "Security"
+summary = "Opportunistic Wireless Encryption paired open/encrypted BSSID and SSID advertisement"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "0x13 = OWE Transition" },
+  { name = "Paired BSSID", offset = 1, kind = "mac6", description = "Companion BSSID MAC address" },
+]
+
+[[signatures]]
+oui = "50:6F:9A"
+vendor_type = 22
+vendor = "Wi-Fi Alliance"
+name = "WFA QoS Management"
+category = "QoS"
+summary = "SCS / MSCS Differentiated QoS Management capabilities"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "0x16 = QoS Management" },
+]
+
+[[signatures]]
+oui = "50:6F:9A"
+vendor_type = 28
+vendor = "Wi-Fi Alliance"
+name = "Multi-AP (EasyMesh)"
+category = "Mesh"
+summary = "EasyMesh fronthaul/backhaul BSS role and R1/R2 topology flags"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "0x1C = Multi-AP" },
+  { name = "Ext Sub-Element ID", offset = 1, kind = "u8", description = "0x06 = Multi-AP Extension subelement" },
+  { name = "Ext Length", offset = 2, kind = "u8", description = "Payload byte length" },
+  { name = "Backhaul BSS", offset = 3, bitmask = 0x40, kind = "bool_bit", description = "Bit 6: BSS accepts backhaul STA connections" },
+  { name = "Fronthaul BSS", offset = 3, bitmask = 0x20, kind = "bool_bit", description = "Bit 5: BSS accepts standard client stations" },
+  { name = "Tear Down", offset = 3, bitmask = 0x10, kind = "bool_bit", description = "Bit 4: Controller requested fronthaul teardown" },
+  { name = "R1 Disallowed", offset = 3, bitmask = 0x08, kind = "bool_bit", description = "Bit 3: Profile-1 backhaul STA association disallowed" },
+]
+
+[[signatures]]
+oui = "00:40:96"
+vendor_type = 1
+vendor = "Cisco"
+name = "Cisco Aironet CCX IE"
+category = "Enterprise"
+summary = "Cisco Compatible Extensions (CCX) telemetry and AP radio metadata"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "CCX element subtype" },
+]
+
+[[signatures]]
+oui = "00:40:96"
+vendor_type = 3
+vendor = "Cisco"
+name = "Cisco Client TX Power"
+category = "Radio"
+summary = "Cisco Aironet maximum allowed client transmit power advertisement"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "0x03 = Client TX Power" },
+]
+
+[[signatures]]
+oui = "00:0B:86"
+vendor_type = 1
+vendor = "Aruba"
+name = "Aruba AP Health & Telemetry"
+category = "Enterprise"
+summary = "Aruba AP status, IP/uplink reachability and Central management bitmasks"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "0x01 = Aruba Telemetry" },
+  { name = "Version", offset = 1, kind = "u8", description = "Aruba health payload version" },
+  { name = "Health Flags", offset = 2, kind = "bitmask", description = "IpVersion, Uplink, NetworkLayer, ProxyServer, Activate, Central" },
+  { name = "IpVersion IPv6", offset = 2, bitmask = 0x01, kind = "bool_bit", description = "Bit 0: AP carries IPv6 telemetry" },
+  { name = "Uplink Active", offset = 2, bitmask = 0x02, kind = "bool_bit", description = "Bit 1: Wired/Mesh uplink is active" },
+  { name = "UplinkType Mesh", offset = 2, bitmask = 0x04, kind = "bool_bit", description = "Bit 2: Uplink uses wireless mesh instead of Ethernet" },
+  { name = "NetworkLayer Healthy", offset = 2, bitmask = 0x08, kind = "bool_bit", description = "Bit 3: IP/Gateway reachability verified" },
+  { name = "ProxyServer Active", offset = 2, bitmask = 0x10, kind = "bool_bit", description = "Bit 4: Controller proxy path configured" },
+  { name = "Activate Reachable", offset = 2, bitmask = 0x20, kind = "bool_bit", description = "Bit 5: Cloud activation server reachable" },
+  { name = "Central Managed", offset = 2, bitmask = 0x40, kind = "bool_bit", description = "Bit 6: AP managed by Aruba Central" },
+]
+
+[[signatures]]
+oui = "24:DE:C6"
+vendor_type = 1
+vendor = "Aruba"
+name = "Aruba AP Health & Hostname"
+category = "Enterprise"
+summary = "Aruba Instant / Central AP name and health status vendor element"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "0x01 = Aruba AP Name/Health" },
+]
+
+[[signatures]]
+oui = "00:17:F2"
+vendor = "Apple"
+name = "Apple Device & Continuity IE"
+category = "Ecosystem"
+summary = "Apple AWDL, AirPlay, HomeKit, or Airport Express capability advertisement"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "Apple IE subtype" },
+]
+
+[[signatures]]
+oui = "00:03:93"
+vendor = "Apple"
+name = "Apple Legacy Wireless IE"
+category = "Ecosystem"
+summary = "Legacy Apple Airport / device metadata element"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "Apple subtype" },
+]
+
+[[signatures]]
+oui = "F8:E7:1E"
+vendor = "Ubiquiti"
+name = "Ubiquiti UniFi AP Telemetry"
+category = "Enterprise"
+summary = "UniFi AP model, wireless uplink and element adoption metadata"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "UniFi subtype" },
+]
+
+[[signatures]]
+oui = "78:8A:20"
+vendor = "Ubiquiti"
+name = "Ubiquiti UniFi Mesh / Load IE"
+category = "Mesh"
+summary = "Ubiquiti UniFi mesh parent signal and airtime telemetry"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "UniFi subtype" },
+]
+
+[[signatures]]
+oui = "00:0C:43"
+vendor = "MediaTek"
+name = "MediaTek / Ralink Vendor Capability"
+category = "Chipset"
+summary = "MediaTek/Ralink proprietary aggregation and proprietary rate extensions"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "MediaTek subtype" },
+]
+
+[[signatures]]
+oui = "00:E0:4C"
+vendor = "Realtek"
+name = "Realtek Proprietary Extension IE"
+category = "Chipset"
+summary = "Realtek turbo/proprietary WLAN capability flags"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "Realtek subtype" },
+]
+
+[[signatures]]
+oui = "00:10:18"
+vendor = "Broadcom"
+name = "Broadcom Proprietary / NitroQAM"
+category = "Chipset"
+summary = "Broadcom TurboQAM / 1024-QAM HT/VHT non-standard extension flags"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "Broadcom subtype" },
+]
+
+[[signatures]]
+oui = "00:03:7F"
+vendor = "Qualcomm"
+name = "Qualcomm Atheros Proprietary IE"
+category = "Chipset"
+summary = "Qualcomm Atheros Fast Frame / XR / proprietary capability flags"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "Atheros subtype" },
+]
+
+[[signatures]]
+oui = "50:6F:9A"
+vendor_type = 10
+vendor = "Wi-Fi Alliance"
+name = "Wi-Fi Display (Miracast)"
+category = "Ecosystem"
+summary = "WFA Display subelements for Miracast source/sink device type and RTP port"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "0x0A = WFD" },
+]
+
+[[signatures]]
+oui = "50:6F:9A"
+vendor_type = 11
+vendor = "Wi-Fi Alliance"
+name = "WFA P2P / Power Save IE"
+category = "PeerToPeer"
+summary = "Wi-Fi Alliance vendor-specific peer service advertisement"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "0x0B = WFA Service" },
+]
+
+[[signatures]]
+oui = "50:6F:9A"
+vendor_type = 17
+vendor = "Wi-Fi Alliance"
+name = "Wi-Fi Aware (NAN)"
+category = "PeerToPeer"
+summary = "Neighbor Awareness Networking cluster discovery attribute block"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "0x11 = NAN" },
+]
+
+[[signatures]]
+oui = "50:6F:9A"
+vendor_type = 26
+vendor = "Wi-Fi Alliance"
+name = "DPP / Easy Connect Bootstrap"
+category = "Provisioning"
+summary = "Wi-Fi Device Provisioning Protocol capability and URI advertisement"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "0x1A = DPP" },
+]
+
+[[signatures]]
+oui = "50:6F:9A"
+vendor_type = 29
+vendor = "Wi-Fi Alliance"
+name = "OCE (Optimized Connectivity Experience)"
+category = "Roaming"
+summary = "WFA OCE FILS/roaming reduction capability and RSSI threshold flags"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "0x1D = OCE" },
+]
+
+[[signatures]]
+oui = "00:40:96"
+vendor_type = 0
+vendor = "Cisco"
+name = "Cisco Aironet AP Name / Load"
+category = "Enterprise"
+summary = "Cisco Aironet proprietary AP hostname string and associated client count"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "0x00 = Aironet Device Name" },
+]
+
+[[signatures]]
+oui = "00:40:96"
+vendor_type = 11
+vendor = "Cisco"
+name = "Cisco Radio Management / Roaming"
+category = "Roaming"
+summary = "Cisco CCX neighbor report and Assisted Roaming metadata"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "0x0B = Cisco Roaming" },
+]
+
+[[signatures]]
+oui = "00:18:0A"
+vendor = "Cisco Meraki"
+name = "Meraki Cloud AP Telemetry IE"
+category = "Enterprise"
+summary = "Cisco Meraki cloud AP organization, mesh uplink and neighbor telemetry"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "Meraki subtype" },
+]
+
+[[signatures]]
+oui = "88:15:44"
+vendor = "Cisco Meraki"
+name = "Meraki MR Mesh / BLE Beaconing IE"
+category = "Enterprise"
+summary = "Cisco Meraki MR-series gateway and wireless health advertisement"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "Meraki MR subtype" },
+]
+
+[[signatures]]
+oui = "00:13:92"
+vendor = "Ruckus"
+name = "Ruckus SmartMesh / AP Telemetry"
+category = "Enterprise"
+summary = "Ruckus ZoneFlex/SmartZone mesh topology and BeamFlex telemetry element"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "Ruckus subtype" },
+]
+
+[[signatures]]
+oui = "2C:E6:CC"
+vendor = "Ruckus"
+name = "Ruckus Unleashed / Cloud AP IE"
+category = "Enterprise"
+summary = "Ruckus AP role, channelfly metric and client-steer advertisement"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "Ruckus Unleashed subtype" },
+]
+
+[[signatures]]
+oui = "5C:5B:35"
+vendor = "Mist"
+name = "Juniper Mist AP / vBLE Telemetry"
+category = "Enterprise"
+summary = "Juniper Mist AI-driven AP hostname, SLE health and vBLE coordination tag"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "Mist subtype" },
+]
+
+[[signatures]]
+oui = "00:19:77"
+vendor = "Extreme"
+name = "Extreme / Aerohive ACSP Mesh IE"
+category = "Enterprise"
+summary = "ExtremeCloud IQ / Aerohive cooperative control and mesh link metrics"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "Aerohive subtype" },
+]
+
+[[signatures]]
+oui = "00:04:96"
+vendor = "Extreme"
+name = "Extreme Networks Wing / Fabric IE"
+category = "Enterprise"
+summary = "Extreme Wireless Wing controller association and AP capability metadata"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "Extreme subtype" },
+]
+
+[[signatures]]
+oui = "00:09:0F"
+vendor = "Fortinet"
+name = "Fortinet FortiAP Controller IE"
+category = "Enterprise"
+summary = "FortiAP CAPWAP WTP telemetry, bridge/tunnel and mesh capability tag"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "FortiAP subtype" },
+]
+
+[[signatures]]
+oui = "E8:1C:BA"
+vendor = "Fortinet"
+name = "Fortinet FortiAP Radio Extension"
+category = "Enterprise"
+summary = "FortiAP extended AP health and background WIDS coordination payload"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "FortiAP extended subtype" },
+]
+
+[[signatures]]
+oui = "00:E0:FC"
+vendor = "Huawei"
+name = "Huawei Enterprise AP / AirEngine IE"
+category = "Enterprise"
+summary = "Huawei WLAN AC AP name, smart-roam and antenna capability extension"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "Huawei subtype" },
+]
+
+[[signatures]]
+oui = "48:46:FB"
+vendor = "Huawei"
+name = "Huawei HiLink / Mesh Extension IE"
+category = "Mesh"
+summary = "Huawei HiLink dual-band mesh steering and link quality telemetry"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "HiLink subtype" },
+]
+
+[[signatures]]
+oui = "F4:EC:38"
+vendor = "TP-Link"
+name = "TP-Link Omada / Deco Mesh IE"
+category = "Mesh"
+summary = "TP-Link Deco/Omada self-organizing backhaul and client roaming tag"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "TP-Link mesh subtype" },
+]
+
+[[signatures]]
+oui = "50:C7:BF"
+vendor = "TP-Link"
+name = "TP-Link OneMesh Discovery IE"
+category = "Mesh"
+summary = "TP-Link OneMesh node pairing and AP capability payload"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "OneMesh subtype" },
+]
+
+[[signatures]]
+oui = "4C:5E:0C"
+vendor = "MikroTik"
+name = "MikroTik RouterOS / CAPsMAN IE"
+category = "Enterprise"
+summary = "MikroTik WDS, Nstreme/NV2 and CAPsMAN bridge advertisement"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "MikroTik subtype" },
+]
+
+[[signatures]]
+oui = "00:90:4C"
+vendor_type = 4
+vendor = "Epigram / Broadcom"
+name = "Epigram 2.4 GHz VHT Interop (TurboQAM)"
+category = "Chipset"
+summary = "Broadcom/Epigram non-standard 802.11ac VHT Capabilities wrapper in 2.4 GHz"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "0x04 = VHT Interoperability" },
+]
+
+[[signatures]]
+oui = "00:15:00"
+vendor = "Intel"
+name = "Intel PRO/Wireless Capability IE"
+category = "Chipset"
+summary = "Intel WLAN STA/SoftAP proprietary capability and power-save extension"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "Intel subtype" },
+]
+
+[[signatures]]
+oui = "00:16:32"
+vendor = "Samsung"
+name = "Samsung SmartThings / QuickShare IE"
+category = "Ecosystem"
+summary = "Samsung peer discovery, Smart View and continuity capability tag"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "Samsung subtype" },
+]
+
+[[signatures]]
+oui = "00:0E:58"
+vendor = "Sonos"
+name = "SonosNet Mesh Audio Sync IE"
+category = "Mesh"
+summary = "Sonos proprietary 2.4/5 GHz multi-room clock sync and STP mesh tag"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "Sonos subtype" },
+]
+
+[[signatures]]
+oui = "00:0F:B5"
+vendor = "Netgear"
+name = "Netgear Orbi / Mesh Discovery IE"
+category = "Mesh"
+summary = "Netgear Orbi tri-band backhaul and satellite discovery metadata"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "Netgear subtype" },
+]
+
+[[signatures]]
+oui = "00:05:5D"
+vendor = "D-Link"
+name = "D-Link Smart Roam / Mesh IE"
+category = "Mesh"
+summary = "D-Link Covr/Enterprise AP mesh coordination capability element"
+fields = [
+  { name = "OUI Type", offset = 0, kind = "u8", description = "D-Link subtype" },
+]

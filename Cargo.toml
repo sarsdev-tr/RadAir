@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/wifi-oui",
+    "crates/wifi-core",
+    "crates/wifi-capture",
+    "crates/wifi-studio",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["Mustafa Semih Arslan"]
+license = "GPL-3.0-or-later"
+repository = "https://github.com/sarsdev-tr/radair"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"

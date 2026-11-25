@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! macOS interface discovery, BPF permission checks, and best-effort `rfmon` / channel helpers.
+
+use std::path::Path;
+use std::process::Command;
+
+use crate::{ActionableCaptureError, CaptureMode, WirelessAdapter};
+
+const AIRPORT_BIN: &str =
+    "/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport";
+
+/// Validates that a macOS BSD interface name is short and alphanumeric (e.g. `en0`).
+pub(crate) fn is_safe_macos_iface(iface: &str) -> bool {
+    !iface.is_empty() && iface.len() <= 16 && iface.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Parses `networksetup -listallhardwareports` into `(device, port_name)` for Wi-Fi / AirPort interfaces.
+pub(crate) fn parse_networksetup_hardware_ports(output: &str) -> Vec<(String, String)> {
+    let mut results = Vec::new();
+    let mut current_port: Option<String> = None;
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(port) = trimmed.strip_prefix("Hardware Port:") {
+            current_port = Some(port.trim().to_owned());
+        } else if let Some(dev) = trimmed.strip_prefix("Device:")
+            && let Some(port_name) = current_port.take()
+        {
+            let lower = port_name.to_ascii_lowercase();
+            let dev_clean = dev.trim();
+            if (lower.contains("wi-fi") || lower.contains("airport") || lower.contains("wireless"))
+                && is_safe_macos_iface(dev_clean)
+            {
+                results.push((dev_clean.to_owned(), port_name));
+            }
+        } else if trimmed.is_empty() {
+            current_port = None;
+        }
+    }
+
+    if results.is_empty() {
+        results.push(("en0".into(), "macOS Built-in Wi-Fi".into()));
+    }
+    results
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn geteuid() -> u32;
+}
+
+pub fn bpf_capture_accessible() -> bool {
+    #[cfg(unix)]
+    // SAFETY: POSIX geteuid() is thread-safe and takes no arguments.
+    let is_root = unsafe { geteuid() == 0 };
+    #[cfg(not(unix))]
+    let is_root = false;
+
+    is_root
+        || std::fs::OpenOptions::new()
+            .read(true)
+            .open("/dev/bpf0")
+            .is_ok()
+}
+
+pub fn enumerate_adapters() -> Vec<WirelessAdapter> {
+    let parsed = Command::new("networksetup")
+        .arg("-listallhardwareports")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .map(|text| parse_networksetup_hardware_ports(&text))
+        .unwrap_or_else(|| vec![("en0".into(), "macOS Built-in Wi-Fi".into())]);
+
+    let has_bpf = bpf_capture_accessible();
+    let status_note = if has_bpf {
+        "Experimental macOS libpcap rfmon ready (active Wi-Fi disconnects during capture)"
+            .to_owned()
+    } else {
+        "Experimental macOS libpcap rfmon (install ChmodBPF / run with sudo for /dev/bpf*, or use Remote Sensor)"
+            .to_owned()
+    };
+
+    parsed
+        .into_iter()
+        .map(|(dev, port_name)| WirelessAdapter {
+            id_guid: dev.clone(),
+            name: format!("{dev} ({port_name})"),
+            description: port_name,
+            npf_device_name: dev,
+            current_mode: CaptureMode::Normal,
+            current_channel: None,
+            monitor_supported: true,
+            status_note: status_note.clone(),
+        })
+        .collect()
+}
+
+pub fn set_monitor_mode(iface: &str, mode: CaptureMode) -> Result<(), ActionableCaptureError> {
+    if !is_safe_macos_iface(iface) {
+        return Err(ActionableCaptureError {
+            what_happened: format!("Invalid macOS wireless interface name: '{iface}'."),
+            why_it_happened: "Interface name contains disallowed characters.".into(),
+            what_to_do_next: "Refresh interfaces and select e.g. 'en0'.".into(),
+            can_fallback_to_offline: true,
+            requires_elevation: false,
+        });
+    }
+
+    if mode == CaptureMode::Normal {
+        // Closing pcap_t on macOS BPF restores the interface from rfmon automatically.
+        return Ok(());
+    }
+
+    if !bpf_capture_accessible() {
+        return Err(ActionableCaptureError {
+            what_happened: "macOS live capture lacks read permission on /dev/bpf*.".into(),
+            why_it_happened:
+                "Third-party macOS apps require root or ChmodBPF group access to capture raw 802.11 frames."
+                    .into(),
+            what_to_do_next:
+                "Install Wireshark's ChmodBPF, run RadAir via 'sudo', use 'Remote Sensor (ssh:// / tcp://)', or open an offline .pcapng trace."
+                    .into(),
+            can_fallback_to_offline: true,
+        requires_elevation: false,
+        });
+    }
+
+    if Path::new(AIRPORT_BIN).exists() {
+        let _ = Command::new(AIRPORT_BIN).arg("-z").output();
+    }
+    Ok(())
+}
+
+pub fn set_channel(iface: &str, channel: u32) -> Result<(), ActionableCaptureError> {
+    if !is_safe_macos_iface(iface) {
+        return Err(ActionableCaptureError {
+            what_happened: format!("Invalid macOS wireless interface name: '{iface}'."),
+            why_it_happened: "Interface name contains disallowed characters.".into(),
+            what_to_do_next: "Select a valid Wi-Fi interface such as 'en0'.".into(),
+            can_fallback_to_offline: true,
+            requires_elevation: false,
+        });
+    }
+
+    if Path::new(AIRPORT_BIN).exists() {
+        let out = Command::new(AIRPORT_BIN)
+            .arg(iface)
+            .arg(format!("--channel={channel}"))
+            .output();
+        if let Ok(o) = out
+            && o.status.success()
+        {
+            return Ok(());
+        }
+    }
+
+    Err(ActionableCaptureError {
+        what_happened: format!("macOS channel switching is restricted on {iface}."),
+        why_it_happened:
+            "macOS 14.4+ removed the 'airport' CLI utility; third-party CoreWLAN channel hops require signed helper entitlements."
+                .into(),
+        what_to_do_next:
+            "Use 'Ch: Fixed' on your currently tuned channel with ChmodBPF, or stream via Remote Linux Sensor ('ssh://' / 'tcp://')."
+                .into(),
+        can_fallback_to_offline: true,
+        requires_elevation: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_networksetup_wifi_interfaces_with_en0_fallback() {
+        let sample = "\
+Hardware Port: Ethernet Adapter (en4)
+Device: en4
+Ethernet Address: 00:11:22:33:44:55
+
+Hardware Port: Wi-Fi
+Device: en0
+Ethernet Address: aa:bb:cc:dd:ee:ff
+
+Hardware Port: Thunderbolt Bridge
+Device: bridge0
+Ethernet Address: N/A
+";
+        assert_eq!(
+            parse_networksetup_hardware_ports(sample),
+            vec![("en0".to_owned(), "Wi-Fi".to_owned())]
+        );
+        assert_eq!(
+            parse_networksetup_hardware_ports("no ports here"),
+            vec![("en0".to_owned(), "macOS Built-in Wi-Fi".to_owned())]
+        );
+        assert!(is_safe_macos_iface("en0"));
+        assert!(!is_safe_macos_iface("en0;bad"));
+        assert!(!is_safe_macos_iface(""));
+    }
+}

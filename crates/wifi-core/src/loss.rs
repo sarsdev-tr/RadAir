@@ -1,0 +1,624 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Sequence-number gap loss estimation, channel dwell coverage tracking, and rate-fallback metrics.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::buckets::TimeSliceSummary;
+use crate::ieee80211::ParsedFrame;
+use crate::json_min::escape_json_string;
+use crate::model::{Band, FrameKind, MacAddr, PhyMode};
+use crate::provenance::{MacPseudonymizer, format_mac_opt};
+
+/// Maximum sequence-number forward jump treated as contiguous packet loss within one dwell.
+/// Jumps above this threshold reset the baseline as an out-of-dwell discontinuity.
+pub const MAX_CONTIGUOUS_SEQ_GAP: u16 = 64;
+
+/// Maximum per-transmitter sequence-state entries retained to bound memory on dense captures.
+pub const MAX_SEQ_TRACKERS: usize = 32_768;
+
+/// Maximum per-channel dwell log segments retained in memory.
+pub const MAX_DWELL_SEGMENTS: usize = 100_000;
+
+/// Sequence-number space key per 802.11 transmitter: Mgmt, Non-QoS Data, or QoS TID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SeqCategory {
+    Management,
+    NonQosData,
+    QosTid(u8),
+}
+
+/// Source used to compute channel listening time (`listened_us`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CoverageSource {
+    DwellLog,
+    InferredBuckets,
+}
+
+impl CoverageSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DwellLog => "dwell_log",
+            Self::InferredBuckets => "inferred_buckets",
+        }
+    }
+}
+
+/// Single contiguous listening window on one RF channel from a `.dwell.csv` sidecar or live hopper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelDwellSegment {
+    pub start_ts_us: u64,
+    pub end_ts_us: u64,
+    pub band: Band,
+    pub channel: u8,
+    pub width_mhz: u16,
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LastSeqState {
+    seq: u16,
+    ch_key: (Band, u8),
+    dwell_epoch: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LossAccumulator {
+    pub observed_seq_frames: u64,
+    pub expected_seq_frames: u64,
+    pub est_missed_frames: u64,
+    pub duplicate_retries: u64,
+    pub discontinuities: u64,
+    pub total_frames: u64,
+    pub rate_estimated_frames: u64,
+}
+
+impl LossAccumulator {
+    pub fn est_loss_pct(&self) -> f32 {
+        if self.expected_seq_frames == 0 {
+            0.0
+        } else {
+            ((self.est_missed_frames as f64 / self.expected_seq_frames as f64) * 100.0)
+                .clamp(0.0, 100.0) as f32
+        }
+    }
+
+    pub fn rate_estimated_pct(&self) -> f32 {
+        if self.total_frames == 0 {
+            0.0
+        } else {
+            ((self.rate_estimated_frames as f64 / self.total_frames as f64) * 100.0)
+                .clamp(0.0, 100.0) as f32
+        }
+    }
+}
+
+/// Tracks sequence-number gaps within continuous same-channel dwell intervals and rate fallbacks.
+#[derive(Debug, Clone, Default)]
+pub struct SequenceLossTracker {
+    seq_states: BTreeMap<(MacAddr, SeqCategory), LastSeqState>,
+    pub overall: LossAccumulator,
+    pub by_channel: BTreeMap<(Band, u8), LossAccumulator>,
+    pub by_transmitter: BTreeMap<MacAddr, LossAccumulator>,
+    pub rate_estimated_by_phy: BTreeMap<PhyMode, u64>,
+    pub parse_errors: u64,
+}
+
+impl SequenceLossTracker {
+    pub fn clear(&mut self) {
+        self.seq_states.clear();
+        self.overall = LossAccumulator::default();
+        self.by_channel.clear();
+        self.by_transmitter.clear();
+        self.rate_estimated_by_phy.clear();
+        self.parse_errors = 0;
+    }
+
+    /// Finds the dwell segment index covering `ts_us` on `(band, channel)` if present.
+    pub fn find_dwell_epoch(
+        dwell_segments: &[ChannelDwellSegment],
+        ts_us: u64,
+        band: Band,
+        channel: u8,
+    ) -> Option<usize> {
+        if dwell_segments.is_empty() || channel == 0 {
+            return None;
+        }
+        // Binary search the last segment starting at or before `ts_us`.
+        let pos = dwell_segments.partition_point(|s| s.start_ts_us <= ts_us);
+        for back in 0..4 {
+            let Some(idx) = pos.checked_sub(back + 1) else {
+                break;
+            };
+            let seg = dwell_segments[idx];
+            if seg.start_ts_us <= ts_us
+                && ts_us <= seg.end_ts_us
+                && seg.ok
+                && seg.channel == channel
+                && (seg.band == band || band == Band::Unknown)
+            {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Observes one parsed, FCS-accepted frame for loss and missing-rate tracking.
+    pub fn observe_frame(&mut self, frame: &ParsedFrame, dwell_epoch: Option<usize>) {
+        let ch_key = (frame.band, frame.channel);
+        self.overall.total_frames += 1;
+        if frame.airtime.estimated {
+            self.overall.rate_estimated_frames += 1;
+            *self
+                .rate_estimated_by_phy
+                .entry(frame.airtime.phy)
+                .or_insert(0) += 1;
+        }
+        if frame.channel > 0 {
+            let ch_acc = self.by_channel.entry(ch_key).or_default();
+            ch_acc.total_frames += 1;
+            if frame.airtime.estimated {
+                ch_acc.rate_estimated_frames += 1;
+            }
+        }
+
+        let Some(seq) = frame.sequence_number else {
+            return;
+        };
+        let Some(tx) = frame.transmitter else {
+            return;
+        };
+        if tx.is_broadcast() || tx.is_multicast() || tx == MacAddr::ZERO {
+            return;
+        }
+        let category = match frame.kind {
+            FrameKind::Management => SeqCategory::Management,
+            FrameKind::Data => match frame.qos_tid {
+                Some(tid) => SeqCategory::QosTid(tid),
+                None => SeqCategory::NonQosData,
+            },
+            FrameKind::Control => return,
+        };
+
+        let key = (tx, category);
+        let prev_opt = self.seq_states.get(&key).copied();
+        if prev_opt.is_none() && self.seq_states.len() >= MAX_SEQ_TRACKERS {
+            // Bounded state: still record rate totals, avoid unbounded growth.
+            return;
+        }
+        self.seq_states.insert(
+            key,
+            LastSeqState {
+                seq,
+                ch_key,
+                dwell_epoch,
+            },
+        );
+
+        let mut delta_obs = 0u64;
+        let mut delta_exp = 0u64;
+        let mut delta_miss = 0u64;
+        let mut delta_dup = 0u64;
+        let mut delta_disc = 0u64;
+
+        match prev_opt {
+            None => {
+                delta_obs = 1;
+                delta_exp = 1;
+            }
+            Some(prev) => {
+                if prev.ch_key != ch_key || prev.dwell_epoch != dwell_epoch {
+                    delta_obs = 1;
+                    delta_exp = 1;
+                    delta_disc = 1;
+                } else {
+                    let delta = (seq + 4096 - prev.seq) & 0x0FFF;
+                    if delta == 0 {
+                        delta_dup = 1;
+                    } else if delta <= MAX_CONTIGUOUS_SEQ_GAP {
+                        delta_obs = 1;
+                        delta_exp = u64::from(delta);
+                        delta_miss = u64::from(delta - 1);
+                    } else {
+                        delta_obs = 1;
+                        delta_exp = 1;
+                        delta_disc = 1;
+                    }
+                }
+            }
+        }
+
+        for acc in [
+            Some(&mut self.overall),
+            (frame.channel > 0).then(|| self.by_channel.entry(ch_key).or_default()),
+            Some(self.by_transmitter.entry(tx).or_default()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            acc.observed_seq_frames += delta_obs;
+            acc.expected_seq_frames += delta_exp;
+            acc.est_missed_frames += delta_miss;
+            acc.duplicate_retries += delta_dup;
+            acc.discontinuities += delta_disc;
+        }
+    }
+}
+
+/// Per-channel measurement coverage and loss quality metrics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelQualitySummary {
+    pub band: Band,
+    pub channel: u8,
+    pub listened_us: u64,
+    pub coverage_pct: f32,
+    pub total_frames: u64,
+    pub expected_seq_frames: u64,
+    pub observed_seq_frames: u64,
+    pub est_missed_frames: u64,
+    pub est_loss_pct: f32,
+    pub rate_estimated_frames: u64,
+    pub rate_estimated_pct: f32,
+    pub discontinuities: u64,
+}
+
+/// Per-transmitter top-loss breakdown row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransmitterLossSummary {
+    pub transmitter: MacAddr,
+    pub observed_seq_frames: u64,
+    pub expected_seq_frames: u64,
+    pub est_missed_frames: u64,
+    pub est_loss_pct: f32,
+    pub discontinuities: u64,
+}
+
+/// Aggregate capture quality & coverage summary attached to `analyze` and GUI indicators.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeasurementQualitySummary {
+    pub coverage_source: CoverageSource,
+    pub trace_duration_us: u64,
+    pub listened_us: u64,
+    pub coverage_pct: f32,
+    pub total_valid_frames: u64,
+    pub parse_errors: u64,
+    pub expected_seq_frames: u64,
+    pub observed_seq_frames: u64,
+    pub est_missed_frames: u64,
+    pub est_loss_pct: f32,
+    pub duplicate_retries: u64,
+    pub discontinuities: u64,
+    pub rate_estimated_frames: u64,
+    pub rate_estimated_pct: f32,
+    pub rate_estimated_by_phy: BTreeMap<String, u64>,
+    pub channels: Vec<ChannelQualitySummary>,
+    pub top_loss_transmitters: Vec<TransmitterLossSummary>,
+}
+
+impl MeasurementQualitySummary {
+    /// Builds a deterministic quality summary combining `SequenceLossTracker`, `TimeSliceSummary`,
+    /// and any explicit `ChannelDwellSegment` log.
+    pub fn build(
+        tracker: &SequenceLossTracker,
+        slice: &TimeSliceSummary,
+        dwell_segments: &[ChannelDwellSegment],
+        non_empty_bucket_count: usize,
+    ) -> Self {
+        let slice_dur_us = slice.window_us.max(slice.bucket_duration_us.max(1));
+        let mut dwell_by_ch: BTreeMap<(Band, u8), u64> = BTreeMap::new();
+        let mut dwell_total_us = 0u64;
+        let has_dwell = dwell_segments
+            .iter()
+            .any(|s| s.ok && s.end_ts_us > s.start_ts_us);
+
+        let trace_duration_us = if has_dwell {
+            let min_s = dwell_segments
+                .iter()
+                .map(|s| s.start_ts_us)
+                .min()
+                .unwrap_or(0);
+            let max_e = dwell_segments
+                .iter()
+                .map(|s| s.end_ts_us)
+                .max()
+                .unwrap_or(0);
+            max_e.saturating_sub(min_s).max(slice_dur_us)
+        } else {
+            slice_dur_us
+        };
+
+        if has_dwell {
+            for seg in dwell_segments {
+                if !seg.ok || seg.end_ts_us <= seg.start_ts_us || seg.channel == 0 {
+                    continue;
+                }
+                let dur = seg.end_ts_us.saturating_sub(seg.start_ts_us);
+                dwell_total_us = dwell_total_us.saturating_add(dur);
+                *dwell_by_ch.entry((seg.band, seg.channel)).or_insert(0) += dur;
+            }
+        }
+
+        let coverage_source = if has_dwell {
+            CoverageSource::DwellLog
+        } else {
+            CoverageSource::InferredBuckets
+        };
+
+        let inferred_total_us = (non_empty_bucket_count as u64)
+            .saturating_mul(slice.bucket_duration_us.max(1))
+            .min(trace_duration_us);
+        let listened_us = if has_dwell {
+            dwell_total_us.min(trace_duration_us)
+        } else {
+            inferred_total_us
+        };
+        let coverage_pct = if trace_duration_us == 0 {
+            0.0
+        } else {
+            ((listened_us as f64 / trace_duration_us as f64) * 100.0).clamp(0.0, 100.0) as f32
+        };
+
+        let mut all_ch_keys: Vec<(Band, u8)> = tracker
+            .by_channel
+            .keys()
+            .chain(slice.channel_active_buckets.keys())
+            .chain(dwell_by_ch.keys())
+            .copied()
+            .filter(|&(_, ch)| ch > 0)
+            .collect();
+        all_ch_keys.sort();
+        all_ch_keys.dedup();
+
+        let mut channels = Vec::with_capacity(all_ch_keys.len());
+        for (band, ch) in all_ch_keys {
+            let acc = tracker
+                .by_channel
+                .get(&(band, ch))
+                .cloned()
+                .unwrap_or_default();
+            let ch_listened_us = if has_dwell {
+                dwell_by_ch.get(&(band, ch)).copied().unwrap_or(0)
+            } else {
+                slice
+                    .channel_active_buckets
+                    .get(&(band, ch))
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_mul(slice.bucket_duration_us)
+                    .min(trace_duration_us)
+            };
+            let ch_cov = if trace_duration_us == 0 {
+                0.0
+            } else {
+                ((ch_listened_us as f64 / trace_duration_us as f64) * 100.0).clamp(0.0, 100.0)
+                    as f32
+            };
+            channels.push(ChannelQualitySummary {
+                band,
+                channel: ch,
+                listened_us: ch_listened_us,
+                coverage_pct: ch_cov,
+                total_frames: acc.total_frames,
+                expected_seq_frames: acc.expected_seq_frames,
+                observed_seq_frames: acc.observed_seq_frames,
+                est_missed_frames: acc.est_missed_frames,
+                est_loss_pct: acc.est_loss_pct(),
+                rate_estimated_frames: acc.rate_estimated_frames,
+                rate_estimated_pct: acc.rate_estimated_pct(),
+                discontinuities: acc.discontinuities,
+            });
+        }
+
+        let rate_estimated_by_phy: BTreeMap<String, u64> = tracker
+            .rate_estimated_by_phy
+            .iter()
+            .map(|(phy, &cnt)| (phy.short_label().to_owned(), cnt))
+            .collect();
+
+        let mut top_loss_transmitters: Vec<TransmitterLossSummary> = tracker
+            .by_transmitter
+            .iter()
+            .filter(|(_, acc)| acc.est_missed_frames > 0)
+            .map(|(&tx, acc)| TransmitterLossSummary {
+                transmitter: tx,
+                observed_seq_frames: acc.observed_seq_frames,
+                expected_seq_frames: acc.expected_seq_frames,
+                est_missed_frames: acc.est_missed_frames,
+                est_loss_pct: acc.est_loss_pct(),
+                discontinuities: acc.discontinuities,
+            })
+            .collect();
+        top_loss_transmitters.sort_by(|a, b| {
+            b.est_missed_frames
+                .cmp(&a.est_missed_frames)
+                .then_with(|| a.transmitter.cmp(&b.transmitter))
+        });
+        top_loss_transmitters.truncate(20);
+
+        Self {
+            coverage_source,
+            trace_duration_us,
+            listened_us,
+            coverage_pct,
+            total_valid_frames: tracker.overall.total_frames,
+            parse_errors: tracker.parse_errors,
+            expected_seq_frames: tracker.overall.expected_seq_frames,
+            observed_seq_frames: tracker.overall.observed_seq_frames,
+            est_missed_frames: tracker.overall.est_missed_frames,
+            est_loss_pct: tracker.overall.est_loss_pct(),
+            duplicate_retries: tracker.overall.duplicate_retries,
+            discontinuities: tracker.overall.discontinuities,
+            rate_estimated_frames: tracker.overall.rate_estimated_frames,
+            rate_estimated_pct: tracker.overall.rate_estimated_pct(),
+            rate_estimated_by_phy,
+            channels,
+            top_loss_transmitters,
+        }
+    }
+
+    pub fn channel_quality(&self, band: Band, channel: u8) -> Option<&ChannelQualitySummary> {
+        self.channels
+            .iter()
+            .find(|c| c.band == band && c.channel == channel)
+    }
+
+    /// Serializes measurement quality as a JSON object string (optionally pseudonymizing TX MACs).
+    pub fn to_json_object(&self, pseudo: Option<&MacPseudonymizer>) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        let _ = writeln!(out, "{{");
+        let _ = writeln!(
+            out,
+            "    \"coverage_source\": \"{}\",\n    \"trace_duration_us\": {},\n    \"listened_us\": {},\n    \"coverage_pct\": {:.2},\n    \"total_valid_frames\": {},\n    \"parse_errors\": {},\n    \"expected_seq_frames\": {},\n    \"observed_seq_frames\": {},\n    \"est_missed_frames\": {},\n    \"est_loss_pct\": {:.2},\n    \"duplicate_retries\": {},\n    \"discontinuities\": {},\n    \"rate_estimated_frames\": {},\n    \"rate_estimated_pct\": {:.2},",
+            escape_json_string(self.coverage_source.label()),
+            self.trace_duration_us,
+            self.listened_us,
+            self.coverage_pct,
+            self.total_valid_frames,
+            self.parse_errors,
+            self.expected_seq_frames,
+            self.observed_seq_frames,
+            self.est_missed_frames,
+            self.est_loss_pct,
+            self.duplicate_retries,
+            self.discontinuities,
+            self.rate_estimated_frames,
+            self.rate_estimated_pct,
+        );
+        let _ = write!(out, "    \"channels\": [");
+        for (i, c) in self.channels.iter().enumerate() {
+            let comma = if i + 1 < self.channels.len() { "," } else { "" };
+            let _ = write!(
+                out,
+                "{{\"band\":\"{}\",\"channel\":{},\"listened_us\":{},\"coverage_pct\":{:.2},\"total_frames\":{},\"expected_seq_frames\":{},\"observed_seq_frames\":{},\"est_missed_frames\":{},\"est_loss_pct\":{:.2},\"rate_estimated_frames\":{},\"rate_estimated_pct\":{:.2}}}{comma}",
+                escape_json_string(c.band.label()),
+                c.channel,
+                c.listened_us,
+                c.coverage_pct,
+                c.total_frames,
+                c.expected_seq_frames,
+                c.observed_seq_frames,
+                c.est_missed_frames,
+                c.est_loss_pct,
+                c.rate_estimated_frames,
+                c.rate_estimated_pct,
+            );
+        }
+        let _ = writeln!(out, "],");
+        let _ = write!(out, "    \"top_loss_transmitters\": [");
+        for (i, t) in self.top_loss_transmitters.iter().enumerate() {
+            let comma = if i + 1 < self.top_loss_transmitters.len() {
+                ","
+            } else {
+                ""
+            };
+            let mac_s = format_mac_opt(t.transmitter, pseudo);
+            let _ = write!(
+                out,
+                "{{\"transmitter\":\"{}\",\"observed_seq_frames\":{},\"expected_seq_frames\":{},\"est_missed_frames\":{},\"est_loss_pct\":{:.2}}}{comma}",
+                escape_json_string(&mac_s),
+                t.observed_seq_frames,
+                t.expected_seq_frames,
+                t.est_missed_frames,
+                t.est_loss_pct,
+            );
+        }
+        let _ = writeln!(out, "]");
+        let _ = write!(out, "  }}");
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::airtime::calculate_frame_airtime;
+    use crate::model::FrameSubtype;
+    use crate::radiotap_ext::RadiotapInfo;
+
+    fn dummy_frame(
+        ts_us: u64,
+        band: Band,
+        channel: u8,
+        tx: MacAddr,
+        seq: u16,
+        tid: Option<u8>,
+    ) -> ParsedFrame {
+        let rt = RadiotapInfo {
+            header_len: 8,
+            freq_mhz: Some(if channel <= 13 { 2412 } else { 5180 }),
+            rate_500kbps: Some(48),
+            ..Default::default()
+        };
+        ParsedFrame {
+            capture_ts_us: ts_us,
+            band,
+            channel,
+            rssi_dbm: Some(-50),
+            bad_fcs: false,
+            has_fcs_at_end: false,
+            ampdu_ref: None,
+            kind: FrameKind::Data,
+            subtype: if tid.is_some() {
+                FrameSubtype::QosData
+            } else {
+                FrameSubtype::Data
+            },
+            retry: false,
+            to_ds: false,
+            from_ds: true,
+            protected: false,
+            sequence_number: Some(seq),
+            qos_tid: tid,
+            receiver: Some(MacAddr([0x11; 6])),
+            transmitter: Some(tx),
+            bssid: Some(tx),
+            station_mac: Some(MacAddr([0x11; 6])),
+            beacon_tsf_us: None,
+            beacon_interval_tu: None,
+            reason_code: None,
+            status_code: None,
+            auth_algorithm: None,
+            auth_seq: None,
+            assoc_id: None,
+            action_category: None,
+            action_code: None,
+            on_air_bytes: 128,
+            airtime: calculate_frame_airtime(&rt, 128, FrameKind::Data, false),
+            ies: None,
+            radiotap: rt,
+        }
+    }
+
+    #[test]
+    fn computes_sequence_loss_modulo_4096_ignoring_retries_and_resets_across_dwells() {
+        let mut tracker = SequenceLossTracker::default();
+        let tx = MacAddr([0x02, 0x00, 0x00, 0x00, 0x01, 0x01]);
+        // Same dwell epoch=Some(0): seq 4094, then wrap to 1 (missed 4095, 0 => 2 missed), then retry seq 1
+        tracker.observe_frame(
+            &dummy_frame(1_000, Band::Band5Ghz, 36, tx, 4094, Some(0)),
+            Some(0),
+        );
+        tracker.observe_frame(
+            &dummy_frame(2_000, Band::Band5Ghz, 36, tx, 1, Some(0)),
+            Some(0),
+        );
+        tracker.observe_frame(
+            &dummy_frame(2_100, Band::Band5Ghz, 36, tx, 1, Some(0)),
+            Some(0),
+        );
+        assert_eq!(tracker.overall.observed_seq_frames, 2);
+        assert_eq!(tracker.overall.expected_seq_frames, 4);
+        assert_eq!(tracker.overall.est_missed_frames, 2);
+        assert_eq!(tracker.overall.duplicate_retries, 1);
+
+        // Dwell switch to epoch Some(2) with big jump -> discontinuity reset, no false missed burst
+        tracker.observe_frame(
+            &dummy_frame(500_000, Band::Band5Ghz, 36, tx, 200, Some(0)),
+            Some(2),
+        );
+        assert_eq!(tracker.overall.est_missed_frames, 2);
+        assert_eq!(tracker.overall.discontinuities, 1);
+    }
+}

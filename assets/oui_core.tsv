@@ -1,0 +1,123 @@
+# RadAir Embedded IEEE OUI Registry (Clean-Room Offline Dataset)
+# Format: OUI_HEX<TAB>SHORT_NAME<TAB>FULL_VENDOR_NAME
+# Standard Bodies & Protocol Vendors
+00:50:F2	Microsoft	Microsoft Corporation
+50:6F:9A	Wi-Fi Alliance	Wi-Fi Alliance
+00:0F:AC	IEEE802.11	IEEE 802.11 Standard Cipher/AKM
+00:90:4C	Broadcom	Epigram / Broadcom Inc.
+
+# Wi-Fi Chipsets & Adapter Vendors
+00:0C:43	MediaTek	Ralink Technology / MediaTek Inc.
+90:DE:80	MediaTek	MediaTek Inc. (MT7612U / USB Wireless)
+00:0E:8D	MediaTek	MediaTek Inc.
+7C:DD:90	MediaTek	MediaTek / Ralink Wireless
+00:E0:4C	Realtek	Realtek Semiconductor Corp.
+74:DA:38	Realtek	Realtek / Edimax Wireless
+00:10:18	Broadcom	Broadcom Inc.
+00:14:D1	Broadcom	Broadcom / TRENDnet
+00:03:7F	Qualcomm	Qualcomm Atheros Communications
+8C:FD:F0	Qualcomm	Qualcomm Inc.
+00:13:E8	Intel	Intel Corporate
+8C:8D:28	Intel	Intel Corporate
+A4:34:D9	Intel	Intel Corporate
+3C:A9:F4	Intel	Intel Corporate
+70:1A:04	Intel	Intel Corporate
+00:1B:77	Intel	Intel Corporate
+
+# Enterprise AP Vendors (Cisco, Meraki, Aruba/HPE, Ruckus, Mist, Extreme, Fortinet)
+00:40:96	Cisco	Cisco Systems, Inc. (Aironet)
+00:0F:34	Cisco	Cisco Systems, Inc.
+00:1E:F7	Cisco	Cisco Systems, Inc.
+6C:20:56	Cisco	Cisco Systems, Inc.
+70:69:5A	Cisco	Cisco Systems, Inc.
+00:18:0A	Meraki	Cisco Meraki
+E0:55:3D	Meraki	Cisco Meraki
+88:15:44	Meraki	Cisco Meraki
+0C:8D:DB	Meraki	Cisco Meraki
+00:0B:86	Aruba	Aruba, a Hewlett Packard Enterprise company
+24:DE:C6	Aruba	Aruba, a Hewlett Packard Enterprise company
+00:1A:1E	Aruba	Aruba Networks
+18:64:72	Aruba	Aruba, a Hewlett Packard Enterprise company
+20:4C:03	Aruba	Aruba, a Hewlett Packard Enterprise company
+9C:1C:12	Aruba	Aruba, a Hewlett Packard Enterprise company
+00:13:92	Ruckus	Ruckus Wireless (CommScope)
+58:B6:33	Ruckus	Ruckus Wireless
+74:91:1A	Ruckus	Ruckus Wireless
+84:18:3A	Ruckus	Ruckus Wireless
+5C:5B:35	Mist	Mist Systems (Juniper)
+D4:20:B0	Mist	Mist Systems (Juniper)
+00:09:0F	Fortinet	Fortinet, Inc.
+00:04:96	Extreme	Extreme Networks, Inc.
+D8:84:66	Extreme	Extreme Networks, Inc.
+B4:C7:99	Extreme	Extreme Networks (Aerohive)
+
+# Prosumer & SOHO Networking (Ubiquiti, MikroTik, TP-Link, ASUS, Netgear, D-Link, Linksys)
+F8:E7:1E	Ubiquiti	Ubiquiti Inc.
+78:8A:20	Ubiquiti	Ubiquiti Inc.
+24:5A:4C	Ubiquiti	Ubiquiti Inc.
+80:2A:A8	Ubiquiti	Ubiquiti Inc.
+18:E8:29	Ubiquiti	Ubiquiti Inc.
+74:83:C2	Ubiquiti	Ubiquiti Inc.
+4C:5E:0C	MikroTik	Routerboard.com (MikroTik)
+CC:2D:E0	MikroTik	Routerboard.com (MikroTik)
+D4:CA:6D	MikroTik	Routerboard.com (MikroTik)
+E4:8D:8C	MikroTik	Routerboard.com (MikroTik)
+50:C7:BF	TP-Link	TP-Link Technologies Co., Ltd.
+EC:08:6B	TP-Link	TP-Link Corporation Limited
+C0:25:E9	TP-Link	TP-Link Technologies Co., Ltd.
+B0:BE:76	TP-Link	TP-Link Corporation Limited
+98:DA:C4	TP-Link	TP-Link Corporation Limited
+04:D4:C4	ASUS	ASUSTek COMPUTER INC.
+1C:87:2C	ASUS	ASUSTek COMPUTER INC.
+38:D5:47	ASUS	ASUSTek COMPUTER INC.
+A0:40:A0	Netgear	NETGEAR Inc.
+20:4E:7F	Netgear	NETGEAR Inc.
+C4:04:15	Netgear	NETGEAR Inc.
+00:1B:2F	Netgear	NETGEAR Inc.
+00:05:5D	D-Link	D-Link Corporation
+1C:7E:E5	D-Link	D-Link International
+00:18:F8	Linksys	Cisco-Linksys, LLC
+20:AA:4B	Linksys	Belkin International (Linksys)
+00:E0:FC	Huawei	Huawei Technologies Co., Ltd.
+48:46:FB	Huawei	Huawei Device Co., Ltd.
+88:28:B3	Huawei	Huawei Device Co., Ltd.
+00:0E:38	ZTE	ZTE Corporation
+64:16:66	Zyxel	Zyxel Communications Corporation
+C8:6C:87	Zyxel	Zyxel Communications Corporation
+
+# Client Devices, Printers & IoT
+00:17:F2	Apple	Apple, Inc.
+00:03:93	Apple	Apple, Inc.
+F0:18:98	Apple	Apple, Inc.
+BC:D0:74	Apple	Apple, Inc.
+3C:07:54	Apple	Apple, Inc.
+A4:5E:60	Apple	Apple, Inc.
+00:12:47	Samsung	Samsung Electronics Co., Ltd.
+38:01:97	Samsung	Samsung Electronics Co., Ltd.
+8C:77:12	Samsung	Samsung Electronics Co., Ltd.
+3C:5A:B4	Google	Google, Inc.
+F4:F5:D8	Google	Google, Inc.
+44:65:0D	Amazon	Amazon Technologies Inc.
+FC:A6:67	Amazon	Amazon Technologies Inc.
+3C:D9:2B	HP	Hewlett Packard
+B4:B5:2F	HP	Hewlett Packard
+10:60:4B	HP	Hewlett Packard
+00:1E:0B	HP	Hewlett Packard
+00:0D:F0	Dell	Dell Inc.
+F8:B1:56	Dell	Dell Inc.
+00:21:CC	Lenovo	Lenovo
+54:E1:AD	Lenovo	Lenovo
+24:0A:C4	Espressif	Espressif Inc. (ESP32)
+30:AE:A4	Espressif	Espressif Inc. (ESP32)
+A0:20:A6	Espressif	Espressif Inc. (ESP8266)
+B8:27:EB	RaspberryPi	Raspberry Pi Foundation
+DC:A6:32	RaspberryPi	Raspberry Pi Trading Ltd
+E4:5F:01	RaspberryPi	Raspberry Pi Trading Ltd
+60:01:94	Espressif	Espressif Inc.
+00:15:5D	Microsoft	Microsoft Hyper-V
+00:50:56	VMware	VMware, Inc.
+08:00:27	VirtualBox	Oracle VirtualBox
+
+# Synthetic & Lab Simulation OUIs (Phase 1 Test Vectors)
+AA:BB:CC	EnterpriseSim	AirScope Lab Enterprise AP
+DE:AD:BE	UnknownLab	Unknown Experimental Vendor

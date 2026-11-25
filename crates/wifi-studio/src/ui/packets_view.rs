@@ -1,0 +1,576 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! View Tab 4: Virtualized Raw Frames Table + Wireshark-style Colorized Hex & ASCII Dissector.
+
+use egui::{CornerRadius, Margin, RichText, Sense, Stroke, Ui};
+use wifi_core::{FrameKind, FrameSubtype, ParsedFrame, parse_80211_frame};
+
+use crate::state::{RadAirState, SelectedEntity};
+use crate::theme::ThemeTokens;
+use crate::ui::help_text::MetricHelpKey;
+use crate::ui::widgets::{explain_banner, industrial_button, status_badge};
+
+pub fn show(ui: &mut Ui, state: &mut RadAirState) {
+    explain_banner(ui, state.config.explain_mode, MetricHelpKey::ViewPackets);
+    let total_raw = state.raw_packets.len();
+    let visible_count = state.cached_packet_indices.len();
+
+    // 1. Summary & Region Color Legend Strip
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(format!(
+                "{visible_count} / {total_raw} raw frames (Active filter & time window)"
+            ))
+            .monospace()
+            .size(12.0)
+            .color(ThemeTokens::TEXT_SECONDARY),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            status_badge(ui, "4B FCS", ThemeTokens::STATUS_HEALTHY);
+            status_badge(ui, "PAYLOAD / IEs", ThemeTokens::TEXT_PRIMARY);
+            status_badge(ui, "802.11 MAC HDR", ThemeTokens::TREEMAP_MGMT);
+            status_badge(ui, "RADIOTAP HDR", ThemeTokens::ACCENT_PRIMARY);
+        });
+    });
+    ui.add_space(6.0);
+
+    if state.cached_packet_indices.is_empty() {
+        ui.centered_and_justified(|ui| {
+            ui.label(
+                RichText::new("No raw frames match the current filter or time window.")
+                    .size(13.0)
+                    .color(ThemeTokens::TEXT_MUTED),
+            );
+        });
+        return;
+    }
+
+    // 2. Column Headers (9 fixed columns)
+    egui::Frame::new()
+        .fill(ThemeTokens::BG_ELEVATED)
+        .stroke(Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.columns(9, |cols| {
+                pkt_hdr(&mut cols[0], "#");
+                pkt_hdr(&mut cols[1], "TIME (s)");
+                pkt_hdr(&mut cols[2], "CH / BAND");
+                pkt_hdr(&mut cols[3], "SUBTYPE");
+                pkt_hdr(&mut cols[4], "TA → BSSID");
+                pkt_hdr(&mut cols[5], "PHY / RATE");
+                pkt_hdr(&mut cols[6], "RSSI");
+                pkt_hdr(&mut cols[7], "AIRTIME / LEN");
+                pkt_hdr(&mut cols[8], "FCS");
+            });
+        });
+
+    let avail_h = ui.available_height();
+    let dissector_h = 240.0_f32.min((avail_h * 0.45).max(160.0));
+    let table_h = (avail_h - dissector_h - 10.0).max(120.0);
+
+    let first_ts = state
+        .analyzer
+        .store
+        .first_ts_us
+        .or_else(|| state.raw_packets.front().map(|(t, _)| *t))
+        .unwrap_or(0);
+
+    let total_rows = state.cached_packet_indices.len();
+
+    // 3. Virtualized Frame List
+    egui::ScrollArea::vertical()
+        .id_salt("packets_table_scroll")
+        .max_height(table_h)
+        .auto_shrink([false, false])
+        .show_rows(ui, 24.0, total_rows, |ui, row_range| {
+            for vis_idx in row_range {
+                let Some(&raw_idx) = state.cached_packet_indices.get(vis_idx) else {
+                    continue;
+                };
+                let Some((ts_us, data)) = state.raw_packets.get(raw_idx) else {
+                    continue;
+                };
+                let prev_ampdu = prev_valid_ampdu_ref(state, raw_idx);
+                let parsed = parse_80211_frame(data, *ts_us, prev_ampdu).ok();
+                let is_selected = state.selected_packet_idx == Some(raw_idx);
+
+                let fill = if is_selected {
+                    ThemeTokens::ACCENT_PRIMARY.gamma_multiply(0.16)
+                } else {
+                    ThemeTokens::BG_PANEL
+                };
+                let border = if is_selected {
+                    ThemeTokens::BORDER_FOCUS
+                } else {
+                    ThemeTokens::BORDER_HAIRLINE
+                };
+
+                let resp = egui::Frame::new()
+                    .fill(fill)
+                    .stroke(Stroke::new(1.0_f32, border))
+                    .corner_radius(CornerRadius::ZERO)
+                    .inner_margin(Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.columns(9, |cols| {
+                            cols[0].label(
+                                RichText::new(format!("{}", raw_idx + 1))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(ThemeTokens::TEXT_SECONDARY),
+                            );
+                            let rel_s = ts_us.saturating_sub(first_ts) as f64 / 1_000_000.0;
+                            cols[1].label(
+                                RichText::new(format!("{rel_s:.4}"))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(ThemeTokens::TEXT_PRIMARY),
+                            );
+
+                            if let Some(ref f) = parsed {
+                                cols[2].label(
+                                    RichText::new(format!("CH {} ({})", f.channel, f.band.label()))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(ThemeTokens::band_color(f.band)),
+                                );
+
+                                let kind_col = match (f.kind, f.retry) {
+                                    (_, true) => ThemeTokens::TREEMAP_RETRY,
+                                    (FrameKind::Data, false) => ThemeTokens::TREEMAP_DATA,
+                                    (FrameKind::Management, false) => ThemeTokens::TREEMAP_MGMT,
+                                    (FrameKind::Control, false) => ThemeTokens::TREEMAP_CTRL,
+                                };
+                                let subtype_txt = if f.retry {
+                                    format!("{} [R]", f.subtype.label())
+                                } else {
+                                    f.subtype.label().to_owned()
+                                };
+                                cols[3].label(
+                                    RichText::new(subtype_txt)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(kind_col),
+                                );
+
+                                let ta = f
+                                    .transmitter
+                                    .map(|m| m.to_string())
+                                    .unwrap_or_else(|| "—".into());
+                                let bssid = f
+                                    .bssid
+                                    .map(|m| m.to_string())
+                                    .or_else(|| {
+                                        (f.kind == FrameKind::Control)
+                                            .then_some(f.receiver)
+                                            .flatten()
+                                            .map(|r| format!("{r} (RA)"))
+                                    })
+                                    .unwrap_or_else(|| "—".into());
+                                let addr_pair = format!("{ta} → {bssid}");
+                                cols[4]
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(&addr_pair)
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(ThemeTokens::TEXT_SECONDARY),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(addr_pair);
+
+                                cols[5].label(
+                                    RichText::new(format!(
+                                        "{} {:.1}M",
+                                        f.airtime.phy.short_label(),
+                                        f.airtime.rate_kbps as f64 / 1000.0
+                                    ))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(ThemeTokens::TEXT_PRIMARY),
+                                );
+
+                                let rssi_txt = f
+                                    .rssi_dbm
+                                    .map(|r| format!("{r} dBm"))
+                                    .unwrap_or_else(|| "—".into());
+                                cols[6].label(
+                                    RichText::new(rssi_txt)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(ThemeTokens::TEXT_PRIMARY),
+                                );
+
+                                let cached_meta = state.packet_meta_at(raw_idx);
+                                let disp_airtime_us = cached_meta
+                                    .map(|m| m.airtime_total_us)
+                                    .unwrap_or(f.airtime.total_us);
+                                let sub_tag = if cached_meta.is_some_and(|m| m.is_ampdu_subframe) {
+                                    " [AMPDU]"
+                                } else {
+                                    ""
+                                };
+                                cols[7].label(
+                                    RichText::new(format!(
+                                        "{} us{sub_tag} / {} B",
+                                        disp_airtime_us,
+                                        data.len()
+                                    ))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(ThemeTokens::TEXT_PRIMARY),
+                                );
+
+                                let (fcs_txt, fcs_col) = if f.bad_fcs {
+                                    ("BAD", ThemeTokens::STATUS_CRITICAL)
+                                } else {
+                                    ("OK", ThemeTokens::STATUS_HEALTHY)
+                                };
+                                cols[8].label(
+                                    RichText::new(fcs_txt)
+                                        .monospace()
+                                        .size(11.0)
+                                        .strong()
+                                        .color(fcs_col),
+                                );
+                            } else {
+                                cols[2].label(
+                                    RichText::new("ERR")
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(ThemeTokens::STATUS_CRITICAL),
+                                );
+                            }
+                        });
+                    })
+                    .response;
+
+                if resp.interact(Sense::click()).clicked() {
+                    state.selected_packet_idx = Some(raw_idx);
+                }
+            }
+        });
+
+    ui.add_space(6.0);
+
+    // 4. Bottom Wire-Level Hex + ASCII Dissector Panel
+    show_hex_dissector(ui, state, first_ts, dissector_h);
+}
+
+fn pkt_hdr(ui: &mut Ui, text: &str) {
+    ui.label(
+        RichText::new(text)
+            .size(10.5)
+            .strong()
+            .color(ThemeTokens::TEXT_SECONDARY),
+    );
+}
+
+fn prev_valid_ampdu_ref(state: &RadAirState, raw_idx: usize) -> Option<u32> {
+    raw_idx
+        .checked_sub(1)
+        .and_then(|prev_idx| state.packet_meta_at(prev_idx))
+        .filter(|meta| !meta.bad_fcs)
+        .and_then(|meta| meta.ampdu_ref)
+}
+
+fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel_h: f32) {
+    let Some(raw_idx) = state.selected_packet_idx else {
+        return;
+    };
+    let prev_ampdu = prev_valid_ampdu_ref(state, raw_idx);
+    let Some((ts_us, data)) = state.raw_packets.get(raw_idx) else {
+        return;
+    };
+    let data = data.clone();
+    let ts_us = *ts_us;
+    let parsed = parse_80211_frame(&data, ts_us, prev_ampdu).ok();
+
+    egui::Frame::new()
+        .fill(ThemeTokens::BG_INPUT)
+        .stroke(Stroke::new(1.0_f32, ThemeTokens::BORDER_STRONG))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_min_height((panel_h - 16.0).max(120.0));
+            ui.horizontal_wrapped(|ui| {
+                let rel_s = ts_us.saturating_sub(first_ts) as f64 / 1_000_000.0;
+                ui.label(
+                    RichText::new(format!(
+                        "FRAME #{}  ·  +{rel_s:.6}s  ·  {} bytes",
+                        raw_idx + 1,
+                        data.len(),
+                    ))
+                    .monospace()
+                    .strong()
+                    .size(12.0)
+                    .color(ThemeTokens::ACCENT_PRIMARY),
+                );
+
+                if let Some(ref f) = parsed {
+                    let mut flags = Vec::new();
+                    if f.retry {
+                        flags.push("Retry");
+                    }
+                    if f.protected {
+                        flags.push("Protected");
+                    }
+                    if f.to_ds {
+                        flags.push("ToDS");
+                    }
+                    if f.from_ds {
+                        flags.push("FromDS");
+                    }
+                    if f.bad_fcs {
+                        flags.push("BadFCS");
+                    }
+                    let flag_str = if flags.is_empty() {
+                        "—".to_owned()
+                    } else {
+                        flags.join("|")
+                    };
+                    let seq_str = f
+                        .sequence_number
+                        .map(|s| format!("Seq {s}"))
+                        .unwrap_or_else(|| "NoSeq".into());
+                    ui.label(
+                        RichText::new(format!(
+                            "·  CH {} ({})  ·  {} ({})  ·  {}  ·  {}  ·  Airtime {} us ({}+{} us)",
+                            f.channel,
+                            f.band.label(),
+                            f.subtype.label(),
+                            f.kind.label(),
+                            seq_str,
+                            flag_str,
+                            f.airtime.total_us,
+                            f.airtime.preamble_us,
+                            f.airtime.payload_us,
+                        ))
+                        .monospace()
+                        .size(11.5)
+                        .color(ThemeTokens::TEXT_SECONDARY),
+                    );
+
+                    if let Some(bssid) = f.bssid {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if industrial_button(ui, "Inspect BSSID", false).clicked() {
+                                state.select_entity(SelectedEntity::Bssid(bssid), true);
+                            }
+                        });
+                    }
+                }
+            });
+
+            if let Some(ref f) = parsed {
+                let mut mgmt_notes = Vec::new();
+                if let Some(code) = f.reason_code {
+                    mgmt_notes.push(format!(
+                        "Reason {code}: {}",
+                        wifi_core::ieee80211_reason_label(code)
+                    ));
+                }
+                if let Some(code) = f.status_code {
+                    mgmt_notes.push(format!(
+                        "Status {code}: {}",
+                        wifi_core::ieee80211_status_label(code)
+                    ));
+                }
+                if let (Some(cat), Some(code)) = (f.action_category, f.action_code) {
+                    mgmt_notes.push(format!(
+                        "Action ({cat}/{code}): {}",
+                        wifi_core::ieee80211_action_label(cat, code)
+                    ));
+                }
+                if let Some(bi) = f.beacon_interval_tu {
+                    mgmt_notes.push(format!("BeaconInt={bi} TU"));
+                }
+                if let Some(tsf) = f.beacon_tsf_us {
+                    mgmt_notes.push(format!("TSF={tsf} us"));
+                }
+                if !mgmt_notes.is_empty() {
+                    ui.label(
+                        RichText::new(mgmt_notes.join("  ·  "))
+                            .monospace()
+                            .size(11.0)
+                            .color(ThemeTokens::ACCENT_PRIMARY),
+                    );
+                }
+            }
+
+            ui.separator();
+
+            let decrypted_payload = parsed
+                .as_ref()
+                .filter(|f| f.protected && f.kind == FrameKind::Data)
+                .and_then(|_| state.analyzer.wpa_decryptor.try_decrypt_frame(&data));
+
+            if let Some((ref pt_bytes, ref pt_summary)) = decrypted_payload {
+                ui.horizontal_wrapped(|ui| {
+                    status_badge(ui, "DECRYPTED WPA2-CCMP", ThemeTokens::STATUS_HEALTHY);
+                    ui.label(
+                        RichText::new(pt_summary)
+                            .monospace()
+                            .size(11.5)
+                            .color(ThemeTokens::TEXT_PRIMARY),
+                    );
+                });
+                let preview_len = pt_bytes.len().min(96);
+                let hex_preview: Vec<String> = pt_bytes[..preview_len]
+                    .iter()
+                    .map(|b| format!("{b:02X}"))
+                    .collect();
+                let ascii_preview: String = pt_bytes[..preview_len]
+                    .iter()
+                    .map(|&b| {
+                        if b.is_ascii_graphic() || b == b' ' {
+                            b as char
+                        } else {
+                            '.'
+                        }
+                    })
+                    .collect();
+                ui.label(
+                    RichText::new(format!("{}  |  {}", hex_preview.join(" "), ascii_preview))
+                        .monospace()
+                        .size(11.0)
+                        .color(ThemeTokens::STATUS_HEALTHY),
+                );
+                ui.separator();
+            }
+
+            let (rt_len, mac_hdr_end, fcs_start, bad_fcs) = if let Some(ref f) = parsed {
+                let rt = f.radiotap.header_len.min(data.len());
+                let fcs = if f.has_fcs_at_end && data.len() >= rt + 14 {
+                    data.len() - 4
+                } else {
+                    data.len()
+                };
+                let mac_len = compute_mac_header_len(f, &data[rt..fcs]);
+                let mac_end = (rt + mac_len).min(fcs);
+                (rt, mac_end, fcs, f.bad_fcs)
+            } else {
+                (0, 0, data.len(), false)
+            };
+
+            egui::ScrollArea::vertical()
+                .id_salt(("packet_hex_scroll", raw_idx))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for chunk_start in (0..data.len()).step_by(16) {
+                        let end = (chunk_start + 16).min(data.len());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("{chunk_start:04X}:"))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(ThemeTokens::TEXT_MUTED),
+                            );
+
+                            for i in 0..16 {
+                                if i == 8 {
+                                    ui.add_space(6.0);
+                                }
+                                let abs = chunk_start + i;
+                                if abs < end {
+                                    let b = data[abs];
+                                    let (col, region) =
+                                        byte_region(abs, rt_len, mac_hdr_end, fcs_start, bad_fcs);
+                                    ui.label(
+                                        RichText::new(format!("{b:02X}"))
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(col),
+                                    )
+                                    .on_hover_text(format!(
+                                        "Offset 0x{abs:04X} ({abs}) = 0x{b:02X} ({b})\n{region}"
+                                    ));
+                                } else {
+                                    ui.label(
+                                        RichText::new("  ")
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(ThemeTokens::TEXT_MUTED),
+                                    );
+                                }
+                            }
+
+                            ui.add_space(8.0);
+                            let mut ascii = String::with_capacity(end - chunk_start + 4);
+                            ascii.push('|');
+                            ascii.push(' ');
+                            for &b in &data[chunk_start..end] {
+                                ascii.push(if b.is_ascii_graphic() || b == b' ' {
+                                    b as char
+                                } else {
+                                    '.'
+                                });
+                            }
+                            ascii.push(' ');
+                            ascii.push('|');
+                            ui.label(
+                                RichText::new(ascii)
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(ThemeTokens::TEXT_SECONDARY),
+                            );
+                        });
+                    }
+                });
+        });
+}
+
+fn compute_mac_header_len(f: &ParsedFrame, mpdu: &[u8]) -> usize {
+    let order_bit = mpdu.len() >= 2 && (u16::from_le_bytes([mpdu[0], mpdu[1]]) & 0x8000) != 0;
+    match f.kind {
+        FrameKind::Control => match f.subtype {
+            FrameSubtype::Ack | FrameSubtype::Cts => 10,
+            _ => 16,
+        },
+        FrameKind::Management => {
+            if order_bit {
+                28 // 24B + 4B +HTC
+            } else {
+                24
+            }
+        }
+        FrameKind::Data => {
+            let mut len = 24;
+            if f.to_ds && f.from_ds {
+                len += 6; // Address 4
+            }
+            if matches!(f.subtype, FrameSubtype::QosData | FrameSubtype::QosNull) {
+                len += 2; // QoS Control
+                if order_bit {
+                    len += 4; // +HTC
+                }
+            }
+            len
+        }
+    }
+}
+
+fn byte_region(
+    offset: usize,
+    rt_len: usize,
+    mac_hdr_end: usize,
+    fcs_start: usize,
+    bad_fcs: bool,
+) -> (egui::Color32, &'static str) {
+    if offset < rt_len {
+        (ThemeTokens::ACCENT_PRIMARY, "Radiotap Header")
+    } else if offset < mac_hdr_end {
+        (ThemeTokens::TREEMAP_MGMT, "802.11 MAC Header")
+    } else if offset < fcs_start {
+        (ThemeTokens::TEXT_PRIMARY, "Frame Body / IEs")
+    } else {
+        (
+            if bad_fcs {
+                ThemeTokens::STATUS_CRITICAL
+            } else {
+                ThemeTokens::STATUS_HEALTHY
+            },
+            "4-byte FCS (CRC-32)",
+        )
+    }
+}

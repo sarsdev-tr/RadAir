@@ -1,0 +1,981 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! View Tab 1: 5-KPI Summary Strip + Interactive Squarified Airtime Treemap + Observation Chips.
+
+use egui::{
+    Align2, Color32, CornerRadius, FontId, Margin, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
+};
+use wifi_core::{
+    Band, FrameKind, MacAddr, MeasurementQualitySummary, NodeTree, Observation,
+    ObservationSeverity, PhysicalApKey, TreemapItem, TreemapRect, confidence_for_channel,
+    confidence_for_trace, layout_squarified,
+};
+
+use crate::state::{RadAirState, SelectedEntity, TreemapColorMode, TreemapDrillLevel};
+use crate::theme::ThemeTokens;
+use crate::ui::help_text::{MetricHelpKey, help_text};
+use crate::ui::widgets::{confidence_badge, explain_banner, industrial_button, status_badge};
+
+#[derive(Clone)]
+enum CellTarget {
+    Channel(Band, u8),
+    PhysicalAp(Band, u8, PhysicalApKey),
+    Bssid(MacAddr),
+    Client { bssid: MacAddr, client: MacAddr },
+    ApOverhead(MacAddr),
+}
+
+#[derive(Clone)]
+struct CellMeta {
+    target: CellTarget,
+    title: String,
+    subtitle: String,
+    airtime_us: u64,
+    pct: f32,
+    fill: Color32,
+    is_selected: bool,
+}
+
+pub fn show(ui: &mut Ui, state: &mut RadAirState) {
+    let _ = state.ensure_what_if_cache();
+    let active_sim = state
+        .what_if_enabled
+        .then_some(state.what_if_cache.as_ref())
+        .flatten()
+        .filter(|_| state.what_if_config.is_active());
+    let active_tree: &NodeTree = active_sim
+        .map(|entry| &entry.result.simulated_tree)
+        .unwrap_or(&state.snapshot.tree);
+    let active_observations: &[Observation] = active_sim
+        .and_then(|entry| entry.observations.as_deref())
+        .unwrap_or(&state.snapshot.observations);
+
+    // 1. Compact 5-card KPI Strip (Progressive Disclosure Level 0 metrics)
+    explain_banner(ui, state.config.explain_mode, MetricHelpKey::ViewTreemap);
+    show_kpi_strip(
+        ui,
+        active_tree,
+        active_observations,
+        &state.snapshot.quality,
+        state.config.explain_mode,
+    );
+    ui.add_space(6.0);
+
+    let items = build_treemap_items(
+        active_tree,
+        &state.drill_level,
+        state.treemap_color,
+        &state.selected,
+    );
+    let obs_chips: Vec<Observation> = active_observations.to_vec();
+    let sim_summary_readout = state
+        .what_if_enabled
+        .then_some(state.what_if_cache.as_ref())
+        .flatten()
+        .map(|entry| {
+            let sim = &entry.result;
+            let top_delta = sim
+                .channels
+                .iter()
+                .find(|c| c.saved_airtime_us > 0)
+                .map(|c| {
+                    format!(
+                        " · Top: CH {} {:.1}% -> {:.1}%",
+                        c.channel, c.baseline_util_pct, c.simulated_util_pct
+                    )
+                })
+                .unwrap_or_default();
+            (
+                sim.total_saved_us,
+                sim.overall_reduction_pct,
+                sim.ci_low_pct,
+                sim.ci_high_pct,
+                top_delta,
+            )
+        });
+
+    // Lookup for PhysicalAp click in active_tree without holding borrow across UI callbacks
+    let phys_ap_first_bssid: Vec<((Band, u8, PhysicalApKey), MacAddr)> = active_tree
+        .channels
+        .iter()
+        .flat_map(|ch| {
+            ch.physical_aps.iter().filter_map(move |ap| {
+                ap.bssids
+                    .first()
+                    .map(|b| ((ch.band, ch.channel, ap.key), b.meta.bssid))
+            })
+        })
+        .collect();
+
+    // 2. Breadcrumb (left horizontal scroll) + Color/What-If buttons (pinned right)
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if industrial_button(ui, "What-If Sim", state.what_if_enabled)
+                .on_hover_text(
+                    "Simulate disabling 802.11b rates, capping retries, and tuning beacon intervals",
+                )
+                .clicked()
+            {
+                state.what_if_enabled = !state.what_if_enabled;
+            }
+            if industrial_button(
+                ui,
+                "Color: Frame",
+                state.treemap_color == TreemapColorMode::FrameType,
+            )
+            .clicked()
+            {
+                state.treemap_color = TreemapColorMode::FrameType;
+            }
+            if industrial_button(
+                ui,
+                "Color: Band",
+                state.treemap_color == TreemapColorMode::Band,
+            )
+            .clicked()
+            {
+                state.treemap_color = TreemapColorMode::Band;
+            }
+            if industrial_button(
+                ui,
+                "Color: Health",
+                state.treemap_color == TreemapColorMode::HealthStatus,
+            )
+            .clicked()
+            {
+                state.treemap_color = TreemapColorMode::HealthStatus;
+            }
+
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                egui::ScrollArea::horizontal()
+                    .id_salt("treemap_breadcrumb_scroll")
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                    )
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if state.drill_level != TreemapDrillLevel::AllChannels
+                                && industrial_button(ui, "↑ Up (Backspace)", false).clicked()
+                            {
+                                state.drill_up_treemap();
+                            }
+                            if industrial_button(
+                                ui,
+                                "All Channels",
+                                state.drill_level == TreemapDrillLevel::AllChannels,
+                            )
+                            .clicked()
+                            {
+                                state.drill_level = TreemapDrillLevel::AllChannels;
+                            }
+
+                            match state.drill_level.clone() {
+                                TreemapDrillLevel::AllChannels => {}
+                                TreemapDrillLevel::Channel(band, ch) => {
+                                    ui.label(RichText::new("›").color(ThemeTokens::TEXT_MUTED));
+                                    let _ = industrial_button(
+                                        ui,
+                                        &format!("CH {ch} ({})", band.label()),
+                                        true,
+                                    );
+                                }
+                                TreemapDrillLevel::PhysicalAp(band, ch, key) => {
+                                    ui.label(RichText::new("›").color(ThemeTokens::TEXT_MUTED));
+                                    if industrial_button(
+                                        ui,
+                                        &format!("CH {ch} ({})", band.label()),
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        state.drill_level = TreemapDrillLevel::Channel(band, ch);
+                                    }
+                                    ui.label(RichText::new("›").color(ThemeTokens::TEXT_MUTED));
+                                    let _ = industrial_button(ui, &format!("Radio {key}"), true);
+                                }
+                                TreemapDrillLevel::Bssid(bssid) => {
+                                    if let Some(meta) =
+                                        state.analyzer.catalog.get(&bssid).cloned().or_else(|| {
+                                            state
+                                                .snapshot
+                                                .tree
+                                                .all_bssids()
+                                                .into_iter()
+                                                .find(|b| b.meta.bssid == bssid)
+                                                .map(|b| b.meta.clone())
+                                        })
+                                    {
+                                        ui.label(RichText::new("›").color(ThemeTokens::TEXT_MUTED));
+                                        if industrial_button(
+                                            ui,
+                                            &format!("CH {} ({})", meta.channel, meta.band.label()),
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
+                                            state.drill_level = TreemapDrillLevel::Channel(
+                                                meta.band,
+                                                meta.channel,
+                                            );
+                                        }
+                                        ui.label(RichText::new("›").color(ThemeTokens::TEXT_MUTED));
+                                        if industrial_button(
+                                            ui,
+                                            &format!("Radio {}", meta.physical_ap),
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
+                                            state.drill_level = TreemapDrillLevel::PhysicalAp(
+                                                meta.band,
+                                                meta.channel,
+                                                meta.physical_ap,
+                                            );
+                                        }
+                                        ui.label(RichText::new("›").color(ThemeTokens::TEXT_MUTED));
+                                        let _ = industrial_button(
+                                            ui,
+                                            &format!("{} ({bssid})", meta.ssid),
+                                            true,
+                                        );
+                                    } else {
+                                        ui.label(RichText::new("›").color(ThemeTokens::TEXT_MUTED));
+                                        let _ = industrial_button(ui, &bssid.to_string(), true);
+                                    }
+                                }
+                            }
+                        });
+                    });
+            });
+        });
+    });
+
+    if state.what_if_enabled {
+        ui.add_space(4.0);
+        egui::Frame::new()
+            .fill(ThemeTokens::BG_ELEVATED)
+            .stroke(Stroke::new(1.0_f32, ThemeTokens::BORDER_STRONG))
+            .corner_radius(CornerRadius::ZERO)
+            .inner_margin(Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("WHAT-IF SIM:")
+                            .size(10.5)
+                            .strong()
+                            .color(ThemeTokens::ACCENT_PRIMARY),
+                    );
+                    ui.checkbox(
+                        &mut state.what_if_config.disable_11b_rates,
+                        "Disable 802.11b (1-11M)",
+                    );
+                    let mut cap_retries = state.what_if_config.retry_cap_pct.is_some();
+                    if ui
+                        .checkbox(&mut cap_retries, "Cap Retries <= 10%")
+                        .changed()
+                    {
+                        state.what_if_config.retry_cap_pct =
+                            if cap_retries { Some(10.0) } else { None };
+                    }
+                    ui.separator();
+                    ui.label(
+                        RichText::new("Beacon:")
+                            .size(11.0)
+                            .color(ThemeTokens::TEXT_SECONDARY),
+                    );
+                    for (mult, lbl) in [(1u8, "1x"), (2u8, "2x (200TU)"), (3u8, "3x (300TU)")] {
+                        if industrial_button(
+                            ui,
+                            lbl,
+                            state.what_if_config.beacon_interval_multiplier == mult,
+                        )
+                        .clicked()
+                        {
+                            state.what_if_config.beacon_interval_multiplier = mult;
+                        }
+                    }
+
+                    if let Some((saved_us, pct, ci_lo, ci_hi, ref top_delta)) = sim_summary_readout {
+                        ui.separator();
+                        if state.what_if_config.is_active() {
+                            let conf = confidence_for_trace(&state.snapshot.quality);
+                            confidence_badge(ui, &conf);
+                            status_badge(
+                                ui,
+                                &format!(
+                                    "-{pct:.1}% [{ci_lo:.1}..{ci_hi:.1}%] (-{:.1} ms){top_delta}",
+                                    saved_us as f64 / 1000.0
+                                ),
+                                ThemeTokens::STATUS_HEALTHY,
+                            );
+                            if state.config.explain_mode {
+                                ui.label(
+                                    RichText::new("What-If?")
+                                        .size(11.0)
+                                        .color(ThemeTokens::ACCENT_PRIMARY),
+                                )
+                                .on_hover_text(help_text(MetricHelpKey::WhatIfSavings));
+                            }
+                            if industrial_button(ui, "Export Scenario", false)
+                                .on_hover_text(
+                                    "Save What-If scenario prediction JSON for Before/After field validation (radair validate)",
+                                )
+                                .clicked()
+                            {
+                                state.export_what_if_scenario();
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new("Toggle any parameter to simulate savings")
+                                    .size(11.0)
+                                    .color(ThemeTokens::TEXT_MUTED),
+                            );
+                        }
+                    }
+                });
+            });
+    }
+
+    ui.add_space(6.0);
+
+    // 3. Interactive Squarified Treemap Canvas
+    let obs_chip_reserve = if obs_chips.is_empty() { 0.0 } else { 42.0 };
+    let avail = ui.available_rect_before_wrap();
+    let map_h = (avail.height() - obs_chip_reserve - 6.0).max(120.0);
+    let map_rect = Rect::from_min_size(avail.min, egui::vec2(avail.width().max(100.0), map_h));
+
+    if items.is_empty() {
+        ui.allocate_rect(map_rect, Sense::hover());
+        ui.painter()
+            .rect_filled(map_rect, CornerRadius::ZERO, ThemeTokens::BG_INPUT);
+        ui.painter().text(
+            map_rect.center(),
+            Align2::CENTER_CENTER,
+            "No RF airtime data matches the current filter or time slice.",
+            FontId::proportional(13.5),
+            ThemeTokens::TEXT_MUTED,
+        );
+    } else {
+        let cells = layout_squarified(
+            TreemapRect {
+                x: map_rect.min.x,
+                y: map_rect.min.y,
+                w: map_rect.width(),
+                h: map_rect.height(),
+            },
+            &items,
+        );
+        let resp = ui.allocate_rect(map_rect, Sense::click());
+        let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+        let clicked = resp.clicked();
+        let double_clicked = resp.double_clicked();
+
+        let painter = ui.painter_at(map_rect);
+        painter.rect_filled(map_rect, CornerRadius::ZERO, ThemeTokens::BG_CANVAS);
+
+        let mut hovered_tooltip: Option<String> = None;
+        let mut clicked_target: Option<CellTarget> = None;
+        let mut dbl_target: Option<CellTarget> = None;
+
+        for cell in cells {
+            let r = Rect::from_min_size(
+                egui::pos2(cell.rect.x + 1.0, cell.rect.y + 1.0),
+                egui::vec2((cell.rect.w - 2.0).max(1.0), (cell.rect.h - 2.0).max(1.0)),
+            );
+            let meta = &cell.id;
+            let is_hovered = pointer_pos.is_some_and(|p| r.contains(p));
+            let fill = if is_hovered {
+                meta.fill.gamma_multiply(1.18)
+            } else {
+                meta.fill
+            };
+            painter.rect_filled(r, CornerRadius::ZERO, fill);
+
+            let stroke = if meta.is_selected {
+                Stroke::new(1.0_f32, ThemeTokens::BORDER_FOCUS)
+            } else if is_hovered {
+                Stroke::new(1.0_f32, ThemeTokens::TEXT_PRIMARY)
+            } else {
+                Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE)
+            };
+            painter.rect_stroke(r, CornerRadius::ZERO, stroke, StrokeKind::Inside);
+
+            if r.width() >= 76.0 && r.height() >= 34.0 {
+                let text_col = ThemeTokens::TEXT_PRIMARY;
+                painter.text(
+                    egui::pos2(r.min.x + 6.0, r.min.y + 5.0),
+                    Align2::LEFT_TOP,
+                    truncate_label(&meta.title, ((r.width() - 12.0) / 7.5) as usize),
+                    FontId::monospace(12.0),
+                    text_col,
+                );
+                if r.height() >= 48.0 {
+                    painter.text(
+                        egui::pos2(r.min.x + 6.0, r.min.y + 22.0),
+                        Align2::LEFT_TOP,
+                        truncate_label(&meta.subtitle, ((r.width() - 12.0) / 7.0) as usize),
+                        FontId::monospace(11.0),
+                        ThemeTokens::TEXT_PRIMARY.gamma_multiply(0.85),
+                    );
+                }
+            }
+
+            if is_hovered {
+                let conf = match &meta.target {
+                    CellTarget::Channel(band, ch) | CellTarget::PhysicalAp(band, ch, _) => {
+                        confidence_for_channel(&state.snapshot.quality, *band, *ch)
+                    }
+                    _ => confidence_for_trace(&state.snapshot.quality),
+                };
+                hovered_tooltip = Some(format!(
+                    "{}\n{}\nAirtime: {:.2} ms ({:.1}%)\n{}\n(Click: Inspect  |  Double-click: Drill Down)",
+                    meta.title,
+                    meta.subtitle,
+                    meta.airtime_us as f64 / 1000.0,
+                    meta.pct,
+                    conf.detail_tooltip,
+                ));
+                if double_clicked {
+                    dbl_target = Some(meta.target.clone());
+                } else if clicked {
+                    clicked_target = Some(meta.target.clone());
+                }
+            }
+        }
+
+        if let Some(tip) = hovered_tooltip {
+            resp.on_hover_text(tip);
+        }
+
+        // Defer opening the 360px Inspector Drawer by 310ms (> egui's 300ms double-click delay)
+        // when closed so click-2 of a double-click never misses a resized treemap cell.
+        let pending_id = egui::Id::new("treemap_pending_click");
+        if let Some(target) = dbl_target {
+            ui.ctx()
+                .data_mut(|d| d.remove::<(std::time::Instant, u64, SelectedEntity)>(pending_id));
+            match target {
+                CellTarget::Channel(band, ch) => {
+                    state.drill_level = TreemapDrillLevel::Channel(band, ch);
+                    state.select_entity(SelectedEntity::Channel(band, ch), false);
+                }
+                CellTarget::PhysicalAp(band, ch, key) => {
+                    state.drill_level = TreemapDrillLevel::PhysicalAp(band, ch, key);
+                    if let Some((_, first_b)) = phys_ap_first_bssid
+                        .iter()
+                        .find(|((b, c, k), _)| *b == band && *c == ch && *k == key)
+                    {
+                        state.select_entity(SelectedEntity::Bssid(*first_b), false);
+                    }
+                }
+                CellTarget::Bssid(bssid) => {
+                    state.drill_level = TreemapDrillLevel::Bssid(bssid);
+                    state.select_entity(SelectedEntity::Bssid(bssid), false);
+                }
+                CellTarget::Client { bssid, client } => {
+                    state.select_entity(SelectedEntity::Client { bssid, client }, false);
+                }
+                CellTarget::ApOverhead(bssid) => {
+                    state.select_entity(SelectedEntity::Bssid(bssid), false);
+                }
+            }
+        } else if let Some(target) = clicked_target {
+            let entity = match target {
+                CellTarget::Channel(band, ch) => Some(SelectedEntity::Channel(band, ch)),
+                CellTarget::PhysicalAp(band, ch, key) => phys_ap_first_bssid
+                    .iter()
+                    .find(|((b, c, k), _)| *b == band && *c == ch && *k == key)
+                    .map(|(_, first_b)| SelectedEntity::Bssid(*first_b)),
+                CellTarget::Bssid(bssid) | CellTarget::ApOverhead(bssid) => {
+                    Some(SelectedEntity::Bssid(bssid))
+                }
+                CellTarget::Client { bssid, client } => {
+                    Some(SelectedEntity::Client { bssid, client })
+                }
+            };
+            if let Some(sel) = entity {
+                if state.selected == SelectedEntity::None {
+                    let epoch = state.trace_epoch;
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(pending_id, (std::time::Instant::now(), epoch, sel))
+                    });
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(320));
+                } else {
+                    state.select_entity(sel, false);
+                }
+            }
+        } else if let Some((ts, epoch, sel)) = ui
+            .ctx()
+            .data_mut(|d| d.get_temp::<(std::time::Instant, u64, SelectedEntity)>(pending_id))
+        {
+            if epoch != state.trace_epoch {
+                ui.ctx().data_mut(|d| {
+                    d.remove::<(std::time::Instant, u64, SelectedEntity)>(pending_id)
+                });
+            } else if ts.elapsed() >= std::time::Duration::from_millis(310) {
+                ui.ctx().data_mut(|d| {
+                    d.remove::<(std::time::Instant, u64, SelectedEntity)>(pending_id)
+                });
+                state.select_entity(sel, false);
+            } else {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(50));
+            }
+        }
+    }
+
+    // 4. Compact Interactive Observation Alert Strip (below Treemap)
+    if !obs_chips.is_empty() {
+        ui.add_space(4.0);
+        egui::ScrollArea::horizontal()
+            .id_salt("obs_strip")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("OBSERVATIONS:")
+                            .size(11.0)
+                            .strong()
+                            .color(ThemeTokens::TEXT_SECONDARY),
+                    );
+                    for obs in obs_chips {
+                        let col = ThemeTokens::severity_color(obs.severity);
+                        let lbl = format!("[{}] CH {}", obs.kind.code(), obs.channel);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(lbl).monospace().size(11.0).color(col),
+                                )
+                                .fill(col.gamma_multiply(0.14))
+                                .stroke(Stroke::new(1.0_f32, col))
+                                .corner_radius(CornerRadius::same(2)),
+                            )
+                            .on_hover_text(format!("{}\n{}", obs.title, obs.recommendation))
+                            .clicked()
+                        {
+                            if let Some(bssid) = obs.bssid {
+                                state.select_entity(SelectedEntity::Bssid(bssid), false);
+                            } else {
+                                state.select_entity(
+                                    SelectedEntity::Channel(obs.band, obs.channel),
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                });
+            });
+    }
+}
+
+fn show_kpi_strip(
+    ui: &mut Ui,
+    tree: &NodeTree,
+    observations: &[Observation],
+    quality: &MeasurementQualitySummary,
+    explain_mode: bool,
+) {
+    let busiest_ch = tree
+        .channels
+        .iter()
+        .max_by(|a, b| a.utilization_pct.total_cmp(&b.utilization_pct));
+    let ap_count: usize = tree.channels.iter().map(|c| c.physical_aps.len()).sum();
+    let bssid_count = tree.all_bssids().len();
+    let crit_count = observations
+        .iter()
+        .filter(|o| o.severity == ObservationSeverity::Critical)
+        .count();
+    let warn_count = observations.len().saturating_sub(crit_count);
+    let trace_conf = confidence_for_trace(quality);
+
+    ui.columns(5, |cols| {
+        let (ch_val, ch_col, ch_tip) = if let Some(ch) = busiest_ch {
+            let c = if ch.utilization_pct > 50.0 {
+                ThemeTokens::STATUS_CRITICAL
+            } else if ch.utilization_pct > 35.0 {
+                ThemeTokens::STATUS_WARNING
+            } else {
+                ThemeTokens::STATUS_HEALTHY
+            };
+            let ch_conf = confidence_for_channel(quality, ch.band, ch.channel);
+            (
+                format!("CH {} · {:.1}%", ch.channel, ch.utilization_pct),
+                c,
+                format!(
+                    "{}\n{}",
+                    ch_conf.detail_tooltip,
+                    if explain_mode {
+                        help_text(MetricHelpKey::ChannelUtilization)
+                    } else {
+                        ""
+                    }
+                ),
+            )
+        } else {
+            ("—".into(), ThemeTokens::TEXT_MUTED, String::new())
+        };
+        kpi_box(&mut cols[0], "BUSIEST CHANNEL", &ch_val, ch_col, &ch_tip);
+
+        let mgmt_col = if tree.overall_mgmt_pct > 25.0 {
+            ThemeTokens::STATUS_WARNING
+        } else {
+            ThemeTokens::TEXT_PRIMARY
+        };
+        kpi_box(
+            &mut cols[1],
+            "MGMT OVERHEAD",
+            &format!("{:.1}%", tree.overall_mgmt_pct),
+            mgmt_col,
+            if explain_mode {
+                help_text(MetricHelpKey::MgmtOverhead)
+            } else {
+                ""
+            },
+        );
+
+        let ret_col = if tree.overall_retry_pct > 40.0 {
+            ThemeTokens::STATUS_CRITICAL
+        } else if tree.overall_retry_pct > 15.0 {
+            ThemeTokens::STATUS_WARNING
+        } else {
+            ThemeTokens::STATUS_HEALTHY
+        };
+        kpi_box(
+            &mut cols[2],
+            "RETRY RATE",
+            &format!("{:.1}%", tree.overall_retry_pct),
+            ret_col,
+            if explain_mode {
+                help_text(MetricHelpKey::RetryRate)
+            } else {
+                ""
+            },
+        );
+
+        kpi_box(
+            &mut cols[3],
+            "RADIOS / BSSID",
+            &format!("{ap_count} AP / {bssid_count} BSS"),
+            ThemeTokens::TEXT_PRIMARY,
+            &trace_conf.detail_tooltip,
+        );
+
+        let obs_col = if crit_count > 0 {
+            ThemeTokens::STATUS_CRITICAL
+        } else if warn_count > 0 {
+            ThemeTokens::STATUS_WARNING
+        } else {
+            ThemeTokens::STATUS_HEALTHY
+        };
+        kpi_box(
+            &mut cols[4],
+            "RF & WIDS ALERTS",
+            &format!("{crit_count} Crit · {warn_count} Warn"),
+            obs_col,
+            "",
+        );
+    });
+}
+
+fn kpi_box(ui: &mut Ui, label: &str, value: &str, value_color: Color32, extra_tip: &str) {
+    let tip = if extra_tip.trim().is_empty() {
+        value.to_owned()
+    } else {
+        format!("{value}\n{extra_tip}")
+    };
+    egui::Frame::new()
+        .fill(ThemeTokens::BG_ELEVATED)
+        .stroke(Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_min_height(36.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(label)
+                        .size(10.0)
+                        .strong()
+                        .color(ThemeTokens::TEXT_SECONDARY),
+                )
+                .truncate(),
+            )
+            .on_hover_text(label);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(value)
+                        .monospace()
+                        .strong()
+                        .size(14.0)
+                        .color(value_color),
+                )
+                .truncate(),
+            )
+            .on_hover_text(&tip);
+        });
+}
+
+fn health_fill(utilization_or_airtime: f32, retry_pct: f32, warnings: usize) -> Color32 {
+    if utilization_or_airtime > 50.0 || retry_pct > 40.0 {
+        ThemeTokens::STATUS_CRITICAL.gamma_multiply(0.55)
+    } else if utilization_or_airtime > 35.0 || retry_pct > 15.0 || warnings > 0 {
+        ThemeTokens::STATUS_WARNING.gamma_multiply(0.45)
+    } else {
+        ThemeTokens::STATUS_HEALTHY.gamma_multiply(0.40)
+    }
+}
+
+fn build_treemap_items(
+    tree: &NodeTree,
+    drill_level: &TreemapDrillLevel,
+    treemap_color: TreemapColorMode,
+    selected_entity: &SelectedEntity,
+) -> Vec<TreemapItem<CellMeta>> {
+    let mut items = Vec::new();
+
+    match drill_level {
+        TreemapDrillLevel::AllChannels => {
+            for ch in &tree.channels {
+                if ch.counters.total_airtime_us == 0 {
+                    continue;
+                }
+                let warn_sum: usize = ch
+                    .physical_aps
+                    .iter()
+                    .flat_map(|p| &p.bssids)
+                    .map(|b| b.warning_count)
+                    .sum();
+                let fill = match treemap_color {
+                    TreemapColorMode::HealthStatus => {
+                        health_fill(ch.utilization_pct, ch.counters.retry_pct(), warn_sum)
+                    }
+                    TreemapColorMode::Band => ThemeTokens::band_color(ch.band).gamma_multiply(0.55),
+                    TreemapColorMode::FrameType => {
+                        if ch.counters.data_airtime_us >= ch.counters.mgmt_airtime_us {
+                            ThemeTokens::TREEMAP_DATA.gamma_multiply(0.65)
+                        } else {
+                            ThemeTokens::TREEMAP_MGMT.gamma_multiply(0.65)
+                        }
+                    }
+                };
+                let selected = matches!(
+                    selected_entity,
+                    SelectedEntity::Channel(b, c) if *b == ch.band && *c == ch.channel
+                );
+                items.push(TreemapItem {
+                    id: CellMeta {
+                        target: CellTarget::Channel(ch.band, ch.channel),
+                        title: format!("CH {} ({})", ch.channel, ch.band.label()),
+                        subtitle: format!(
+                            "{:.1}% util · {} AP · Retry {:.0}%",
+                            ch.utilization_pct,
+                            ch.physical_aps.len(),
+                            ch.counters.retry_pct()
+                        ),
+                        airtime_us: ch.counters.total_airtime_us,
+                        pct: ch.utilization_pct,
+                        fill,
+                        is_selected: selected,
+                    },
+                    label: format!("CH {}", ch.channel),
+                    weight: ch.counters.total_airtime_us as f64,
+                });
+            }
+        }
+        TreemapDrillLevel::Channel(band, ch_num) => {
+            if let Some(ch) = tree
+                .channels
+                .iter()
+                .find(|c| c.band == *band && c.channel == *ch_num)
+            {
+                for ap in &ch.physical_aps {
+                    if ap.total_airtime_us == 0 {
+                        continue;
+                    }
+                    let warn_sum: usize = ap.bssids.iter().map(|b| b.warning_count).sum();
+                    let max_retry = ap
+                        .bssids
+                        .iter()
+                        .map(|b| b.counters.retry_pct())
+                        .fold(0.0_f32, f32::max);
+                    let fill = match treemap_color {
+                        TreemapColorMode::HealthStatus => {
+                            health_fill(ap.airtime_pct_of_channel, max_retry, warn_sum)
+                        }
+                        TreemapColorMode::Band => {
+                            ThemeTokens::band_color(ap.band).gamma_multiply(0.55)
+                        }
+                        TreemapColorMode::FrameType => {
+                            ThemeTokens::TREEMAP_DATA.gamma_multiply(0.60)
+                        }
+                    };
+                    let selected = matches!(
+                        selected_entity,
+                        SelectedEntity::Bssid(mac) if ap.bssids.iter().any(|b| b.meta.bssid == *mac)
+                    );
+                    items.push(TreemapItem {
+                        id: CellMeta {
+                            target: CellTarget::PhysicalAp(ap.band, ch.channel, ap.key),
+                            title: ap.label.clone(),
+                            subtitle: format!(
+                                "{:.1}% ch · {} BSSID",
+                                ap.airtime_pct_of_channel,
+                                ap.bssids.len()
+                            ),
+                            airtime_us: ap.total_airtime_us,
+                            pct: ap.airtime_pct_of_channel,
+                            fill,
+                            is_selected: selected,
+                        },
+                        label: ap.label.clone(),
+                        weight: ap.total_airtime_us as f64,
+                    });
+                }
+            }
+        }
+        TreemapDrillLevel::PhysicalAp(band, ch_num, key) => {
+            if let Some(ch) = tree
+                .channels
+                .iter()
+                .find(|c| c.band == *band && c.channel == *ch_num)
+                && let Some(ap) = ch.physical_aps.iter().find(|a| a.key == *key)
+            {
+                for b in &ap.bssids {
+                    if b.counters.total_airtime_us == 0 {
+                        continue;
+                    }
+                    let fill = match treemap_color {
+                        TreemapColorMode::HealthStatus => health_fill(
+                            b.airtime_pct_of_channel,
+                            b.counters.retry_pct(),
+                            b.warning_count,
+                        ),
+                        TreemapColorMode::Band => {
+                            ThemeTokens::band_color(b.meta.band).gamma_multiply(0.55)
+                        }
+                        TreemapColorMode::FrameType => {
+                            if b.counters.data_airtime_us >= b.counters.mgmt_airtime_us {
+                                ThemeTokens::TREEMAP_DATA.gamma_multiply(0.65)
+                            } else {
+                                ThemeTokens::TREEMAP_MGMT.gamma_multiply(0.65)
+                            }
+                        }
+                    };
+                    let selected = matches!(
+                        selected_entity,
+                        SelectedEntity::Bssid(mac) if *mac == b.meta.bssid
+                    );
+                    items.push(TreemapItem {
+                        id: CellMeta {
+                            target: CellTarget::Bssid(b.meta.bssid),
+                            title: format!("{} ({})", b.meta.ssid, b.meta.bssid),
+                            subtitle: format!(
+                                "{:.1}% · {} · Retry {:.1}%",
+                                b.airtime_pct_of_channel,
+                                b.meta.security.label(),
+                                b.counters.retry_pct()
+                            ),
+                            airtime_us: b.counters.total_airtime_us,
+                            pct: b.airtime_pct_of_channel,
+                            fill,
+                            is_selected: selected,
+                        },
+                        label: b.meta.ssid.clone(),
+                        weight: b.counters.total_airtime_us as f64,
+                    });
+                }
+            }
+        }
+        TreemapDrillLevel::Bssid(bssid) => {
+            if let Some(b) = tree
+                .all_bssids()
+                .into_iter()
+                .find(|n| n.meta.bssid == *bssid)
+            {
+                let mut accounted_us = 0u64;
+                for c in &b.clients {
+                    if c.counters.total_airtime_us == 0 {
+                        continue;
+                    }
+                    accounted_us += c.counters.total_airtime_us;
+                    let selected = matches!(
+                        selected_entity,
+                        SelectedEntity::Client { client, .. } if *client == c.mac
+                    );
+                    let fill = match treemap_color {
+                        TreemapColorMode::HealthStatus => health_fill(
+                            c.airtime_pct_of_channel * 4.0,
+                            c.counters.retry_pct(),
+                            usize::from(c.airtime_pct_of_channel > 10.0),
+                        ),
+                        TreemapColorMode::Band => {
+                            ThemeTokens::band_color(c.band).gamma_multiply(0.55)
+                        }
+                        TreemapColorMode::FrameType => ThemeTokens::frame_kind_color(
+                            FrameKind::Data,
+                            c.counters.retry_pct() > 25.0,
+                        )
+                        .gamma_multiply(0.65),
+                    };
+                    items.push(TreemapItem {
+                        id: CellMeta {
+                            target: CellTarget::Client {
+                                bssid: b.meta.bssid,
+                                client: c.mac,
+                            },
+                            title: format!("{} ({})", c.vendor_short, c.mac),
+                            subtitle: format!(
+                                "{:.1}% ch · Retry {:.1}%",
+                                c.airtime_pct_of_channel,
+                                c.counters.retry_pct()
+                            ),
+                            airtime_us: c.counters.total_airtime_us,
+                            pct: c.airtime_pct_of_channel,
+                            fill,
+                            is_selected: selected,
+                        },
+                        label: c.vendor_short.clone(),
+                        weight: c.counters.total_airtime_us as f64,
+                    });
+                }
+                let rem_us = b.counters.total_airtime_us.saturating_sub(accounted_us);
+                if rem_us > 0 {
+                    let rem_pct = if b.counters.total_airtime_us > 0 {
+                        b.airtime_pct_of_channel
+                            * (rem_us as f32 / b.counters.total_airtime_us as f32)
+                    } else {
+                        0.0
+                    };
+                    let ov_selected = matches!(
+                        selected_entity,
+                        SelectedEntity::Bssid(mac) if *mac == b.meta.bssid
+                    );
+                    items.push(TreemapItem {
+                        id: CellMeta {
+                            target: CellTarget::ApOverhead(b.meta.bssid),
+                            title: format!("{} (Beacon/Mgmt/Ctrl)", b.meta.ssid),
+                            subtitle: format!("{:.2} ms ({:.1}%)", rem_us as f64 / 1000.0, rem_pct),
+                            airtime_us: rem_us,
+                            pct: rem_pct,
+                            fill: ThemeTokens::frame_kind_color(FrameKind::Management, false)
+                                .gamma_multiply(0.65),
+                            is_selected: ov_selected,
+                        },
+                        label: "Mgmt/Ctrl".into(),
+                        weight: rem_us as f64,
+                    });
+                }
+            }
+        }
+    }
+    items
+}
+
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    if max_chars <= 3 || s.chars().count() <= max_chars {
+        return s.to_owned();
+    }
+    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}

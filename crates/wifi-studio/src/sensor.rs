@@ -1,0 +1,1008 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! GUI-free unattended 802.11 sensor daemon, trend aggregator, live capture, multi-adapter merge,
+//! and synthetic trace generator. Must NEVER depend on `eframe`, `egui`, or `rfd`.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write as _};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use wifi_capture::multi_local::{MultiAdapterSpec, run_multi_local_capture};
+use wifi_capture::{LiveChannelPlan, offline};
+use wifi_core::merge::{DEFAULT_MERGE_DEDUP_WINDOW_US, MergeSourceSpec, merge_pcapng_files};
+use wifi_core::provenance::{ProvenanceMetadata, escape_csv_cell};
+use wifi_core::synth_pcap::{
+    generate_sample_pcapng_bytes, write_benchmark_pcapng, write_multi_phy_accuracy_pcapng,
+    write_vendor_ie_fp_pair, write_what_if_validation_pair,
+};
+use wifi_core::{
+    CaptureAnalyzer, FcsFilterMode, FilterQuery, ObservationPolicy, confidence_for_channel,
+    confidence_for_trace, escape_json_string, json_min::JsonVal, json_min::parse_json, synth_pcap,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SensorCliArgs {
+    pub iface: String,
+    pub plan: LiveChannelPlan,
+    pub interval_s: u64,
+    pub max_intervals: Option<u64>,
+    pub out_dir: PathBuf,
+    pub replay_trace: Option<String>,
+    pub deterministic: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrendPeriod {
+    Daily,
+    Weekly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrendFormat {
+    Markdown,
+    Csv,
+    Json,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrendCliArgs {
+    pub dir: PathBuf,
+    pub period: TrendPeriod,
+    pub format: TrendFormat,
+    pub out_path: Option<PathBuf>,
+    pub deterministic: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureCliArgs {
+    pub iface: String,
+    pub plan: LiveChannelPlan,
+    pub duration_s: u64,
+    pub out_path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureMultiCliArgs {
+    pub specs: Vec<String>,
+    pub duration_s: u64,
+    pub out_path: PathBuf,
+    pub dedup_window_us: u64,
+    pub format_json: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeCliArgs {
+    pub inputs: Vec<String>,
+    pub out_path: PathBuf,
+    pub dedup_window_us: u64,
+    pub format_json: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BenchGenCliArgs {
+    pub frames: usize,
+    pub out_path: Option<PathBuf>,
+    pub multi_phy_out: Option<PathBuf>,
+    pub vendor_ie_pair: Option<(PathBuf, PathBuf)>,
+    pub whatif_pair: Option<(PathBuf, PathBuf)>,
+}
+
+/// Parses arguments following `radair sensor ...` or `radair-sensor sensor ...`.
+pub fn parse_sensor_args(args: &[String]) -> Result<SensorCliArgs, String> {
+    let mut iface: Option<String> = None;
+    let mut plan = LiveChannelPlan::Hopper;
+    let mut interval_s = 60u64;
+    let mut max_intervals: Option<u64> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut replay_trace: Option<String> = None;
+    let mut deterministic = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--iface" | "-i" => {
+                i += 1;
+                iface = Some(
+                    args.get(i)
+                        .ok_or("--iface requires a network interface")?
+                        .clone(),
+                );
+            }
+            "--channel" | "-c" | "--hop" => {
+                i += 1;
+                let val = args.get(i).ok_or("channel/hop option requires a value")?;
+                plan = LiveChannelPlan::parse_user_arg(val)?;
+            }
+            "--interval" => {
+                i += 1;
+                let val = args.get(i).ok_or("--interval requires seconds")?;
+                interval_s = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid --interval '{val}'"))?
+                    .max(1);
+            }
+            "--max-intervals" => {
+                i += 1;
+                let val = args.get(i).ok_or("--max-intervals requires integer >= 1")?;
+                let n = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid --max-intervals '{val}'"))?;
+                if n == 0 {
+                    return Err("--max-intervals must be >= 1".into());
+                }
+                max_intervals = Some(n);
+            }
+            "--out" | "-o" => {
+                i += 1;
+                out_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("--out requires output directory path")?,
+                ));
+            }
+            "--replay" => {
+                i += 1;
+                replay_trace = Some(
+                    args.get(i)
+                        .ok_or("--replay requires a trace path or '--sample'")?
+                        .clone(),
+                );
+            }
+            "--deterministic" => deterministic = true,
+            other => return Err(format!("Unknown option for 'sensor': {other}")),
+        }
+        i += 1;
+    }
+
+    let iface = if let Some(iface) = iface {
+        iface
+    } else if replay_trace.is_some() {
+        "replay".to_owned()
+    } else {
+        return Err("Missing --iface (or --replay) for 'sensor'.".into());
+    };
+    let out_dir = out_dir.ok_or("Missing --out DIR for 'sensor'.")?;
+    Ok(SensorCliArgs {
+        iface,
+        plan,
+        interval_s,
+        max_intervals,
+        out_dir,
+        replay_trace,
+        deterministic,
+    })
+}
+
+/// Converts UNIX epoch seconds to UTC `(year, month, day)` using Howard Hinnant's civil algorithm.
+pub fn unix_to_utc_ymd(unix_s: u64) -> (i64, u32, u32) {
+    let z = (unix_s / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m as u32, d as u32)
+}
+
+fn day_of_week_mon0(unix_s: u64) -> u32 {
+    // 1970-01-01 was Thursday (index 3 when Mon=0..Sun=6).
+    ((unix_s / 86_400 + 3) % 7) as u32
+}
+
+/// Computes ISO week label `"YYYY-Www"` for a UNIX epoch second timestamp.
+pub fn unix_to_iso_week(unix_s: u64) -> String {
+    let day = unix_s / 86_400;
+    let dow = day_of_week_mon0(unix_s);
+    // Thursday of current ISO week determines ISO week year cleanly.
+    let thursday_day = (day as i64 + 3 - i64::from(dow)).max(0) as u64;
+    let (iso_year, _, _) = unix_to_utc_ymd(thursday_day * 86_400);
+    // Jan 4 is always in ISO week 1.
+    let mut dec_day = thursday_day;
+    let mut week = 1u32;
+    while dec_day > 0 {
+        let prev = dec_day.saturating_sub(7);
+        let (prev_year, _, _) = unix_to_utc_ymd(prev * 86_400);
+        if prev_year != iso_year {
+            break;
+        }
+        week += 1;
+        dec_day = prev;
+    }
+    format!("{iso_year:04}-W{week:02}")
+}
+
+fn current_unix_s(deterministic: bool) -> u64 {
+    if let Ok(raw) = std::env::var("SOURCE_DATE_EPOCH")
+        && let Ok(v) = raw.trim().parse::<u64>()
+    {
+        return v;
+    }
+    if deterministic {
+        return 0;
+    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn append_sensor_summary_jsonl(
+    out_dir: &Path,
+    win_start_s: u64,
+    interval_s: u64,
+    analyzer: &CaptureAnalyzer,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| {
+        format!(
+            "Failed creating sensor output dir '{}': {e}",
+            out_dir.display()
+        )
+    })?;
+    let (y, m, d) = unix_to_utc_ymd(win_start_s);
+    let log_path = out_dir.join(format!("radair_sensor_{y:04}-{m:02}-{d:02}.jsonl"));
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| format!("Failed opening sensor log '{}': {e}", log_path.display()))?;
+
+    let snap = analyzer.snapshot(None, None, &FilterQuery::default());
+    let trace_conf = confidence_for_trace(&snap.quality);
+    let busiest = snap
+        .tree
+        .channels
+        .iter()
+        .max_by(|a, b| a.utilization_pct.total_cmp(&b.utilization_pct));
+    let (b_ch, b_band, b_util) = busiest.map_or((0, "Unknown", 0.0f32), |c| {
+        (c.channel, c.band.label(), c.utilization_pct)
+    });
+
+    let mut ch_arr = String::from("[");
+    for (i, ch) in snap.tree.channels.iter().enumerate() {
+        let comma = if i + 1 < snap.tree.channels.len() {
+            ","
+        } else {
+            ""
+        };
+        let ch_conf = confidence_for_channel(&snap.quality, ch.band, ch.channel);
+        let _ = write!(
+            ch_arr,
+            "{{\"band\":\"{}\",\"channel\":{},\"utilization_pct\":{:.2},\"frames\":{},\"retry_pct\":{:.2},\"confidence\":\"{}\"}}{comma}",
+            escape_json_string(ch.band.label()),
+            ch.channel,
+            ch.utilization_pct,
+            ch.counters.packet_count,
+            ch.counters.retry_pct(),
+            ch_conf.label
+        );
+    }
+    ch_arr.push(']');
+
+    writeln!(
+        file,
+        "{{\"window_start_unix_s\":{},\"interval_s\":{},\"total_packets\":{},\"busiest_channel\":{},\"busiest_band\":\"{}\",\"busiest_util_pct\":{:.2},\"overall_retry_pct\":{:.2},\"overall_mgmt_pct\":{:.2},\"coverage_pct\":{:.2},\"est_loss_pct\":{:.2},\"confidence\":\"{}\",\"channels\":{}}}",
+        win_start_s,
+        interval_s,
+        snap.tree.total_packets,
+        b_ch,
+        escape_json_string(b_band),
+        b_util,
+        snap.tree.overall_retry_pct,
+        snap.tree.overall_mgmt_pct,
+        snap.quality.coverage_pct,
+        snap.quality.est_loss_pct,
+        trace_conf.label,
+        ch_arr,
+    )
+    .map_err(|e| format!("Failed writing sensor JSONL '{}': {e}", log_path.display()))?;
+    file.flush()
+        .map_err(|e| format!("Failed flushing sensor JSONL: {e}"))?;
+    Ok(log_path)
+}
+
+/// Runs headless rolling RF sensor telemetry capture or deterministic offline trace replay.
+pub fn execute_sensor(args: &SensorCliArgs) -> Result<String, String> {
+    let mut windows_written = 0u64;
+    let base_ts = current_unix_s(args.deterministic);
+    let limit = args.max_intervals.unwrap_or(1);
+
+    if let Some(ref src) = args.replay_trace {
+        let mut analyzer = CaptureAnalyzer::new(FcsFilterMode::AcceptValidOnly);
+        analyzer.policy = ObservationPolicy::default();
+        if src == "--sample" {
+            let bytes = generate_sample_pcapng_bytes();
+            let _ = analyzer
+                .ingest_capture_bytes(&bytes)
+                .map_err(|e| format!("Failed loading sample capture: {e}"))?;
+        } else {
+            let path = Path::new(src);
+            offline::read_file_packets(
+                path,
+                |ts_us, data| {
+                    let _ = analyzer.ingest_radiotap_packet(&data, ts_us);
+                    true
+                },
+                |_| {},
+            )
+            .map_err(|e| format!("{}: {}", e.what_happened, e.why_it_happened))?;
+            if let Ok(segs) = offline::read_dwell_csv(&offline::dwell_sidecar_path(path)) {
+                analyzer.set_dwell_segments(segs);
+            }
+        }
+        for idx in 0..limit {
+            let win_s = base_ts.saturating_add(idx.saturating_mul(args.interval_s));
+            let _ = append_sensor_summary_jsonl(&args.out_dir, win_s, args.interval_s, &analyzer)?;
+            windows_written += 1;
+        }
+        return Ok(format!(
+            "Sensor replay completed: wrote {windows_written} interval summary record(s) into {}.\n",
+            args.out_dir.display()
+        ));
+    }
+
+    let tmp_base = std::env::temp_dir().join(format!("radair_sensor_win_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_base);
+    let mut idx = 0u64;
+    while args.max_intervals.is_none_or(|max| idx < max) {
+        let win_start = current_unix_s(args.deterministic);
+        let cap_path = tmp_base.join("window.pcapng");
+        offline::run_headless_capture_to_file(
+            &args.iface,
+            args.plan,
+            Duration::from_secs(args.interval_s),
+            &cap_path,
+        )
+        .map_err(|e| format!("{}: {}", e.what_happened, e.why_it_happened))?;
+
+        let mut analyzer = CaptureAnalyzer::new(FcsFilterMode::AcceptValidOnly);
+        offline::read_file_packets(
+            &cap_path,
+            |ts_us, data| {
+                let _ = analyzer.ingest_radiotap_packet(&data, ts_us);
+                true
+            },
+            |_| {},
+        )
+        .map_err(|e| format!("{}: {}", e.what_happened, e.why_it_happened))?;
+        let dwell_path = offline::dwell_sidecar_path(&cap_path);
+        if let Ok(segs) = offline::read_dwell_csv(&dwell_path) {
+            analyzer.set_dwell_segments(segs);
+        }
+        let _ = std::fs::remove_file(&cap_path);
+        let _ = std::fs::remove_file(&dwell_path);
+
+        let _ = append_sensor_summary_jsonl(&args.out_dir, win_start, args.interval_s, &analyzer)?;
+        windows_written += 1;
+        idx += 1;
+    }
+    let _ = std::fs::remove_dir_all(&tmp_base);
+    Ok(format!(
+        "Sensor completed {windows_written} interval(s) in {}.\n",
+        args.out_dir.display()
+    ))
+}
+
+/// Parses arguments following `radair trend ...` or `radair-sensor trend ...`.
+pub fn parse_trend_args(args: &[String]) -> Result<TrendCliArgs, String> {
+    let mut dir: Option<PathBuf> = None;
+    let mut period = TrendPeriod::Daily;
+    let mut format = TrendFormat::Markdown;
+    let mut out_path = None;
+    let mut deterministic = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--period" => {
+                i += 1;
+                let v = args.get(i).ok_or("--period requires daily or weekly")?;
+                period = match v.trim().to_ascii_lowercase().as_str() {
+                    "daily" => TrendPeriod::Daily,
+                    "weekly" => TrendPeriod::Weekly,
+                    _ => {
+                        return Err(format!(
+                            "Unsupported --period '{v}'. Expected daily or weekly."
+                        ));
+                    }
+                };
+            }
+            "--format" | "-f" => {
+                i += 1;
+                let v = args.get(i).ok_or("--format requires md, csv, or json")?;
+                format = match v.trim().to_ascii_lowercase().as_str() {
+                    "md" | "markdown" => TrendFormat::Markdown,
+                    "csv" => TrendFormat::Csv,
+                    "json" => TrendFormat::Json,
+                    _ => {
+                        return Err(format!(
+                            "Unsupported --format '{v}'. Expected md, csv, or json."
+                        ));
+                    }
+                };
+            }
+            "--out" | "-o" => {
+                i += 1;
+                out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires path")?));
+            }
+            "--deterministic" => deterministic = true,
+            other if other.starts_with('-') => {
+                return Err(format!("Unknown option for 'trend': {other}"));
+            }
+            pos => {
+                if dir.is_none() {
+                    dir = Some(PathBuf::from(pos));
+                } else {
+                    return Err(format!("Unexpected extra argument: {pos}"));
+                }
+            }
+        }
+        i += 1;
+    }
+    let dir = dir.ok_or("Missing sensor log directory: radair trend <DIR>")?;
+    Ok(TrendCliArgs {
+        dir,
+        period,
+        format,
+        out_path,
+        deterministic,
+    })
+}
+
+#[derive(Default)]
+struct TrendBucket {
+    windows: u64,
+    total_packets: u64,
+    sum_busy: f64,
+    min_busy: f64,
+    max_busy: f64,
+    sum_retry: f64,
+    sum_cov: f64,
+    sum_loss: f64,
+}
+
+fn json_num(obj: &BTreeMap<String, JsonVal>, key: &str) -> Option<f64> {
+    match obj.get(key)? {
+        JsonVal::Num(n) => Some(*n),
+        _ => None,
+    }
+}
+
+/// Aggregates sensor JSONL logs inside `args.dir` by UTC day or ISO week.
+pub fn execute_trend(args: &TrendCliArgs) -> Result<String, String> {
+    let entries = std::fs::read_dir(&args.dir).map_err(|e| {
+        format!(
+            "Failed reading trend directory '{}': {e}",
+            args.dir.display()
+        )
+    })?;
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+        .collect();
+    files.sort();
+
+    let mut buckets: BTreeMap<String, TrendBucket> = BTreeMap::new();
+    for file_path in &files {
+        let f = File::open(file_path)
+            .map_err(|e| format!("Failed opening '{}': {e}", file_path.display()))?;
+        let reader = BufReader::new(f);
+        for line_res in reader.lines() {
+            let line = line_res.map_err(|e| format!("Error reading JSONL line: {e}"))?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = parse_json(trimmed) else {
+                continue;
+            };
+            let Some(obj) = val.as_obj() else {
+                continue;
+            };
+            let ts = json_num(obj, "window_start_unix_s").unwrap_or(0.0).max(0.0) as u64;
+            let pkts = json_num(obj, "total_packets").unwrap_or(0.0).max(0.0) as u64;
+            let busy = json_num(obj, "busiest_util_pct").unwrap_or(0.0);
+            let retry = json_num(obj, "overall_retry_pct").unwrap_or(0.0);
+            let cov = json_num(obj, "coverage_pct").unwrap_or(0.0);
+            let loss = json_num(obj, "est_loss_pct").unwrap_or(0.0);
+
+            let key = match args.period {
+                TrendPeriod::Daily => {
+                    let (y, m, d) = unix_to_utc_ymd(ts);
+                    format!("{y:04}-{m:02}-{d:02}")
+                }
+                TrendPeriod::Weekly => unix_to_iso_week(ts),
+            };
+            let b = buckets.entry(key).or_default();
+            if b.windows == 0 {
+                b.min_busy = busy;
+                b.max_busy = busy;
+            } else {
+                b.min_busy = b.min_busy.min(busy);
+                b.max_busy = b.max_busy.max(busy);
+            }
+            b.windows += 1;
+            b.total_packets = b.total_packets.saturating_add(pkts);
+            b.sum_busy += busy;
+            b.sum_retry += retry;
+            b.sum_cov += cov;
+            b.sum_loss += loss;
+        }
+    }
+
+    let prov = ProvenanceMetadata::new(
+        args.dir.to_string_lossy(),
+        "sensor-trend",
+        args.deterministic,
+    );
+    let out_text = match args.format {
+        TrendFormat::Csv => {
+            let mut csv = prov.to_csv_comment_header();
+            csv.push_str(
+                "period,windows,total_packets,mean_busiest_util_pct,min_busiest_util_pct,max_busiest_util_pct,mean_retry_pct,mean_coverage_pct,mean_est_loss_pct\n",
+            );
+            for (period_key, b) in &buckets {
+                let n = b.windows.max(1) as f64;
+                let _ = writeln!(
+                    csv,
+                    "{},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}",
+                    escape_csv_cell(period_key),
+                    b.windows,
+                    b.total_packets,
+                    b.sum_busy / n,
+                    b.min_busy,
+                    b.max_busy,
+                    b.sum_retry / n,
+                    b.sum_cov / n,
+                    b.sum_loss / n,
+                );
+            }
+            csv
+        }
+        TrendFormat::Json => {
+            let mut rows = Vec::with_capacity(buckets.len());
+            for (period_key, b) in &buckets {
+                let n = b.windows.max(1) as f64;
+                rows.push(format!(
+                    "{{\"period\":\"{}\",\"windows\":{},\"total_packets\":{},\"mean_busiest_util_pct\":{:.2},\"min_busiest_util_pct\":{:.2},\"max_busiest_util_pct\":{:.2},\"mean_retry_pct\":{:.2},\"mean_coverage_pct\":{:.2},\"mean_est_loss_pct\":{:.2}}}",
+                    escape_json_string(period_key),
+                    b.windows,
+                    b.total_packets,
+                    b.sum_busy / n,
+                    b.min_busy,
+                    b.max_busy,
+                    b.sum_retry / n,
+                    b.sum_cov / n,
+                    b.sum_loss / n,
+                ));
+            }
+            format!(
+                "{{\n  \"provenance\": {},\n  \"buckets\": [{}]\n}}\n",
+                prov.to_json_object(),
+                rows.join(",")
+            )
+        }
+        TrendFormat::Markdown => {
+            let mut md = String::new();
+            let _ = writeln!(md, "# RadAir Long-Term RF Trend Report\n");
+            let _ = write!(md, "{}", prov.to_markdown_block());
+            if buckets.is_empty() {
+                let _ = writeln!(md, "\nNo sensor JSONL intervals found in directory.\n");
+            } else {
+                let _ = writeln!(
+                    md,
+                    "\n| Period | Windows | Frames | Mean Busy % | Min..Max Busy % | Mean Retry % | Mean Cov % | Mean Loss % |\n| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: |"
+                );
+                for (period_key, b) in &buckets {
+                    let n = b.windows.max(1) as f64;
+                    let _ = writeln!(
+                        md,
+                        "| {} | {} | {} | {:.1}% | {:.1}..{:.1}% | {:.1}% | {:.1}% | {:.1}% |",
+                        period_key,
+                        b.windows,
+                        b.total_packets,
+                        b.sum_busy / n,
+                        b.min_busy,
+                        b.max_busy,
+                        b.sum_retry / n,
+                        b.sum_cov / n,
+                        b.sum_loss / n,
+                    );
+                }
+            }
+            md
+        }
+    };
+
+    if let Some(ref p) = args.out_path {
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating output dir: {e}"))?;
+        }
+        std::fs::write(p, &out_text)
+            .map_err(|e| format!("Failed writing trend report '{}': {e}", p.display()))?;
+    }
+    Ok(out_text)
+}
+
+/// Parses arguments for headless `capture --iface ... [--channel N[/W] | --hop ...] --duration SECS --out PATH`.
+pub fn parse_capture_args(args: &[String]) -> Result<CaptureCliArgs, String> {
+    let mut iface = None;
+    let mut plan = LiveChannelPlan::Hopper;
+    let mut duration_s = 10u64;
+    let mut out_path = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--iface" | "-i" => {
+                i += 1;
+                iface = Some(args.get(i).ok_or("--iface requires value")?.clone());
+            }
+            "--channel" | "-c" | "--hop" => {
+                i += 1;
+                plan = LiveChannelPlan::parse_user_arg(
+                    args.get(i).ok_or("channel/hop requires value")?,
+                )?;
+            }
+            "--duration" | "-d" => {
+                i += 1;
+                let v = args.get(i).ok_or("--duration requires seconds")?;
+                duration_s = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid --duration '{v}'"))?;
+            }
+            "--out" | "-o" => {
+                i += 1;
+                out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires path")?));
+            }
+            other => return Err(format!("Unknown option for 'capture': {other}")),
+        }
+        i += 1;
+    }
+    Ok(CaptureCliArgs {
+        iface: iface.ok_or("Missing --iface for 'capture'.")?,
+        plan,
+        duration_s: duration_s.max(1),
+        out_path: out_path.ok_or("Missing --out PATH for 'capture'.")?,
+    })
+}
+
+pub fn execute_capture(args: &CaptureCliArgs) -> Result<String, String> {
+    let (frames, dwells) = offline::run_headless_capture_to_file(
+        &args.iface,
+        args.plan,
+        Duration::from_secs(args.duration_s),
+        &args.out_path,
+    )
+    .map_err(|e| format!("{}: {}", e.what_happened, e.why_it_happened))?;
+    Ok(format!(
+        "Captured {frames} frames ({dwells} dwell segment(s)) -> {}\n",
+        args.out_path.display()
+    ))
+}
+
+/// Parses arguments for headless `capture-multi --spec IFACE:PLAN ... --duration SECS --out PATH`.
+pub fn parse_capture_multi_args(args: &[String]) -> Result<CaptureMultiCliArgs, String> {
+    let mut specs = Vec::new();
+    let mut duration_s = 10u64;
+    let mut out_path = None;
+    let mut dedup_window_us = DEFAULT_MERGE_DEDUP_WINDOW_US;
+    let mut format_json = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--spec" | "-s" => {
+                i += 1;
+                specs.push(args.get(i).ok_or("--spec requires IFACE:PLAN")?.clone());
+            }
+            "--duration" | "-d" => {
+                i += 1;
+                let v = args.get(i).ok_or("--duration requires seconds")?;
+                duration_s = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid --duration '{v}'"))?;
+            }
+            "--dedup-window-us" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--dedup-window-us requires microseconds")?;
+                dedup_window_us = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid window '{v}'"))?;
+            }
+            "--format" | "-f" => {
+                i += 1;
+                let v = args.get(i).ok_or("--format requires md or json")?;
+                format_json = v.trim().eq_ignore_ascii_case("json");
+            }
+            "--out" | "-o" => {
+                i += 1;
+                out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires path")?));
+            }
+            other => return Err(format!("Unknown option for 'capture-multi': {other}")),
+        }
+        i += 1;
+    }
+    if specs.is_empty() {
+        return Err("Missing at least one --spec IFACE:PLAN for 'capture-multi'.".into());
+    }
+    Ok(CaptureMultiCliArgs {
+        specs,
+        duration_s: duration_s.max(1),
+        out_path: out_path.ok_or("Missing --out PATH for 'capture-multi'.")?,
+        dedup_window_us,
+        format_json,
+    })
+}
+
+pub fn execute_capture_multi(args: &CaptureMultiCliArgs) -> Result<String, String> {
+    let parsed_specs: Result<Vec<MultiAdapterSpec>, String> = args
+        .specs
+        .iter()
+        .map(|s| MultiAdapterSpec::parse(s))
+        .collect();
+    let parsed_specs = parsed_specs?;
+    let report = run_multi_local_capture(
+        &parsed_specs,
+        Duration::from_secs(args.duration_s),
+        &args.out_path,
+        args.dedup_window_us,
+    )
+    .map_err(|e| format!("{}: {}", e.what_happened, e.why_it_happened))?;
+    Ok(if args.format_json {
+        report.to_json(None)
+    } else {
+        report.to_markdown()
+    })
+}
+
+/// Parses arguments for `merge <IN1> <IN2> [...] --out PATH [--dedup-window-us US] [--format md|json]`.
+pub fn parse_merge_args(args: &[String]) -> Result<MergeCliArgs, String> {
+    let mut inputs = Vec::new();
+    let mut out_path = None;
+    let mut dedup_window_us = DEFAULT_MERGE_DEDUP_WINDOW_US;
+    let mut format_json = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" | "-o" => {
+                i += 1;
+                out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires path")?));
+            }
+            "--dedup-window-us" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--dedup-window-us requires microseconds")?;
+                dedup_window_us = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid window '{v}'"))?;
+            }
+            "--format" | "-f" => {
+                i += 1;
+                let v = args.get(i).ok_or("--format requires md or json")?;
+                format_json = v.trim().eq_ignore_ascii_case("json");
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("Unknown option for 'merge': {other}"));
+            }
+            pos => inputs.push(pos.to_owned()),
+        }
+        i += 1;
+    }
+    if inputs.is_empty() {
+        return Err("Missing input capture paths for 'merge'.".into());
+    }
+    Ok(MergeCliArgs {
+        inputs,
+        out_path: out_path.ok_or("Missing --out PATH for 'merge'.")?,
+        dedup_window_us,
+        format_json,
+    })
+}
+
+pub fn execute_merge(args: &MergeCliArgs) -> Result<String, String> {
+    let specs: Vec<MergeSourceSpec> = args
+        .inputs
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            let pb = PathBuf::from(p);
+            let adapter_name = pb
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map_or_else(|| format!("adapter_{idx}"), str::to_owned);
+            MergeSourceSpec {
+                path: pb,
+                adapter_name,
+            }
+        })
+        .collect();
+    let report = merge_pcapng_files(&specs, &args.out_path, args.dedup_window_us)?;
+    Ok(if args.format_json {
+        report.to_json(None)
+    } else {
+        report.to_markdown()
+    })
+}
+
+/// Parses arguments for synthetic trace generator `bench-gen`.
+pub fn parse_bench_gen_args(args: &[String]) -> Result<BenchGenCliArgs, String> {
+    let mut frames = 1_000_000usize;
+    let mut out_path = None;
+    let mut multi_phy_out = None;
+    let mut vendor_ie_pair = None;
+    let mut whatif_pair = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--frames" | "-n" => {
+                i += 1;
+                let v = args.get(i).ok_or("--frames requires integer count")?;
+                frames = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("Invalid --frames '{v}'"))?;
+            }
+            "--out" | "-o" => {
+                i += 1;
+                out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires path")?));
+            }
+            "--multi-phy-out" => {
+                i += 1;
+                multi_phy_out = Some(PathBuf::from(
+                    args.get(i).ok_or("--multi-phy-out requires path")?,
+                ));
+            }
+            "--vendor-ie-pair" => {
+                i += 1;
+                let s = PathBuf::from(
+                    args.get(i)
+                        .ok_or("--vendor-ie-pair requires STATIC MUTATING")?,
+                );
+                i += 1;
+                let m = PathBuf::from(
+                    args.get(i)
+                        .ok_or("--vendor-ie-pair requires MUTATING path")?,
+                );
+                vendor_ie_pair = Some((s, m));
+            }
+            "--whatif-pair" => {
+                i += 1;
+                let b = PathBuf::from(args.get(i).ok_or("--whatif-pair requires BEFORE AFTER")?);
+                i += 1;
+                let a = PathBuf::from(args.get(i).ok_or("--whatif-pair requires AFTER path")?);
+                whatif_pair = Some((b, a));
+            }
+            other => return Err(format!("Unknown option for 'bench-gen': {other}")),
+        }
+        i += 1;
+    }
+
+    if out_path.is_none()
+        && multi_phy_out.is_none()
+        && vendor_ie_pair.is_none()
+        && whatif_pair.is_none()
+    {
+        return Err(
+            "Provide --out PATH (and --frames N), --multi-phy-out PATH, --vendor-ie-pair STATIC MUTATING, or --whatif-pair BEFORE AFTER."
+                .into(),
+        );
+    }
+
+    Ok(BenchGenCliArgs {
+        frames,
+        out_path,
+        multi_phy_out,
+        vendor_ie_pair,
+        whatif_pair,
+    })
+}
+
+pub fn execute_bench_gen(args: &BenchGenCliArgs) -> Result<String, String> {
+    let mut summary = String::new();
+    if let Some(ref out) = args.out_path {
+        let bytes = write_benchmark_pcapng(out, args.frames)
+            .map_err(|e| format!("Failed writing benchmark trace '{}': {e}", out.display()))?;
+        let _ = writeln!(
+            summary,
+            "Generated {} benchmark frames ({bytes} bytes) -> {}",
+            args.frames,
+            out.display()
+        );
+    }
+    if let Some(ref p) = args.multi_phy_out {
+        let n = write_multi_phy_accuracy_pcapng(p)
+            .map_err(|e| format!("Failed writing multi-PHY trace '{}': {e}", p.display()))?;
+        let _ = writeln!(
+            summary,
+            "Generated {n} multi-PHY accuracy frames -> {}",
+            p.display()
+        );
+    }
+    if let Some((ref st, ref mt)) = args.vendor_ie_pair {
+        let (ns, nm) = write_vendor_ie_fp_pair(st, mt)
+            .map_err(|e| format!("Failed writing Vendor-IE pair: {e}"))?;
+        let _ = writeln!(
+            summary,
+            "Generated Vendor-IE pair: static={ns} frames -> {}, mutating={nm} frames -> {}",
+            st.display(),
+            mt.display()
+        );
+    }
+    if let Some((ref b, ref a)) = args.whatif_pair {
+        let (nb, na) = write_what_if_validation_pair(b, a)
+            .map_err(|e| format!("Failed writing What-If pair: {e}"))?;
+        let _ = writeln!(
+            summary,
+            "Generated What-If validation pair: before={nb} frames -> {}, after={na} frames -> {}",
+            b.display(),
+            a.display()
+        );
+    }
+    let _ = synth_pcap::SAMPLE_PACKET_COUNT;
+    Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensor_replay_and_trend_aggregation_produce_deterministic_reports() {
+        let dir = std::env::temp_dir().join(format!("radair_sensor_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let sensor_args = parse_sensor_args(&[
+            "--replay".into(),
+            "--sample".into(),
+            "--interval".into(),
+            "10".into(),
+            "--max-intervals".into(),
+            "2".into(),
+            "--out".into(),
+            dir.to_string_lossy().into_owned(),
+            "--deterministic".into(),
+        ])
+        .expect("parse sensor");
+        let s_out = execute_sensor(&sensor_args).expect("execute sensor");
+        assert!(s_out.contains("2 interval summary"));
+
+        let trend_daily = parse_trend_args(&[
+            dir.to_string_lossy().into_owned(),
+            "--period".into(),
+            "daily".into(),
+            "--format".into(),
+            "csv".into(),
+            "--deterministic".into(),
+        ])
+        .expect("parse daily trend");
+        let csv = execute_trend(&trend_daily).expect("trend csv");
+        assert!(csv.contains("1970-01-01,2,"));
+
+        let trend_weekly = parse_trend_args(&[
+            dir.to_string_lossy().into_owned(),
+            "--period".into(),
+            "weekly".into(),
+            "--format".into(),
+            "md".into(),
+            "--deterministic".into(),
+        ])
+        .expect("parse weekly trend");
+        let md = execute_trend(&trend_weekly).expect("trend md");
+        assert!(md.contains("1970-W01"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

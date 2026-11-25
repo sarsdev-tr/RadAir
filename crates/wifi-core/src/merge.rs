@@ -1,0 +1,549 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Multi-adapter TSF-aligned, cross-adapter deduplicating `.pcapng` merger.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use pcap_file::DataLink;
+use pcap_file::pcap::PcapReader;
+use pcap_file::pcapng::blocks::enhanced_packet::EnhancedPacketBlock;
+use pcap_file::pcapng::blocks::interface_description::{
+    InterfaceDescriptionBlock, InterfaceDescriptionOption,
+};
+use pcap_file::pcapng::blocks::section_header::{SectionHeaderBlock, SectionHeaderOption};
+use pcap_file::pcapng::{Block, PcapNgBlock, PcapNgReader, PcapNgWriter};
+
+use crate::ieee80211::parse_80211_frame;
+use crate::json_min::escape_json_string;
+use crate::loss::SequenceLossTracker;
+use crate::model::MacAddr;
+use crate::provenance::ProvenanceMetadata;
+
+/// Default deduplication window when merging simultaneous capture streams from multiple adapters.
+pub const DEFAULT_MERGE_DEDUP_WINDOW_US: u64 = 5_000;
+
+/// Single capture file input alongside its adapter label for multi-IDB `.pcapng` merging.
+#[derive(Debug, Clone)]
+pub struct MergeSourceSpec {
+    pub path: PathBuf,
+    pub adapter_name: String,
+}
+
+/// Per-adapter statistics produced while merging multi-adapter traces.
+#[derive(Debug, Clone)]
+pub struct AdapterMergeStats {
+    pub adapter_name: String,
+    pub input_frames: u64,
+    pub kept_frames: u64,
+    pub deduped_frames: u64,
+    pub tsf_offset_us: i64,
+    pub est_loss_pct: f32,
+    pub est_missed_frames: u64,
+}
+
+/// Complete report emitted by [`merge_pcapng_files`].
+#[derive(Debug, Clone)]
+pub struct MergeReport {
+    pub total_input_frames: u64,
+    pub output_frames: u64,
+    pub deduped_frames: u64,
+    pub dedup_window_us: u64,
+    pub adapters: Vec<AdapterMergeStats>,
+}
+
+impl MergeReport {
+    /// Serializes the merge summary as Markdown.
+    pub fn to_markdown(&self) -> String {
+        let mut md = String::new();
+        let _ = writeln!(md, "# RadAir Multi-Adapter Merge Report\n");
+        let _ = writeln!(
+            md,
+            "- **Input Frames:** {} | **Output Frames:** {} | **Deduplicated:** {} | **Dedup Window:** {} us\n",
+            self.total_input_frames, self.output_frames, self.deduped_frames, self.dedup_window_us
+        );
+        let _ = writeln!(
+            md,
+            "| Adapter | Input Frames | Kept Frames | Deduped | TSF Offset (us) | Est. Seq Loss % | Est. Missed |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: |"
+        );
+        for a in &self.adapters {
+            let _ = writeln!(
+                md,
+                "| {} | {} | {} | {} | {} | {:.2}% | {} |",
+                a.adapter_name,
+                a.input_frames,
+                a.kept_frames,
+                a.deduped_frames,
+                a.tsf_offset_us,
+                a.est_loss_pct,
+                a.est_missed_frames
+            );
+        }
+        md
+    }
+
+    /// Serializes the merge summary as JSON with optional provenance.
+    pub fn to_json(&self, provenance: Option<&ProvenanceMetadata>) -> String {
+        let prov = provenance.map_or_else(|| "null".to_owned(), ProvenanceMetadata::to_json_object);
+        let mut out = String::new();
+        let _ = writeln!(out, "{{");
+        let _ = writeln!(out, "  \"provenance\": {prov},");
+        let _ = writeln!(
+            out,
+            "  \"total_input_frames\": {},\n  \"output_frames\": {},\n  \"deduped_frames\": {},\n  \"dedup_window_us\": {},",
+            self.total_input_frames, self.output_frames, self.deduped_frames, self.dedup_window_us
+        );
+        let _ = writeln!(out, "  \"adapters\": [");
+        for (i, a) in self.adapters.iter().enumerate() {
+            let comma = if i + 1 < self.adapters.len() { "," } else { "" };
+            let _ = writeln!(
+                out,
+                "    {{\"adapter_name\":\"{}\",\"input_frames\":{},\"kept_frames\":{},\"deduped_frames\":{},\"tsf_offset_us\":{},\"est_loss_pct\":{:.2},\"est_missed_frames\":{}}}{comma}",
+                escape_json_string(&a.adapter_name),
+                a.input_frames,
+                a.kept_frames,
+                a.deduped_frames,
+                a.tsf_offset_us,
+                a.est_loss_pct,
+                a.est_missed_frames
+            );
+        }
+        let _ = writeln!(out, "  ]");
+        let _ = writeln!(out, "}}");
+        out
+    }
+}
+
+struct LoadedPacket {
+    adapter_idx: usize,
+    seq_in_adapter: u64,
+    host_ts_us: u64,
+    aligned_ts_us: u64,
+    data: Vec<u8>,
+    bssid_tsf: Option<(MacAddr, u64)>,
+    dedup_key: Option<(MacAddr, u16, usize)>,
+}
+
+fn read_source_packets(
+    spec: &MergeSourceSpec,
+    adapter_idx: usize,
+) -> Result<Vec<LoadedPacket>, String> {
+    let file = File::open(&spec.path)
+        .map_err(|e| format!("Failed to open merge source '{}': {e}", spec.path.display()))?;
+    let mut peek = [0u8; 4];
+    let mut raw_reader = BufReader::new(file);
+    let n = raw_reader
+        .read(&mut peek)
+        .map_err(|e| format!("Failed to read header of '{}': {e}", spec.path.display()))?;
+    if n < 4 {
+        return Err(format!(
+            "Capture file '{}' is too short.",
+            spec.path.display()
+        ));
+    }
+    let is_pcapng = peek == [0x0A, 0x0D, 0x0D, 0x0A];
+    let chained = std::io::Cursor::new(peek).chain(raw_reader);
+
+    let mut out = Vec::new();
+    let mut push_raw = |ts_us: u64, data: Vec<u8>| {
+        let seq_in_adapter = out.len() as u64;
+        let parsed = parse_80211_frame(&data, ts_us, None).ok();
+        let bssid_tsf = parsed
+            .as_ref()
+            .and_then(|f| Some((f.bssid?, f.beacon_tsf_us?)));
+        let dedup_key = parsed
+            .as_ref()
+            .and_then(|f| Some((f.transmitter?, f.sequence_number?, f.on_air_bytes)));
+        out.push(LoadedPacket {
+            adapter_idx,
+            seq_in_adapter,
+            host_ts_us: ts_us,
+            aligned_ts_us: ts_us,
+            data,
+            bssid_tsf,
+            dedup_key,
+        });
+    };
+
+    if is_pcapng {
+        let mut ng = PcapNgReader::new(chained)
+            .map_err(|e| format!("Invalid PCAPNG stream '{}': {e}", spec.path.display()))?;
+        let mut ifaces: Vec<DataLink> = Vec::new();
+        while let Some(block_res) = ng.next_block() {
+            let block = block_res
+                .map_err(|e| format!("Corrupt block in '{}': {e}", spec.path.display()))?;
+            match block {
+                Block::SectionHeader(_) => ifaces.clear(),
+                Block::InterfaceDescription(idb) => ifaces.push(idb.linktype),
+                Block::EnhancedPacket(epb) => {
+                    if let Some(&link) = ifaces.get(epb.interface_id as usize)
+                        && link != DataLink::IEEE802_11_RADIOTAP
+                    {
+                        return Err(format!(
+                            "Source '{}' interface {} is {:?}, expected IEEE802_11_RADIOTAP.",
+                            spec.path.display(),
+                            epb.interface_id,
+                            link
+                        ));
+                    }
+                    let ts_us = epb.timestamp.as_micros().min((u64::MAX / 2) as u128) as u64;
+                    push_raw(ts_us, epb.data.into_owned());
+                }
+                Block::SimplePacket(spb) => {
+                    push_raw(0, spb.data.into_owned());
+                }
+                _ => {}
+            }
+        }
+    } else {
+        let mut pcap = PcapReader::new(chained)
+            .map_err(|e| format!("Invalid PCAP header '{}': {e}", spec.path.display()))?;
+        if pcap.header().datalink != DataLink::IEEE802_11_RADIOTAP {
+            return Err(format!(
+                "Source '{}' datalink {:?} is not IEEE802_11_RADIOTAP.",
+                spec.path.display(),
+                pcap.header().datalink
+            ));
+        }
+        while let Some(pkt_res) = pcap.next_packet() {
+            let pkt =
+                pkt_res.map_err(|e| format!("Corrupt packet in '{}': {e}", spec.path.display()))?;
+            let ts_us = pkt.timestamp.as_micros().min((u64::MAX / 2) as u128) as u64;
+            push_raw(ts_us, pkt.data.into_owned());
+        }
+    }
+    Ok(out)
+}
+
+fn median_i64(values: &mut [i64]) -> i64 {
+    if values.is_empty() {
+        return 0;
+    }
+    values.sort_unstable();
+    let mid = values.len() / 2;
+    if values.len().is_multiple_of(2) {
+        ((i128::from(values[mid - 1]) + i128::from(values[mid])) / 2) as i64
+    } else {
+        values[mid]
+    }
+}
+
+fn shift_timestamp(ts_us: u64, offset_us: i64) -> u64 {
+    let shifted = i128::from(ts_us) + i128::from(offset_us);
+    shifted.clamp(0, i128::from(u64::MAX / 2)) as u64
+}
+
+/// Merges multiple 802.11 Radiotap captures into one multi-IDB `.pcapng` trace, aligning
+/// timestamps via shared beacon `(BSSID, TSF)` pairs and deduplicating overlapping captures.
+pub fn merge_pcapng_files(
+    sources: &[MergeSourceSpec],
+    out_path: &Path,
+    dedup_window_us: u64,
+) -> Result<MergeReport, String> {
+    if sources.is_empty() {
+        return Err("At least one input capture is required for 'merge'.".into());
+    }
+
+    let mut per_adapter_pkts: Vec<Vec<LoadedPacket>> = Vec::with_capacity(sources.len());
+    for (idx, spec) in sources.iter().enumerate() {
+        per_adapter_pkts.push(read_source_packets(spec, idx)?);
+    }
+
+    // Build beacon TSF index from reference adapter 0 -> host timestamp
+    let mut ref_beacons: BTreeMap<(MacAddr, u64), u64> = BTreeMap::new();
+    for pkt in &per_adapter_pkts[0] {
+        if let Some((bssid, tsf)) = pkt.bssid_tsf {
+            ref_beacons.entry((bssid, tsf)).or_insert(pkt.host_ts_us);
+        }
+    }
+
+    let mut offsets = vec![0i64; sources.len()];
+    let mut stats: Vec<AdapterMergeStats> = Vec::with_capacity(sources.len());
+    for (idx, pkts) in per_adapter_pkts.iter_mut().enumerate() {
+        let mut offset_us = 0i64;
+        if idx > 0 {
+            let mut deltas: Vec<i64> = pkts
+                .iter()
+                .filter_map(|p| {
+                    let key = p.bssid_tsf?;
+                    let ts0 = ref_beacons.get(&key)?;
+                    let diff = i128::from(*ts0) - i128::from(p.host_ts_us);
+                    Some(diff.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64)
+                })
+                .collect();
+            offset_us = median_i64(&mut deltas);
+        }
+        offsets[idx] = offset_us;
+
+        let mut loss = SequenceLossTracker::default();
+        for pkt in pkts.iter_mut() {
+            pkt.aligned_ts_us = shift_timestamp(pkt.host_ts_us, offset_us);
+            if let Ok(frame) = parse_80211_frame(&pkt.data, pkt.aligned_ts_us, None) {
+                loss.observe_frame(&frame, None);
+            }
+        }
+        stats.push(AdapterMergeStats {
+            adapter_name: sources[idx].adapter_name.clone(),
+            input_frames: pkts.len() as u64,
+            kept_frames: 0,
+            deduped_frames: 0,
+            tsf_offset_us: offset_us,
+            est_loss_pct: loss.overall.est_loss_pct(),
+            est_missed_frames: loss.overall.est_missed_frames,
+        });
+    }
+
+    let total_input_frames: u64 = stats.iter().map(|s| s.input_frames).sum();
+    let mut all_pkts: Vec<LoadedPacket> = per_adapter_pkts.into_iter().flatten().collect();
+    // Normalize timestamps so output starts at or above 0 without negative skew clipping all packets to 0.
+    let min_aligned_i128 = all_pkts
+        .iter()
+        .map(|p| {
+            let off = offsets[p.adapter_idx];
+            i128::from(p.host_ts_us) + i128::from(off)
+        })
+        .min()
+        .unwrap_or(0);
+    let global_shift = if min_aligned_i128 < 0 {
+        -min_aligned_i128
+    } else {
+        0
+    };
+    if global_shift > 0 {
+        for pkt in &mut all_pkts {
+            let off = offsets[pkt.adapter_idx];
+            let shifted = i128::from(pkt.host_ts_us) + i128::from(off) + global_shift;
+            pkt.aligned_ts_us = shifted.clamp(0, i128::from(u64::MAX / 2)) as u64;
+        }
+    }
+
+    all_pkts.sort_by_key(|p| (p.aligned_ts_us, p.adapter_idx, p.seq_in_adapter));
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create output directory: {e}"))?;
+    }
+    let out_file = File::create(out_path).map_err(|e| {
+        format!(
+            "Failed to create merged PCAPNG '{}': {e}",
+            out_path.display()
+        )
+    })?;
+    let mut shb = SectionHeaderBlock::default();
+    shb.options
+        .push(SectionHeaderOption::UserApplication(Cow::Owned(format!(
+            "RadAir {} multi-adapter merge",
+            env!("CARGO_PKG_VERSION")
+        ))));
+    let mut writer = PcapNgWriter::with_section_header(BufWriter::new(out_file), shb)
+        .map_err(|e| format!("Failed to initialize PCAPNG writer: {e}"))?;
+
+    for spec in sources {
+        let idb = InterfaceDescriptionBlock {
+            linktype: DataLink::IEEE802_11_RADIOTAP,
+            snaplen: 65535,
+            options: vec![InterfaceDescriptionOption::IfName(Cow::Owned(
+                spec.adapter_name.clone(),
+            ))],
+        };
+        writer
+            .write_block(&idb.into_block())
+            .map_err(|e| format!("Failed to write merged IDB: {e}"))?;
+    }
+
+    // Recent window queue for bounded-memory cross-adapter deduplication:
+    // `(aligned_ts_us, adapter_idx, transmitter, seq_no, on_air_bytes)`.
+    let mut recent: VecDeque<(u64, usize, MacAddr, u16, usize)> = VecDeque::new();
+    let mut output_frames = 0u64;
+    let mut deduped_frames = 0u64;
+
+    for pkt in all_pkts {
+        while let Some(&(ts_front, _, _, _, _)) = recent.front() {
+            if pkt.aligned_ts_us.saturating_sub(ts_front) > dedup_window_us {
+                recent.pop_front();
+            } else {
+                break;
+            }
+        }
+        let is_dup = if let Some((tx, seq, len)) = pkt.dedup_key {
+            recent.iter().any(|&(r_ts, r_ad, r_tx, r_seq, r_len)| {
+                r_ad != pkt.adapter_idx
+                    && pkt.aligned_ts_us.saturating_sub(r_ts) <= dedup_window_us
+                    && r_tx == tx
+                    && r_seq == seq
+                    && r_len == len
+            })
+        } else {
+            false
+        };
+
+        if is_dup {
+            stats[pkt.adapter_idx].deduped_frames += 1;
+            deduped_frames += 1;
+            continue;
+        }
+
+        if let Some((tx, seq, len)) = pkt.dedup_key {
+            recent.push_back((pkt.aligned_ts_us, pkt.adapter_idx, tx, seq, len));
+        }
+        let epb = EnhancedPacketBlock {
+            interface_id: pkt.adapter_idx as u32,
+            timestamp: Duration::from_micros(pkt.aligned_ts_us),
+            original_len: pkt.data.len().min(u32::MAX as usize) as u32,
+            data: Cow::Borrowed(&pkt.data),
+            options: vec![],
+        };
+        writer
+            .write_block(&epb.into_block())
+            .map_err(|e| format!("Failed writing merged packet block: {e}"))?;
+        stats[pkt.adapter_idx].kept_frames += 1;
+        output_frames += 1;
+    }
+
+    use std::io::Write;
+    writer
+        .get_mut()
+        .flush()
+        .map_err(|e| format!("Failed flushing merged PCAPNG: {e}"))?;
+
+    Ok(MergeReport {
+        total_input_frames,
+        output_frames,
+        deduped_frames,
+        dedup_window_us,
+        adapters: stats,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::synth_pcap::{SynthPhy, SynthRadio, build_radiotap_frame};
+
+    fn make_test_beacon_raw(bssid: [u8; 6], seq: u16, ts_us: u64, freq_mhz: u16) -> Vec<u8> {
+        let mut mpdu = Vec::new();
+        mpdu.extend_from_slice(&0x0080u16.to_le_bytes()); // Beacon
+        mpdu.extend_from_slice(&0u16.to_le_bytes());
+        mpdu.extend_from_slice(&[0xFF; 6]);
+        mpdu.extend_from_slice(&bssid);
+        mpdu.extend_from_slice(&bssid);
+        mpdu.extend_from_slice(&((seq & 0x0FFF) << 4).to_le_bytes());
+        // Beacon TSF (u64) + Int (u16) + Cap (u16)
+        mpdu.extend_from_slice(&(u64::from(seq) * 102_400).to_le_bytes());
+        mpdu.extend_from_slice(&100u16.to_le_bytes());
+        mpdu.extend_from_slice(&0x0411u16.to_le_bytes());
+        mpdu.extend_from_slice(&[0x00, 4, b'M', b'E', b'R', b'G']);
+        build_radiotap_frame(
+            SynthRadio {
+                tsft_us: ts_us,
+                freq_mhz,
+                rssi_dbm: -45,
+                bad_fcs: false,
+                ampdu_ref: None,
+                phy: SynthPhy::Legacy { rate_500kbps: 12 },
+            },
+            &mpdu,
+        )
+    }
+
+    fn write_pcapng_pkts(path: &Path, pkts: &[(u64, Vec<u8>)]) {
+        let f = File::create(path).expect("create");
+        let mut w = PcapNgWriter::new(f).expect("writer");
+        let idb = InterfaceDescriptionBlock {
+            linktype: DataLink::IEEE802_11_RADIOTAP,
+            snaplen: 65535,
+            options: vec![],
+        };
+        w.write_block(&idb.into_block()).expect("idb");
+        for (ts, d) in pkts {
+            let epb = EnhancedPacketBlock {
+                interface_id: 0,
+                timestamp: Duration::from_micros(*ts),
+                original_len: d.len() as u32,
+                data: Cow::Borrowed(d),
+                options: vec![],
+            };
+            w.write_block(&epb.into_block()).expect("epb");
+        }
+    }
+
+    #[test]
+    fn merges_two_adapters_with_tsf_alignment_dedup_and_multiple_idbs() {
+        let dir = std::env::temp_dir().join(format!("radair_merge_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p0 = dir.join("wlan0.pcapng");
+        let p1 = dir.join("wlan1.pcapng");
+        let out = dir.join("merged.pcapng");
+
+        let bssid_shared = [0x02, 0xAA, 0xBB, 0x00, 0x00, 0x01];
+        let bssid_unique = [0x02, 0xAA, 0xBB, 0x00, 0x00, 0x02];
+        // Shared beacons: adapter 1 has +500_000 us clock skew
+        let s0_pkts = vec![
+            (
+                100_000,
+                make_test_beacon_raw(bssid_shared, 1, 100_000, 2412),
+            ),
+            (
+                202_400,
+                make_test_beacon_raw(bssid_shared, 2, 202_400, 2412),
+            ),
+        ];
+        let s1_pkts = vec![
+            (
+                600_200,
+                make_test_beacon_raw(bssid_shared, 1, 600_200, 2412),
+            ),
+            (
+                702_400,
+                make_test_beacon_raw(bssid_shared, 2, 702_400, 2412),
+            ),
+            (
+                750_000,
+                make_test_beacon_raw(bssid_unique, 5, 750_000, 5180),
+            ),
+        ];
+        write_pcapng_pkts(&p0, &s0_pkts);
+        write_pcapng_pkts(&p1, &s1_pkts);
+
+        let report = merge_pcapng_files(
+            &[
+                MergeSourceSpec {
+                    path: p0.clone(),
+                    adapter_name: "wlan0".into(),
+                },
+                MergeSourceSpec {
+                    path: p1.clone(),
+                    adapter_name: "wlan1".into(),
+                },
+            ],
+            &out,
+            DEFAULT_MERGE_DEDUP_WINDOW_US,
+        )
+        .expect("merge succeeds");
+
+        assert_eq!(report.total_input_frames, 5);
+        assert_eq!(report.deduped_frames, 2);
+        assert_eq!(report.output_frames, 3);
+        assert!((report.adapters[1].tsf_offset_us + 500_000).abs() <= 500);
+
+        let mut reader = PcapNgReader::new(File::open(&out).expect("open merged")).expect("ng");
+        let mut idb_cnt = 0usize;
+        let mut epb_cnt = 0usize;
+        while let Some(b) = reader.next_block() {
+            match b.expect("block") {
+                Block::InterfaceDescription(_) => idb_cnt += 1,
+                Block::EnhancedPacket(_) => epb_cnt += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(idb_cnt, 2);
+        assert_eq!(epb_cnt, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

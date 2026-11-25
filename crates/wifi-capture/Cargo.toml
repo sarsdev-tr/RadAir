@@ -1,0 +1,15 @@
+[package]
+name = "wifi-capture"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Cross-platform offline PCAP/PCAPNG streaming and live 802.11 monitor capture for RadAir"
+
+[dependencies]
+wifi-core = { path = "../wifi-core" }
+pcap-file = "2.0"
+crossbeam-channel = "0.5"
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+libloading = "=0.8.6"

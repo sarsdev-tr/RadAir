@@ -1,0 +1,11 @@
+[package]
+name = "wifi-oui"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Offline IEEE OUI registry and 0xDD Vendor-IE signature dictionary for RadAir"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"

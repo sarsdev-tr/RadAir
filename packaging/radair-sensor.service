@@ -1,0 +1,18 @@
+[Unit]
+Description=RadAir Unattended 802.11 RF Telemetry Sensor
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/radair-sensor sensor --iface wlan1 --hop 5g --interval 60 --out /var/lib/radair-sensor
+Restart=on-failure
+RestartSec=5
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/radair-sensor
+StateDirectory=radair-sensor
+
+[Install]
+WantedBy=multi-user.target

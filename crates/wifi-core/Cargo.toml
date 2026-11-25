@@ -1,0 +1,13 @@
+[package]
+name = "wifi-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Pure Rust IEEE 802.11 parser, Airtime engine, TimeBucket TreeMap and 0xDD Detective core"
+
+[dependencies]
+wifi-oui = { path = "../wifi-oui" }
+pcap-file = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"

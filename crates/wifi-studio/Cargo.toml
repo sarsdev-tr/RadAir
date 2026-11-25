@@ -1,0 +1,49 @@
+[package]
+name = "wifi-studio"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+default-run = "radair"
+description = "Industrial 802.11 Airtime, Treemap and Vendor-IE analysis desktop application"
+
+[features]
+default = ["gui"]
+gui = ["dep:eframe", "dep:egui", "dep:rfd"]
+
+[[bin]]
+name = "radair"
+path = "src/main.rs"
+required-features = ["gui"]
+
+[[bin]]
+name = "radair-sensor"
+path = "src/sensor_bin.rs"
+
+[dependencies]
+wifi-oui = { path = "../wifi-oui" }
+wifi-core = { path = "../wifi-core" }
+wifi-capture = { path = "../wifi-capture" }
+eframe = { version = "0.31", optional = true, default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+egui = { version = "0.31", optional = true }
+rfd = { version = "0.15", optional = true }
+crossbeam-channel = "0.5"
+serde = { version = "1.0", features = ["derive"] }
+
+[package.metadata.bundle]
+name = "RadAir"
+identifier = "dev.radair.studio"
+copyright = "Copyright (C) 2026 Mustafa Semih Arslan"
+icon = ["../../assets/radair_icon.png"]
+resources = ["../../assets/sample_capture.pcapng"]
+deb_depends = [
+    "libpcap0.8 | libpcap0.8t64",
+    "libgtk-3-0 | libgtk-3-0t64",
+    "libxkbcommon0",
+    "libegl1",
+    "iw",
+    "polkitd | policykit-1",
+]
+short_description = "Industrial 802.11 Airtime, Treemap and Vendor-IE Studio"
+long_description = "Pure-Rust IEEE 802.11 RF airtime analyzer, squarified treemap visualizer, and 0xDD Vendor-IE mutation detective."
+category = "Developer Tool"
