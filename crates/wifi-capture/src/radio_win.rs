@@ -11,9 +11,7 @@ use std::ptr::null_mut;
 
 use libloading::{
     Library,
-    os::windows::{
-        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, Library as WinLibrary,
-    },
+    os::windows::{LOAD_LIBRARY_SEARCH_SYSTEM32, Library as WinLibrary},
 };
 
 use crate::{ActionableCaptureError, CaptureMode, WirelessAdapter};
