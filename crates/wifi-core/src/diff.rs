@@ -430,4 +430,30 @@ mod tests {
                 .contains("\"channels\": [")
         );
     }
+
+    #[test]
+    fn diff_identical_and_empty_snapshots_yield_zero_deltas() {
+        let empty = CaptureAnalyzer::new(FcsFilterMode::AcceptValidOnly).snapshot(
+            None,
+            None,
+            &FilterQuery::default(),
+        );
+        let d_empty = diff_snapshots(&empty, &empty);
+        assert_eq!(d_empty.before_packets, 0);
+        assert_eq!(d_empty.after_packets, 0);
+        assert!(d_empty.channels.is_empty());
+        assert!(d_empty.new_observations.is_empty());
+        assert!(d_empty.resolved_observations.is_empty());
+
+        let bytes = crate::synth_pcap::generate_sample_pcapng_bytes();
+        let mut a = CaptureAnalyzer::new(FcsFilterMode::AcceptValidOnly);
+        a.ingest_capture_bytes(&bytes).unwrap();
+        let snap = a.snapshot(None, None, &FilterQuery::default());
+        let d_same = diff_snapshots(&snap, &snap);
+        assert_eq!(d_same.before_packets, d_same.after_packets);
+        assert!(d_same.added_bssids.is_empty());
+        assert!(d_same.removed_bssids.is_empty());
+        assert!(d_same.new_observations.is_empty());
+        assert!(d_same.resolved_observations.is_empty());
+    }
 }

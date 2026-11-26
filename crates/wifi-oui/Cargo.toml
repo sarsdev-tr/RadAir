@@ -2,8 +2,10 @@
 name = "wifi-oui"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Offline IEEE OUI registry and 0xDD Vendor-IE signature dictionary for RadAir"
 
 [dependencies]

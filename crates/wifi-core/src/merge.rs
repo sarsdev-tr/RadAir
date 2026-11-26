@@ -571,4 +571,40 @@ mod tests {
         assert_eq!(epb_cnt, 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn merge_rejects_empty_sources_and_passes_through_single_source() {
+        let dir = std::env::temp_dir().join("radair_merge_edge_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let out = dir.join("out.pcapng");
+
+        let empty_err = merge_pcapng_files(&[], &out, DEFAULT_MERGE_DEDUP_WINDOW_US)
+            .expect_err("empty source list must error");
+        assert!(empty_err.contains("At least one input capture"));
+
+        let single_in = dir.join("single.pcapng");
+        std::fs::write(
+            &single_in,
+            crate::synth_pcap::generate_sample_pcapng_bytes(),
+        )
+        .expect("write sample");
+        let report = merge_pcapng_files(
+            &[MergeSourceSpec {
+                path: single_in,
+                adapter_name: "wlan0".into(),
+            }],
+            &out,
+            DEFAULT_MERGE_DEDUP_WINDOW_US,
+        )
+        .expect("single-source merge succeeds");
+        assert_eq!(report.total_input_frames, report.output_frames);
+        assert_eq!(report.deduped_frames, 0);
+        assert!(
+            report
+                .to_markdown()
+                .contains("# RadAir Multi-Adapter Merge Report")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -369,4 +369,72 @@ mod tests {
         assert_eq!(res_sub.preamble_us, 0);
         assert_eq!(res_sub.payload_us, 112);
     }
+
+    #[test]
+    fn vht_ht_and_eht_edge_cases_account_for_bandwidth_and_ampdu() {
+        use crate::radiotap_ext::{HtMcsInfo, VhtInfo};
+
+        // EHT 320 MHz MCS 13 (detected via bw=320 & mcs=13 even when stored in rt.he)
+        let rt_eht = RadiotapInfo {
+            freq_mhz: Some(6115),
+            eht: Some(HeInfo {
+                mcs_index: 13,
+                nss: 2,
+                bw_mhz: 320,
+                gi_ns: 800,
+                ppdu_format: HePpduFormat::Su,
+                ldpc: true,
+                ltf_sym_ns: 6400,
+                num_ltf_symbols: 2,
+                pe_us: 0,
+            }),
+            ..Default::default()
+        };
+        let eht_res = calculate_frame_airtime(&rt_eht, 1500, FrameKind::Data, false);
+        assert_eq!(eht_res.phy, PhyMode::Eht11be);
+        assert_eq!(eht_res.bw_mhz, 320);
+        assert!(eht_res.total_us > 0);
+        assert!(!eht_res.estimated);
+
+        // VHT 3SS requires 4 VHT-LTF symbols (36 + 4*4 = 52 us preamble)
+        let rt_vht = RadiotapInfo {
+            freq_mhz: Some(5180),
+            vht: Some(VhtInfo {
+                mcs_index: 9,
+                nss: 3,
+                bw_mhz: 160,
+                short_gi: true,
+            }),
+            ..Default::default()
+        };
+        let vht_res = calculate_frame_airtime(&rt_vht, 1500, FrameKind::Data, false);
+        assert_eq!(vht_res.phy, PhyMode::Vht11ac);
+        assert_eq!(vht_res.preamble_us, 52);
+        let vht_sub = calculate_frame_airtime(&rt_vht, 1500, FrameKind::Data, true);
+        assert_eq!(vht_sub.preamble_us, 0);
+
+        // HT MCS 32 (40 MHz duplicate 6 Mbps) & 3SS (4 HT-LTF => 48 us)
+        let rt_ht32 = RadiotapInfo {
+            freq_mhz: Some(5180),
+            ht_mcs: Some(HtMcsInfo {
+                mcs_index: 32,
+                bw_mhz: 40,
+                short_gi: false,
+            }),
+            ..Default::default()
+        };
+        let ht32 = calculate_frame_airtime(&rt_ht32, 200, FrameKind::Data, false);
+        assert_eq!(ht32.phy, PhyMode::Ht11n);
+        assert_eq!(ht32.nss, 1);
+        assert_eq!(ht32.preamble_us, 36);
+
+        // Missing rate falls back to conservative estimate
+        let rt_unknown = RadiotapInfo {
+            freq_mhz: Some(2437),
+            ..Default::default()
+        };
+        let mgmt_est = calculate_frame_airtime(&rt_unknown, 128, FrameKind::Management, false);
+        assert!(mgmt_est.estimated);
+        assert_eq!(mgmt_est.rate_kbps, 1_000);
+    }
 }

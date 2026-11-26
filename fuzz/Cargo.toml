@@ -1,0 +1,35 @@
+[package]
+name = "radair-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+wifi-core = { path = "../crates/wifi-core" }
+
+[[bin]]
+name = "fuzz_radiotap_ieee80211"
+path = "fuzz_targets/fuzz_radiotap_ieee80211.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_pcap_ingest"
+path = "fuzz_targets/fuzz_pcap_ingest.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_filter_json"
+path = "fuzz_targets/fuzz_filter_json.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_wpa_decrypt"
+path = "fuzz_targets/fuzz_wpa_decrypt.rs"
+doc = false

@@ -2,8 +2,10 @@
 name = "wifi-capture"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Cross-platform offline PCAP/PCAPNG streaming and live 802.11 monitor capture for RadAir"
 
 [dependencies]

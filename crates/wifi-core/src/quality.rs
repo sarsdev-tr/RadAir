@@ -164,4 +164,49 @@ mod tests {
             ConfidenceLevel::Low
         );
     }
+
+    #[test]
+    fn verifies_exact_boundary_thresholds_and_slug_parsing() {
+        // Exact High boundary (80% cov, 5% loss, 5% rate-est, 50 frames)
+        assert_eq!(
+            evaluate_confidence(80.0, 5.0, 5.0, 50).level,
+            ConfidenceLevel::High
+        );
+        // Dropping any one metric just past High boundary drops to Medium
+        assert_eq!(
+            evaluate_confidence(79.9, 5.0, 5.0, 50).level,
+            ConfidenceLevel::Medium
+        );
+        assert_eq!(
+            evaluate_confidence(80.0, 5.1, 5.0, 50).level,
+            ConfidenceLevel::Medium
+        );
+        assert_eq!(
+            evaluate_confidence(80.0, 5.0, 5.1, 50).level,
+            ConfidenceLevel::Medium
+        );
+        assert_eq!(
+            evaluate_confidence(80.0, 5.0, 5.0, 49).level,
+            ConfidenceLevel::Medium
+        );
+
+        // Exact Medium boundary (35% cov, 20% loss, 20% rate-est, 10 frames)
+        assert_eq!(
+            evaluate_confidence(35.0, 20.0, 20.0, 10).level,
+            ConfidenceLevel::Medium
+        );
+        assert_eq!(
+            evaluate_confidence(34.9, 20.0, 20.0, 10).level,
+            ConfidenceLevel::Low
+        );
+        assert_eq!(
+            evaluate_confidence(35.0, 20.0, 20.0, 9).level,
+            ConfidenceLevel::Low
+        );
+
+        assert_eq!(ConfidenceLevel::from_slug("HIGH"), ConfidenceLevel::High);
+        assert_eq!(ConfidenceLevel::from_slug("med"), ConfidenceLevel::Medium);
+        assert_eq!(ConfidenceLevel::from_slug("unknown"), ConfidenceLevel::Low);
+        assert_eq!(ConfidenceLevel::High.tag(), "[CONF: HIGH]");
+    }
 }

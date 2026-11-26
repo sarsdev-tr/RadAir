@@ -1,0 +1,47 @@
+name: Bug Report
+description: Report a bug in RadAir UI, CLI, PHY math, or capture handling
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Thank you for reporting an issue with RadAir. Please fill in the details below so we can reproduce it cleanly.
+  - type: input
+    id: version
+    attributes:
+      label: RadAir Version
+      description: Output of `radair --version` or the Release tag
+      placeholder: "v0.1.2"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Linux (x86_64)
+        - Linux (aarch64 / Raspberry Pi)
+        - Windows 11 / 10 (x86_64)
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps / CLI command
+      description: Paste exact CLI command or UI steps (redact any real SSIDs/passwords/MACs).
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error output or logs
+      render: shell

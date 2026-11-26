@@ -1,0 +1,38 @@
+name: Wi-Fi Hardware Compatibility Report
+description: Share live Monitor Mode / Radiotap test results for a Wi-Fi chipset to update HARDWARE_MATRIX.md
+title: "[Hardware]: "
+labels: ["hardware"]
+body:
+  - type: markdown
+    attributes:
+      value: Help expand [`docs/HARDWARE_MATRIX.md`](docs/HARDWARE_MATRIX.md) by reporting real-world Wi-Fi adapter behavior.
+  - type: input
+    id: adapter
+    attributes:
+      label: Adapter Model & Chipset / USB-PCI ID
+      description: e.g. `MediaTek MT7921AU (0e8d:7961)` or `Intel AX210 (8086:2725)`
+    validations:
+      required: true
+  - type: input
+    id: os_driver
+    attributes:
+      label: OS, Kernel & Driver
+      description: e.g. `Ubuntu 24.04, kernel 6.8.0, mt7921u` or `Windows 11, Npcap 1.80`
+    validations:
+      required: true
+  - type: checkboxes
+    id: bands
+    attributes:
+      label: Verified Capabilities
+      options:
+        - label: Monitor mode starts cleanly
+        - label: 2.4 GHz capture + Radiotap rate/RSSI
+        - label: 5 GHz (+DFS) capture + Radiotap rate/RSSI
+        - label: 6 GHz PSC hopping / capture
+        - label: Channel width switching (`40`/`80`/`160` MHz)
+        - label: Clean restore to `managed` mode on stop
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes / Firmware or Driver Quirks
+      description: Any quirks (e.g. USB xHCI SG issues, Npcap Error 50, missing Radiotap MCS fields).

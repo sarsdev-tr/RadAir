@@ -8,11 +8,12 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
+rust-version = "1.94"
 authors = ["Mustafa Semih Arslan"]
 license = "GPL-3.0-or-later"
-repository = "https://github.com/sarsdev-tr/radair"
+repository = "https://github.com/sarsdev-tr/RadAir"
 
 [profile.release]
 opt-level = 3

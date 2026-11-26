@@ -2,6 +2,30 @@
 
 All notable changes to RadAir are documented in this file.
 
+## [0.1.2] - 2026-11-26
+
+### Added
+- **Isolated `cargo-fuzz` Harness (`fuzz/`):** Added four standalone fuzz targets (`fuzz_radiotap_ieee80211`, `fuzz_pcap_ingest`, `fuzz_filter_json`, `fuzz_wpa_decrypt`) with an isolated `[workspace]` manifest and [`fuzz/README.md`](fuzz/README.md).
+- **Seeded Adversarial Smoke & Unit Tests (`wifi-core`):** Added `crates/wifi-core/src/fuzz_smoke_tests.rs` (deterministic xorshift64 fuzz smoke tests running on every `cargo test --workspace`) plus targeted edge-case unit tests in `airtime.rs`, `ie.rs`, `json_min.rs`, `quality.rs`, `diff.rs`, and `merge.rs` (`145 / 145` workspace tests passing).
+- **Community & Security Governance:** Added [`SECURITY.md`](SECURITY.md) (disclosure policy + offline passive decryption / privilege boundary notes), `.github/ISSUE_TEMPLATE/` (`bug_report.yml`, `hardware_report.yml`, `config.yml`), and `.github/PULL_REQUEST_TEMPLATE.md`.
+- **Release Docs & Badges:** Added CI/Release/License/Rust badges and a **Download Latest Release** section in `README.md`, `docs/RELEASE_NOTES_v0.1.2.md`, and updated `docs/TEST_REPORT.md` to `v0.1.2`.
+
+### Changed
+- **Cargo Workspace Metadata Hygiene:** Fixed `workspace.package.repository` URL casing (`https://github.com/sarsdev-tr/RadAir`), added `rust-version = "1.94"`, and inherited `repository.workspace = true` / `rust-version.workspace = true` across all four workspace crates (eliminating Cargo's `unused field repository` warning).
+- **Module Organization:** Split `crates/wifi-core/src/lib.rs` inline tests into `crates/wifi-core/src/tests.rs`, `crates/wifi-core/src/crypto_wpa.rs` into `crates/wifi-core/src/crypto_wpa/{mod.rs,primitives.rs,decryptor.rs,tests.rs}`, and `crates/wifi-capture/src/live.rs` tests into `crates/wifi-capture/src/live_tests.rs`.
+- **HiDPI Application Icons:** Upgraded `assets/radair_icon.png` from `64x64` to an anti-aliased `512x512` RGBA PNG and `assets/radair.ico` to a multi-resolution ICO (`16`, `32`, `48`, `64`, `128`, `256`).
+
+### Security
+- **Volatile Key Zeroization & Drop Cleanup (`wifi-core::crypto_wpa`):** Hardened `zeroize_slice` with `core::ptr::write_volatile` + `SeqCst` compiler fence, implemented `Drop` on `Wpa2Decryptor` to wipe key material automatically, and documented the offline/passive AES S-box security model.
+
+## [0.1.1] - 2026-11-26
+
+### Fixed
+- **802.11 PHY, Parsing & Analytics (`wifi-core`):** Fixed PcapNG `if_tsresol` scaling and time-slice boundaries, removed non-test `.unwrap()`/`.expect()`/`panic!()` paths, rewrote `json_min` string escaping in linear time, corrected VHT/HE/EHT rate and preamble math, fixed Radiotap FHSS alignment and MBSSID (`0x47`) / Non-Inheritance (`0xFF` ext `56`) parsing, calibrated WIDS / roaming exclusions, and fixed 95% bootstrap CI percentile indices.
+- **WPA2/WPA3 Decryption (`wifi-core::crypto_wpa`):** Stack-allocated SHA-1/HMAC-SHA1 buffers, precomputed AES round keys, WPA3-SAE AKM 8 (`key_version == 0`) CMAC/HMAC verification, strict CCMP/GCMP AAD/nonce checks, KeyID-indexed GTK lookup, and key redaction in `Debug`.
+- **Studio UI, CLI & Capture Hardening:** Fixed Kleene 3-valued filter negation, 2.4 GHz 40 MHz bonded center offsets, virtualized hex dissector scrolling, headless `RadAirState::new_headless` isolation, Windows CLI `AttachConsole`, strict Linux/SSH/config (`0o700`/`0o600`) privilege & FFI boundaries, and recursive-descent SPDX boolean evaluation in `scripts/license_audit.py`.
+- **Windows Clippy Hygiene:** Resolved Windows-only Clippy warnings in `crates/wifi-capture/src/radio_win.rs` and `crates/radair/src/config.rs`.
+
 ## [0.1.0-beta.1] - 2026-11-25
 
 ### Added
@@ -33,7 +57,7 @@ All notable changes to RadAir are documented in this file.
 - **Adjacent-Channel Hopper Beacon Bleed (`12 -> 0` False Evil-Twin Alerts):** Added `ParsedFrame::beacon_advertised_channel()` using authoritative Beacon IE `DS Parameter Set` / `HT Operation` primary channels across `BssidMetadata`, `buckets.rs`, and `QbssSeriesStore`, eliminating all `12 -> 0` hopper Evil-Twin false positives on `real_survey_all` and preventing cross-channel QBSS bleed.
 - **Graceful `BrokenPipe` (`rc=0`) Handling:** Handled `ErrorKind::BrokenPipe` cleanly in `main.rs`, `sensor_bin.rs`, and streaming `headless.rs` exports so piping CLI commands (e.g., `| head`) exits cleanly with code `0`.
 - **Headless Capture Disk-Full Cleanup Safety:** Ordered `rx` channel drop before `worker.join()` on `writer.append_packet` errors in `run_headless_capture_to_file` (`offline.rs`) to guarantee clean monitor-mode restoration without deadlock.
-- **Windows `ERROR_NOT_SUPPORTED (50)` Passive Fallback & PS 5.1 Reporting:** Suppressed redundant retry/bogus switch events on Windows Error `50`, exited channel hopper cleanly with a non-fatal warning to continue passive current-channel Npcap capture (`4,420` live frames / `894.6 KB` verified on MT7612U), and added `$null = $proc.Handle` in `scripts/build_test_kit.py` (`Measure-GuiApp` and functional checks) so Windows PowerShell 5.1 captures exact exit codes (`9/9 PASS`).
+- **Windows `ERROR_NOT_SUPPORTED (50)` Passive Fallback & PS 5.1 Reporting:** Suppressed redundant retry/bogus switch events on Windows Error `50`, exited channel hopper cleanly with a non-fatal warning to continue passive current-channel Npcap capture (`4,420` live frames / `894.6 KB` verified on MT7612U), and ensured Windows PowerShell 5.1 GUI/functional test runners capture exact exit codes (`9/9 PASS`).
 - **Provenance Markdown SHB Hardware & Interface:** Rendered `pcapng_shb_hardware` adapter fallback and `pcapng_if_name` in `ProvenanceMetadata::to_markdown_block`.
 
 ### Verified vs. Pending Hardware Scope

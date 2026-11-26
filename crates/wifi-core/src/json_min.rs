@@ -407,4 +407,29 @@ mod tests {
         let deep = "[".repeat(MAX_JSON_DEPTH + 4) + &"]".repeat(MAX_JSON_DEPTH + 4);
         assert!(parse_json(&deep).is_err());
     }
+
+    #[test]
+    fn escapes_control_chars_and_rejects_malformed_json_inputs() {
+        assert_eq!(finite_f32(f32::NAN), 0.0);
+        assert_eq!(finite_f64(f64::INFINITY), 0.0);
+
+        let raw = "a\"b\\c\x08\x0c\n\r\t\x01z";
+        let esc = escape_json_string(raw);
+        let reparsed = parse_json(&format!("\"{esc}\"")).expect("escaped string parses");
+        assert_eq!(reparsed.as_str(), Some(raw));
+
+        for bad in [
+            "",
+            "{",
+            "[1,]",
+            "{\"k\":}",
+            "\"unterminated",
+            "\"\\u12\"",
+            "\"\\uZZZZ\"",
+            "tru",
+            "12 trailing",
+        ] {
+            assert!(parse_json(bad).is_err(), "expected error for {bad:?}");
+        }
+    }
 }

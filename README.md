@@ -1,5 +1,10 @@
 # RadAir
 
+[![Release & Validation](https://github.com/sarsdev-tr/RadAir/actions/workflows/release.yml/badge.svg)](https://github.com/sarsdev-tr/RadAir/actions/workflows/release.yml)
+[![Latest Release](https://img.shields.io/github/v/release/sarsdev-tr/RadAir?display_name=tag)](https://github.com/sarsdev-tr/RadAir/releases/latest)
+[![License: GPL v3+](https://img.shields.io/badge/License-GPLv3%2B-blue.svg)](LICENSE)
+[![Rust 1.94+](https://img.shields.io/badge/rust-1.94%2B-orange.svg)](Cargo.toml)
+
 RadAir is an offline IEEE 802.11 PHY airtime analyzer, RF spectrum viewer, and `0xDD` Vendor-IE inspection tool written in Rust. It measures channel occupancy, flags unexplained airtime against AP QBSS Load reports, runs deterministic What-If simulations, and ships with a desktop GUI (`radair`) and a headless CLI (`radair` / `radair-sensor`).
 
 Live Monitor Mode capture is verified on Linux for 2.4 GHz and 5 GHz (+DFS) using a MediaTek MT7612U (`mt76x2u`). 6 GHz PSC channel hopping is gated on adapter capabilities and awaits physical 6 GHz hardware testing. Offline `.pcap` / `.pcapng` analysis, headless CLI automation, and remote sensor streaming (`ssh://`, `tcp://`, `fifo://`) run on Linux, Windows, and macOS. Live capture on Windows (`wpcap.dll` + `wlanapi.dll`) and macOS (`networksetup` + `pcap_set_rfmon`) is experimental.
@@ -28,6 +33,16 @@ Live Monitor Mode capture is verified on Linux for 2.4 GHz and 5 GHz (+DFS) usin
 </details>
 
 ## Quickstart
+
+### Download Latest Release
+
+Pre-built binaries with `SHA256SUMS.txt` and GitHub SLSA build provenance attestations are published on the [**Releases**](https://github.com/sarsdev-tr/RadAir/releases/latest) page:
+
+- **Windows (`x86_64`):** `RadAir.exe` / `radair-windows-x86_64.zip`
+- **Linux (`x86_64`):** `radair_*.deb` / `radair-linux-x86_64.tar.gz` (includes GUI-free `radair-sensor`)
+- **macOS (Universal `arm64` + `x86_64`):** `RadAir-macos-universal.dmg`
+
+### Build from Source
 
 You can test the desktop UI and CLI without a wireless adapter using the built-in 3,156-frame capture:
 
@@ -145,11 +160,12 @@ radair-sensor trend /var/lib/radair-sensor --period daily --format md
 
 Confidence badges (`High`, `Medium`, `Low`) use fixed thresholds in `crates/wifi-core/src/quality.rs`. A channel or trace gets `High` when it has at least 50 frames, 80.0% dwell coverage, at most 5.0% sequence-gap loss, and at most 5.0% rate-estimated frames. `Medium` requires at least 10 frames, 35.0% coverage, at most 20.0% sequence-gap loss, and at most 20.0% rate-estimated frames. Anything below that is marked `Low`.
 
-Validation and release documentation:
+Validation, security, and release documentation:
 
+- [v0.1.2 Release Notes](docs/RELEASE_NOTES_v0.1.2.md) ([v0.1.1](docs/RELEASE_NOTES_v0.1.1.md) / [v0.1.0-beta.1](docs/RELEASE_NOTES_v0.1.0-beta.1.md))
 - [Consolidated Cross-Platform Test Report](docs/TEST_REPORT.md)
-- [v0.1.0-beta.1 Release Notes](docs/RELEASE_NOTES_v0.1.0-beta.1.md)
 - [Release Signing & Verification](docs/RELEASE_SIGNING.md)
+- [Security Policy](SECURITY.md) & [Fuzzing Harness](fuzz/README.md)
 - [Accuracy & Wireshark/What-If Validation](docs/ACCURACY.md)
 - [Supported Hardware & RPi Sensor Matrix](docs/HARDWARE_MATRIX.md)
 - [1M-Frame Performance Benchmark](docs/PERFORMANCE.md)

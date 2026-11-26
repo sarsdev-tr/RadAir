@@ -888,3 +888,107 @@ pub fn parse_ies(ie_bytes: &[u8], privacy_bit: bool) -> ParsedIeList {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handles_truncated_and_empty_ies_gracefully() {
+        assert_eq!(
+            parse_ies(&[], false).security.level,
+            Some(SecurityLevel::Open)
+        );
+        assert_eq!(
+            parse_ies(&[], true).security.level,
+            Some(SecurityLevel::Wep)
+        );
+
+        // Truncated SSID IE claiming 10 bytes when only 2 bytes exist must not panic
+        let truncated = [0x00u8, 10, b'A', b'B'];
+        let parsed = parse_ies(&truncated, false);
+        assert!(parsed.ies.is_empty());
+        assert_eq!(parsed.security.level, Some(SecurityLevel::Open));
+    }
+
+    #[test]
+    fn mbssid_inherits_tx_rsn_unless_excluded_by_non_inheritance() {
+        // Build TX RSN IE (WPA2-PSK CCMP) + Multiple BSSID (0x47) with two profiles:
+        // Profile 1 has no Non-Inheritance -> inherits WPA2Personal
+        // Profile 2 has Non-Inheritance (0xFF ext 56) listing element 0x30 (RSN) -> stays Open
+        let rsn_body = [
+            0x01, 0x00, // RSN version 1
+            0x00, 0x0F, 0xAC, 0x04, // Group CCMP
+            0x01, 0x00, 0x00, 0x0F, 0xAC, 0x04, // Pairwise CCMP
+            0x01, 0x00, 0x00, 0x0F, 0xAC, 0x02, // AKM PSK
+            0x00, 0x00, // RSN Caps
+        ];
+
+        // Sub-element 0 (Nontransmitted BSSID Profile) for index 1:
+        // 0x53 Non-transmitted BSSID Capability (Privacy=1) + SSID "Guest" + MBSSID-Idx (0x55: len=1, idx=1)
+        let sub1 = [
+            0x53, 0x02, 0x11, 0x00, // Non-transmitted BSSID Cap (ESS + Privacy)
+            0x00, 0x05, b'G', b'u', b'e', b's', b't', // SSID
+            0x55, 0x01, 0x01, // Multiple BSSID-Index = 1
+        ];
+        // Sub-element 0 for index 2 with Non-Inheritance (0xFF ext 56, 1 elem = 0x30, 0 exts)
+        let sub2 = [
+            0x53, 0x02, 0x01, 0x00, // Non-transmitted BSSID Cap (ESS, Open)
+            0x00, 0x04, b'O', b'p', b'e', b'n', // SSID
+            0x55, 0x01, 0x02, // Multiple BSSID-Index = 2
+            0xFF, 0x04, 56, 0x01, 0x30, 0x00, // Non-Inheritance excluding RSN (0x30)
+        ];
+
+        let mut mbssid_body = vec![2u8]; // MaxBSSID indicator = 2
+        mbssid_body.push(0x00);
+        mbssid_body.push(sub1.len() as u8);
+        mbssid_body.extend_from_slice(&sub1);
+        mbssid_body.push(0x00);
+        mbssid_body.push(sub2.len() as u8);
+        mbssid_body.extend_from_slice(&sub2);
+
+        let mut ies = Vec::new();
+        ies.push(0x30);
+        ies.push(rsn_body.len() as u8);
+        ies.extend_from_slice(&rsn_body);
+        ies.push(0x47);
+        ies.push(mbssid_body.len() as u8);
+        ies.extend_from_slice(&mbssid_body);
+
+        let parsed = parse_ies(&ies, true);
+        assert_eq!(parsed.security.level, Some(SecurityLevel::Wpa2Personal));
+        assert_eq!(parsed.non_transmitted_bssids.len(), 2);
+        assert_eq!(parsed.non_transmitted_bssids[0].ssid, "Guest");
+        assert_eq!(
+            parsed.non_transmitted_bssids[0].security,
+            SecurityLevel::Wpa2Personal
+        );
+        assert_eq!(parsed.non_transmitted_bssids[1].ssid, "Open");
+        assert_eq!(
+            parsed.non_transmitted_bssids[1].security,
+            SecurityLevel::Open
+        );
+    }
+
+    #[test]
+    fn derives_nontransmitted_bssid_and_parses_wpa1_ie() {
+        let ref_mac = MacAddr([0x02, 0x11, 0x22, 0x33, 0x44, 0x50]);
+        assert_eq!(
+            derive_nontransmitted_bssid(ref_mac, 2, 3),
+            MacAddr([0x02, 0x11, 0x22, 0x33, 0x44, 0x53])
+        );
+
+        let wpa1_payload = [
+            0x00, 0x50, 0xF2, 0x01, // MS WPA OUI + type 1
+            0x01, 0x00, // version 1
+            0x00, 0x50, 0xF2, 0x02, // Group TKIP
+            0x01, 0x00, 0x00, 0x50, 0xF2, 0x02, // Unicast TKIP
+            0x01, 0x00, 0x00, 0x50, 0xF2, 0x02, // AKM PSK
+        ];
+        let mut raw = vec![0xDD, wpa1_payload.len() as u8];
+        raw.extend_from_slice(&wpa1_payload);
+        let parsed = parse_ies(&raw, true);
+        assert!(parsed.security.has_wpa1);
+        assert_eq!(parsed.security.level, Some(SecurityLevel::Wpa1Tkip));
+    }
+}

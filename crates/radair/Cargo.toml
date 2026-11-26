@@ -2,8 +2,10 @@
 name = "radair"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
 default-run = "radair"
 description = "Industrial 802.11 Airtime, Treemap and Vendor-IE analysis desktop application"
 

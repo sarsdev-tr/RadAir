@@ -2,8 +2,10 @@
 name = "wifi-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Pure Rust IEEE 802.11 parser, Airtime engine, TimeBucket TreeMap and 0xDD Detective core"
 
 [dependencies]
