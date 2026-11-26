@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::AnalysisSnapshot;
 use crate::buckets::{AirtimeCounters, BUCKET_DURATION_US, PacketTimeBucket, TimeSeriesStore};
-use crate::json_min::{JsonVal, escape_json_string, parse_json};
+use crate::json_min::{JsonVal, escape_json_string, finite_f32, parse_json};
 use crate::loss::{CoverageSource, MeasurementQualitySummary};
 use crate::model::{Band, MacAddr};
 use crate::node_tree::{BssidNode, ClientNode, NodeTree, PhysicalApGroupNode};
@@ -138,6 +138,15 @@ fn apply_counter_savings(c: &mut AirtimeCounters, cfg: &WhatIfConfig) -> u64 {
         c.beacon_airtime_us = c.beacon_airtime_us.saturating_sub(beacon_saved);
         c.mgmt_airtime_us = c.mgmt_airtime_us.saturating_sub(beacon_saved);
         c.total_airtime_us = c.total_airtime_us.saturating_sub(beacon_saved);
+        let beacon_pkt_saved = c
+            .beacon_count
+            .saturating_mul(mult - 1)
+            .checked_div(mult)
+            .unwrap_or(0)
+            .max(b11_pkt_saved)
+            .min(c.packet_count);
+        c.beacon_count = c.beacon_count.saturating_sub(beacon_pkt_saved);
+        c.packet_count = c.packet_count.saturating_sub(beacon_pkt_saved);
         c.legacy_11b_beacon_airtime_us = c.legacy_11b_beacon_airtime_us.saturating_sub(b11_saved);
         c.legacy_11b_beacon_packets = c.legacy_11b_beacon_packets.saturating_sub(b11_pkt_saved);
         c.legacy_11b_mgmt_airtime_us = c.legacy_11b_mgmt_airtime_us.saturating_sub(b11_saved);
@@ -174,6 +183,24 @@ fn apply_counter_savings(c: &mut AirtimeCounters, cfg: &WhatIfConfig) -> u64 {
             c.data_airtime_us = c.data_airtime_us.saturating_sub(data_cut + extra_data);
             c.ctrl_airtime_us = c.ctrl_airtime_us.saturating_sub(extra_ctrl);
             c.total_airtime_us = c.total_airtime_us.saturating_sub(saved_11b);
+
+            if c.legacy_11b_beacon_airtime_us > 0 {
+                let beacon_11b_saved = ((c.legacy_11b_beacon_airtime_us as u128
+                    * saved_11b as u128)
+                    / total_11b as u128) as u64;
+                let beacon_11b_saved = beacon_11b_saved
+                    .min(c.legacy_11b_beacon_airtime_us)
+                    .min(c.beacon_airtime_us)
+                    .min(mgmt_cut + extra_mgmt);
+                c.legacy_11b_beacon_airtime_us = c
+                    .legacy_11b_beacon_airtime_us
+                    .saturating_sub(beacon_11b_saved);
+                c.beacon_airtime_us = c.beacon_airtime_us.saturating_sub(beacon_11b_saved);
+            }
+            c.beacon_airtime_us = c
+                .beacon_airtime_us
+                .min(c.mgmt_airtime_us)
+                .min(c.total_airtime_us);
 
             // Scale down 11b retry airtime proportionally so Step 3 never double-counts 11b savings
             if c.legacy_11b_retry_airtime_us > 0 {
@@ -228,8 +255,11 @@ fn apply_counter_savings(c: &mut AirtimeCounters, cfg: &WhatIfConfig) -> u64 {
                     .min(c.data_airtime_us);
 
                 let actual_cut = mgmt_r_cut + ctrl_r_cut + data_r_cut;
-                let count_cut = ((c.retry_count as f64) * frac).round() as u64;
+                let count_cut = (((c.retry_count as f64) * frac).round() as u64)
+                    .min(c.retry_count)
+                    .min(c.packet_count);
                 c.retry_count = c.retry_count.saturating_sub(count_cut);
+                c.packet_count = c.packet_count.saturating_sub(count_cut);
                 c.mgmt_retry_airtime_us = c.mgmt_retry_airtime_us.saturating_sub(mgmt_r_cut);
                 c.ctrl_retry_airtime_us = c.ctrl_retry_airtime_us.saturating_sub(ctrl_r_cut);
                 c.retry_airtime_us = c.retry_airtime_us.saturating_sub(actual_cut);
@@ -543,8 +573,8 @@ pub fn bootstrap_what_if_interval(
             samples.push(pct);
         }
         samples.sort_by(f32::total_cmp);
-        let p5 = samples[(BOOT_ITERS * 5) / 100];
-        let p95 = samples[(BOOT_ITERS * 95) / 100];
+        let p5 = samples[(BOOT_ITERS * 25) / 1000];
+        let p95 = samples[(BOOT_ITERS * 975) / 1000];
         (p5.min(point_reduction_pct), p95.max(point_reduction_pct))
     } else {
         (point_reduction_pct, point_reduction_pct)
@@ -642,6 +672,7 @@ impl WhatIfScenarioReport {
         let retry_json = self
             .config
             .retry_cap_pct
+            .filter(|v| v.is_finite())
             .map_or_else(|| "null".to_owned(), |v| format!("{v:.2}"));
         let _ = writeln!(out, "{{");
         let _ = writeln!(
@@ -657,9 +688,9 @@ impl WhatIfScenarioReport {
         let _ = writeln!(
             out,
             "  \"overall_reduction_pct\": {:.2},\n  \"ci_low_pct\": {:.2},\n  \"ci_high_pct\": {:.2},\n  \"confidence\": \"{}\",",
-            self.overall_reduction_pct,
-            self.ci_low_pct,
-            self.ci_high_pct,
+            finite_f32(self.overall_reduction_pct),
+            finite_f32(self.ci_low_pct),
+            finite_f32(self.ci_high_pct),
             self.confidence.label()
         );
 
@@ -673,10 +704,10 @@ impl WhatIfScenarioReport {
                 c.channel,
                 c.baseline_airtime_us,
                 c.simulated_airtime_us,
-                c.baseline_util_pct,
-                c.simulated_util_pct,
+                finite_f32(c.baseline_util_pct),
+                finite_f32(c.simulated_util_pct),
                 c.saved_airtime_us,
-                c.saved_util_pct
+                finite_f32(c.saved_util_pct)
             );
         }
         let _ = writeln!(out, "  ],");
@@ -693,10 +724,10 @@ impl WhatIfScenarioReport {
                 escape_json_string(&b.ssid),
                 b.baseline_airtime_us,
                 b.simulated_airtime_us,
-                b.baseline_util_pct,
-                b.simulated_util_pct,
+                finite_f32(b.baseline_util_pct),
+                finite_f32(b.simulated_util_pct),
                 b.saved_airtime_us,
-                b.saved_util_pct
+                finite_f32(b.saved_util_pct)
             );
         }
         let _ = writeln!(out, "  ],");
@@ -713,10 +744,10 @@ impl WhatIfScenarioReport {
                 escape_json_string(&c.client_mac),
                 c.baseline_airtime_us,
                 c.simulated_airtime_us,
-                c.baseline_util_pct,
-                c.simulated_util_pct,
+                finite_f32(c.baseline_util_pct),
+                finite_f32(c.simulated_util_pct),
                 c.saved_airtime_us,
-                c.saved_util_pct
+                finite_f32(c.saved_util_pct)
             );
         }
         let _ = writeln!(out, "  ]");
@@ -1147,10 +1178,10 @@ impl WhatIfValidationReport {
         for r in &self.rows {
             let _ = writeln!(
                 md,
-                "| {} | `{}` | {} | {:.2} | {:.2} | {:.2} | {:+.2} | {:+.2} | {:+.2} | {} |",
+                "| {} | {} | {} | {:.2} | {:.2} | {:.2} | {:+.2} | {:+.2} | {:+.2} | {} |",
                 r.entity_kind,
-                r.entity_id,
-                r.label.replace('|', "\\|"),
+                crate::provenance::md_code_span(&r.entity_id),
+                crate::provenance::sanitize_md_inline(&r.label),
                 r.before_util_pct,
                 r.predicted_after_util_pct,
                 r.after_measured_util_pct,
@@ -1197,7 +1228,9 @@ impl WhatIfValidationReport {
         let _ = writeln!(
             out,
             "  \"mean_channel_abs_error_pp\": {:.2},\n  \"ci_low_pct\": {:.2},\n  \"ci_high_pct\": {:.2},",
-            self.mean_channel_abs_error_pp, self.ci_low_pct, self.ci_high_pct
+            finite_f32(self.mean_channel_abs_error_pp),
+            finite_f32(self.ci_low_pct),
+            finite_f32(self.ci_high_pct)
         );
         let _ = writeln!(out, "  \"rows\": [");
         for (i, r) in self.rows.iter().enumerate() {
@@ -1208,13 +1241,13 @@ impl WhatIfValidationReport {
                 escape_json_string(r.entity_kind),
                 escape_json_string(&r.entity_id),
                 escape_json_string(&r.label),
-                r.before_util_pct,
-                r.predicted_after_util_pct,
-                r.after_measured_util_pct,
-                r.predicted_saving_pp,
-                r.measured_saving_pp,
-                r.error_pp,
-                r.abs_error_pp,
+                finite_f32(r.before_util_pct),
+                finite_f32(r.predicted_after_util_pct),
+                finite_f32(r.after_measured_util_pct),
+                finite_f32(r.predicted_saving_pp),
+                finite_f32(r.measured_saving_pp),
+                finite_f32(r.error_pp),
+                finite_f32(r.abs_error_pp),
                 r.confidence.label()
             );
         }

@@ -98,15 +98,10 @@ struct WlanApi {
 
 impl WlanApi {
     fn load() -> Result<Self, ActionableCaptureError> {
-        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
-        let dll_path = format!(r"{root}\System32\wlanapi.dll");
-        // SAFETY: Loads system wlanapi.dll from System32 using explicit safe search flags.
+        // SAFETY: Loads system wlanapi.dll strictly from System32 using LOAD_LIBRARY_SEARCH_SYSTEM32.
         let lib = unsafe {
-            WinLibrary::load_with_flags(
-                &dll_path,
-                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
-            )
-            .map(Library::from)
+            WinLibrary::load_with_flags("wlanapi.dll", LOAD_LIBRARY_SEARCH_SYSTEM32)
+                .map(Library::from)
         }
         .map_err(|e| ActionableCaptureError {
             what_happened: "Failed to load Windows WLAN API (wlanapi.dll).".into(),
@@ -165,8 +160,8 @@ fn decode_utf16_z(buf: &[u16; 256]) -> String {
 }
 
 pub fn npcap_dll_present() -> bool {
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
-    crate::win_helpers::npcap_dll_present_in_root(Path::new(&root))
+    let sys32 = crate::win_helpers::windows_system32_dir();
+    crate::win_helpers::npcap_dll_present_in_sys32(Path::new(&sys32))
 }
 
 /// Attempts an on-demand Windows UAC elevation prompt (`ShellExecuteW("runas")`) for current executable.
@@ -183,15 +178,9 @@ pub fn relaunch_as_administrator() -> Result<(), String> {
     ) -> isize;
 
     let exe = std::env::current_exe().map_err(|e| format!("Failed to locate RadAir.exe: {e}"))?;
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
-    let shell32_path = format!(r"{root}\System32\shell32.dll");
-    // SAFETY: Loads system shell32.dll from System32 using explicit safe search flags.
+    // SAFETY: Loads system shell32.dll strictly from System32 using LOAD_LIBRARY_SEARCH_SYSTEM32.
     let lib = unsafe {
-        WinLibrary::load_with_flags(
-            &shell32_path,
-            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
-        )
-        .map(Library::from)
+        WinLibrary::load_with_flags("shell32.dll", LOAD_LIBRARY_SEARCH_SYSTEM32).map(Library::from)
     }
     .map_err(|e| format!("Failed to load shell32.dll: {e}"))?;
     // SAFETY: `ShellExecuteW` signature matches `FnShellExecuteW` in Windows `shellapi.h`.

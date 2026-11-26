@@ -5,7 +5,6 @@
 import argparse
 import collections
 import json
-import re
 import subprocess
 import sys
 
@@ -32,11 +31,93 @@ ALLOWED_LICENSES = {
 EXPECTED_WORKSPACE_LICENSE = "GPL-3.0-or-later"
 
 
-def split_license_tokens(expr: str) -> list[str]:
-    """Splits an SPDX-like expression into atomic license identifiers."""
-    cleaned = expr.replace("(", " ").replace(")", " ").replace("/", " OR ")
-    parts = re.split(r"\s+(?:OR|AND)\s+", cleaned.strip())
-    return [p.strip() for p in parts if p.strip()]
+def _tokenize_spdx(expr: str) -> list[tuple[str, str]]:
+    """Tokenizes an SPDX license expression, keeping `<LIC> WITH <EXC>` as one identifier."""
+    spaced = expr.replace("(", " ( ").replace(")", " ) ").replace("/", " / ")
+    words = spaced.split()
+    tokens: list[tuple[str, str]] = []
+    i = 0
+    op_or_delim = {"(", ")", "/", "OR", "AND", "WITH"}
+    while i < len(words):
+        w = words[i]
+        if w == "(":
+            tokens.append(("LPAREN", "("))
+            i += 1
+        elif w == ")":
+            tokens.append(("RPAREN", ")"))
+            i += 1
+        elif w in ("OR", "/"):
+            tokens.append(("OR", "OR"))
+            i += 1
+        elif w == "AND":
+            tokens.append(("AND", "AND"))
+            i += 1
+        elif w == "WITH":
+            tokens.append(("INVALID", w))
+            i += 1
+        elif (
+            i + 2 < len(words)
+            and words[i + 1] == "WITH"
+            and words[i + 2] not in op_or_delim
+        ):
+            tokens.append(("IDENT", f"{w} WITH {words[i + 2]}"))
+            i += 3
+        else:
+            tokens.append(("IDENT", w))
+            i += 1
+    return tokens
+
+
+def evaluate_spdx_expression(expr: str, allowed: set[str] | None = None) -> bool:
+    """Evaluates boolean SPDX expressions (`OR`, `/`, `AND`, parens) against allowlist."""
+    allow = ALLOWED_LICENSES if allowed is None else allowed
+    tokens = _tokenize_spdx(expr)
+    if not tokens:
+        return False
+    pos = [0]
+
+    def parse_or() -> bool | None:
+        left = parse_and()
+        if left is None:
+            return None
+        while pos[0] < len(tokens) and tokens[pos[0]][0] == "OR":
+            pos[0] += 1
+            right = parse_and()
+            if right is None:
+                return None
+            left = left or right
+        return left
+
+    def parse_and() -> bool | None:
+        left = parse_primary()
+        if left is None:
+            return None
+        while pos[0] < len(tokens) and tokens[pos[0]][0] == "AND":
+            pos[0] += 1
+            right = parse_primary()
+            if right is None:
+                return None
+            left = left and right
+        return left
+
+    def parse_primary() -> bool | None:
+        if pos[0] >= len(tokens):
+            return None
+        kind, val = tokens[pos[0]]
+        if kind == "LPAREN":
+            pos[0] += 1
+            inner = parse_or()
+            if inner is None or pos[0] >= len(tokens) or tokens[pos[0]][0] != "RPAREN":
+                return None
+            pos[0] += 1
+            return inner
+        if kind == "IDENT":
+            pos[0] += 1
+            return val in allow
+        return None
+
+    result = parse_or()
+    return result is True and pos[0] == len(tokens)
 
 
 def main() -> int:
@@ -51,11 +132,18 @@ def main() -> int:
     args = parser.parse_args()
 
     proc = subprocess.run(
-        ["cargo", "metadata", "--format-version", "1"],
+        ["cargo", "metadata", "--format-version", "1", "--offline", "--locked"],
         capture_output=True,
         text=True,
         check=False,
     )
+    if proc.returncode != 0:
+        proc = subprocess.run(
+            ["cargo", "metadata", "--format-version", "1", "--locked"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
     if proc.returncode != 0:
         print(f"cargo metadata failed: {proc.stderr.strip()}", file=sys.stderr)
         return 1
@@ -82,10 +170,14 @@ def main() -> int:
             continue
 
         expr_counts[lic] += 1
-        tokens = split_license_tokens(lic)
-        disallowed = [tok for tok in tokens if tok not in ALLOWED_LICENSES]
-        if disallowed:
-            dep_failures.append((name, version, f"{lic} (disallowed: {disallowed})"))
+        if not evaluate_spdx_expression(lic):
+            disallowed = [
+                val
+                for kind, val in _tokenize_spdx(lic)
+                if kind in ("IDENT", "INVALID") and val not in ALLOWED_LICENSES
+            ]
+            detail = f"{lic} (disallowed: {disallowed})" if disallowed else lic
+            dep_failures.append((name, version, detail))
         if any(t in lic for t in ("OFL-1.1", "Ubuntu-font-1.0", "LGPL")):
             special_notes.append((name, version, lic))
 

@@ -38,11 +38,21 @@ pub enum RemoteSensorSpec {
 }
 
 fn is_safe_ssh_target(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 128
-        && !s.starts_with('-')
-        && s.bytes()
+    if s.is_empty()
+        || s.len() > 128
+        || s.starts_with('-')
+        || !s
+            .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'@'))
+    {
+        return false;
+    }
+    match s.split_once('@') {
+        Some((user, host)) => {
+            !user.is_empty() && !host.is_empty() && !host.starts_with('-') && !host.contains('@')
+        }
+        None => true,
+    }
 }
 
 fn is_safe_remote_iface(s: &str) -> bool {
@@ -165,8 +175,9 @@ impl RemoteSensorSpec {
             };
 
             let user_host = match user_prefix {
-                Some(u) if !u.is_empty() => format!("{u}@{host}"),
-                _ => host.to_owned(),
+                Some("") => String::new(),
+                Some(u) => format!("{u}@{host}"),
+                None => host.to_owned(),
             };
 
             let (iface, channel) = if let Some((iface_raw, ch_str)) = iface_part.split_once('@') {
@@ -270,6 +281,15 @@ impl<R: Read> Read for StopAwareReader<R> {
 ))]
 const UNIX_O_NONBLOCK: i32 = 0x0004;
 
+#[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips64")))]
+const UNIX_O_NONBLOCK: i32 = 0x0080;
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "sparc", target_arch = "sparc64")
+))]
+const UNIX_O_NONBLOCK: i32 = 0x4000;
+
 #[cfg(all(
     unix,
     not(any(
@@ -278,7 +298,16 @@ const UNIX_O_NONBLOCK: i32 = 0x0004;
         target_os = "freebsd",
         target_os = "openbsd",
         target_os = "netbsd",
-        target_os = "dragonfly"
+        target_os = "dragonfly",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            )
+        )
     ))
 ))]
 const UNIX_O_NONBLOCK: i32 = 0o4000;
@@ -378,7 +407,7 @@ pub fn stream_live_pcap_reader<R: Read>(
                 });
             }
         };
-        let mut interfaces: Vec<DataLink> = Vec::new();
+        let mut interfaces: Vec<wifi_core::PcapNgIfaceMeta> = Vec::new();
         while !stop_flag.load(Ordering::Relaxed) {
             let Some(block_res) = ng.next_block() else {
                 break;
@@ -402,11 +431,15 @@ pub fn stream_live_pcap_reader<R: Read>(
                     interfaces.clear();
                 }
                 Block::InterfaceDescription(idb) => {
-                    interfaces.push(idb.linktype);
+                    interfaces.push(wifi_core::PcapNgIfaceMeta::from_idb(&idb));
                 }
                 Block::EnhancedPacket(epb) => {
-                    let link = if interfaces.is_empty() {
-                        DataLink::IEEE802_11_RADIOTAP
+                    let iface = if interfaces.is_empty() {
+                        wifi_core::PcapNgIfaceMeta {
+                            linktype: DataLink::IEEE802_11_RADIOTAP,
+                            tsresol: None,
+                            tsoffset_s: 0,
+                        }
                     } else {
                         *interfaces.get(epb.interface_id as usize).ok_or_else(|| {
                             ActionableCaptureError {
@@ -423,8 +456,9 @@ pub fn stream_live_pcap_reader<R: Read>(
                             }
                         })?
                     };
-                    validate_radiotap_link(link)?;
-                    let ts_us = epb.timestamp.as_micros().min((u64::MAX / 2) as u128) as u64;
+                    validate_radiotap_link(iface.linktype)?;
+                    let raw_ticks = epb.timestamp.as_nanos().min(u128::from(u64::MAX)) as u64;
+                    let ts_us = iface.epb_ts_us(raw_ticks);
                     let ts_us = if ts_us > 0 { ts_us } else { fallback_now_us() };
                     total += 1;
                     if tx
@@ -440,7 +474,7 @@ pub fn stream_live_pcap_reader<R: Read>(
                 Block::SimplePacket(spb) => {
                     let link = interfaces
                         .first()
-                        .copied()
+                        .map(|m| m.linktype)
                         .unwrap_or(DataLink::IEEE802_11_RADIOTAP);
                     validate_radiotap_link(link)?;
                     total += 1;
@@ -645,14 +679,15 @@ pub fn run_remote_sensor_capture(
                 None => String::new(),
             };
             let remote_cmd = format!(
-                "iw dev {iface} set type monitor 2>/dev/null || true; ip link set {iface} up 2>/dev/null || true; {tune_cmd}exec tcpdump -i {iface} -U -s 65535 -y IEEE802_11_RADIO -w -"
+                "ip link set {iface} down 2>/dev/null || true; iw dev {iface} set type monitor 2>/dev/null || true; ip link set {iface} up 2>/dev/null || true; {tune_cmd}exec tcpdump -i {iface} -U -s 65535 -y IEEE802_11_RADIO -w -"
             );
             let mut cmd = Command::new("ssh");
             cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]);
             if let Some(p) = port {
                 cmd.args(["-p", &p.to_string()]);
             }
-            cmd.arg(&user_host)
+            cmd.arg("--")
+                .arg(&user_host)
                 .arg(&remote_cmd)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -837,7 +872,9 @@ mod tests {
     use std::net::TcpListener;
 
     use pcap_file::pcapng::blocks::enhanced_packet::EnhancedPacketBlock;
-    use pcap_file::pcapng::blocks::interface_description::InterfaceDescriptionBlock;
+    use pcap_file::pcapng::blocks::interface_description::{
+        InterfaceDescriptionBlock, InterfaceDescriptionOption,
+    };
     use pcap_file::pcapng::{PcapNgBlock, PcapNgWriter};
 
     use super::*;
@@ -870,6 +907,8 @@ mod tests {
         assert!(RemoteSensorSpec::parse("tcp://127.0.0.1:0").is_err());
         assert!(RemoteSensorSpec::parse("ssh://root@10.0.0.5/wlan0;rm -rf /").is_err());
         assert!(RemoteSensorSpec::parse("ssh://-oProxyCommand=bad/wlan0").is_err());
+        assert!(RemoteSensorSpec::parse("ssh://@10.0.0.5/wlan0").is_err());
+        assert!(RemoteSensorSpec::parse("ssh://root@-badhost/wlan0").is_err());
         assert!(RemoteSensorSpec::parse("http://example.com").is_err());
     }
 
@@ -886,7 +925,7 @@ mod tests {
             let idb = InterfaceDescriptionBlock {
                 linktype: DataLink::IEEE802_11_RADIOTAP,
                 snaplen: 65535,
-                options: vec![],
+                options: vec![InterfaceDescriptionOption::IfTsResol(9)],
             };
             w.write_block(&idb.into_block()).unwrap();
             for ts in [1_000u64, 2_000, 3_000] {
@@ -937,7 +976,7 @@ mod tests {
             let idb = InterfaceDescriptionBlock {
                 linktype: DataLink::IEEE802_11_RADIOTAP,
                 snaplen: 65535,
-                options: vec![],
+                options: vec![InterfaceDescriptionOption::IfTsResol(9)],
             };
             w.write_block(&idb.into_block()).unwrap();
             for i in 0..2u64 {

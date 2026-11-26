@@ -226,8 +226,14 @@ pub fn parse_radiotap(raw: &[u8]) -> Result<RadiotapInfo, CoreError> {
                             info.chan_flags =
                                 u16::from_le_bytes([rt_slice[pos + 2], rt_slice[pos + 3]]);
                         }
-                        4 | 7 | 8 | 9 | 14 | 15 => {
-                            // 2-byte aligned 2-byte fields (FHSS, LOCK_QUALITY, TX_ATTEN, DB_TX_ATTEN, RX_FLAGS, TX_FLAGS)
+                        4 => {
+                            // FHSS (align 1, 2B: hop set + hop pattern)
+                            if take_field(rt_slice, &mut cursor, 1, 2).is_none() {
+                                return Err(CoreError::TruncatedFrame("radiotap FHSS truncated"));
+                            }
+                        }
+                        7 | 8 | 9 | 14 | 15 => {
+                            // 2-byte aligned 2-byte fields (LOCK_QUALITY, TX_ATTEN, DB_TX_ATTEN, RX_FLAGS, TX_FLAGS)
                             if take_field(rt_slice, &mut cursor, 2, 2).is_none() {
                                 return Err(CoreError::TruncatedFrame(
                                     "radiotap 2-byte field truncated",
@@ -235,22 +241,26 @@ pub fn parse_radiotap(raw: &[u8]) -> Result<RadiotapInfo, CoreError> {
                             }
                         }
                         5 => {
-                            // DBM_ANTSIGNAL (align 1, 1B signed)
+                            // DBM_ANTSIGNAL (align 1, 1B signed) — preserve first/combined word value
                             let Some(pos) = take_field(rt_slice, &mut cursor, 1, 1) else {
                                 return Err(CoreError::TruncatedFrame(
                                     "radiotap DBM_ANTSIGNAL truncated",
                                 ));
                             };
-                            info.rssi_dbm = Some(rt_slice[pos] as i8);
+                            if info.rssi_dbm.is_none() {
+                                info.rssi_dbm = Some(rt_slice[pos] as i8);
+                            }
                         }
                         6 => {
-                            // DBM_ANTNOISE (align 1, 1B signed)
+                            // DBM_ANTNOISE (align 1, 1B signed) — preserve first/combined word value
                             let Some(pos) = take_field(rt_slice, &mut cursor, 1, 1) else {
                                 return Err(CoreError::TruncatedFrame(
                                     "radiotap DBM_ANTNOISE truncated",
                                 ));
                             };
-                            info.noise_dbm = Some(rt_slice[pos] as i8);
+                            if info.noise_dbm.is_none() {
+                                info.noise_dbm = Some(rt_slice[pos] as i8);
+                            }
                         }
                         10 | 12 | 13 | 16 | 17 => {
                             // 1-byte fields (DBM_TX_POWER, DB_ANTSIGNAL, DB_ANTNOISE, RTS_RETRIES, DATA_RETRIES)
@@ -261,13 +271,15 @@ pub fn parse_radiotap(raw: &[u8]) -> Result<RadiotapInfo, CoreError> {
                             }
                         }
                         11 => {
-                            // ANTENNA (align 1, 1B)
+                            // ANTENNA (align 1, 1B) — preserve first/combined word value
                             let Some(pos) = take_field(rt_slice, &mut cursor, 1, 1) else {
                                 return Err(CoreError::TruncatedFrame(
                                     "radiotap ANTENNA truncated",
                                 ));
                             };
-                            info.antenna = Some(rt_slice[pos]);
+                            if info.antenna.is_none() {
+                                info.antenna = Some(rt_slice[pos]);
+                            }
                         }
                         18 => {
                             // XChannel (align 4, 8B: flags u32, freq u16, chan u8, maxpower u8)

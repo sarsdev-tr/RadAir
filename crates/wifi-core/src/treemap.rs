@@ -42,7 +42,13 @@ pub fn layout_squarified<T: Clone>(
     bounds: TreemapRect,
     items: &[TreemapItem<T>],
 ) -> Vec<TreemapCell<T>> {
-    if !bounds.w.is_finite() || !bounds.h.is_finite() || bounds.w <= 0.0 || bounds.h <= 0.0 {
+    if !bounds.x.is_finite()
+        || !bounds.y.is_finite()
+        || !bounds.w.is_finite()
+        || !bounds.h.is_finite()
+        || bounds.w <= 0.0
+        || bounds.h <= 0.0
+    {
         return Vec::new();
     }
 
@@ -61,7 +67,7 @@ pub fn layout_squarified<T: Clone>(
     positive.sort_by(|a, b| b.1.total_cmp(&a.1));
 
     let total_weight: f64 = positive.iter().map(|(_, w)| *w).sum();
-    if total_weight <= 0.0 {
+    if !total_weight.is_finite() || total_weight <= 0.0 {
         return Vec::new();
     }
 
@@ -142,7 +148,7 @@ fn layout_row<T: Clone>(
                 (rem_bottom - y_cursor).max(0.0)
             } else {
                 let frac = area / row_area.max(1e-9);
-                ((frac * f64::from(rem.h)) as f32).clamp(0.0, rem_bottom - y_cursor)
+                ((frac * f64::from(rem.h)) as f32).clamp(0.0, (rem_bottom - y_cursor).max(0.0))
             };
             let item = &src_items[orig_idx];
             out.push(TreemapCell {
@@ -178,7 +184,7 @@ fn layout_row<T: Clone>(
                 (rem_right - x_cursor).max(0.0)
             } else {
                 let frac = area / row_area.max(1e-9);
-                ((frac * f64::from(rem.w)) as f32).clamp(0.0, rem_right - x_cursor)
+                ((frac * f64::from(rem.w)) as f32).clamp(0.0, (rem_right - x_cursor).max(0.0))
             };
             let item = &src_items[orig_idx];
             out.push(TreemapCell {

@@ -2,10 +2,7 @@
 //! Progressive Disclosure Level 1: 360px Right Context Inspector Drawer (hidden when nothing is selected).
 
 use egui::{Margin, RichText, Stroke, Ui};
-use wifi_core::{
-    ByteRole, DecodedIe, MacAddr, VendorIeKey, compute_unexplained_occupancy,
-    confidence_for_channel,
-};
+use wifi_core::{ByteRole, DecodedIe, MacAddr, VendorIeKey, confidence_for_channel};
 
 use crate::state::{InspectorTab, RadAirState, SelectedEntity};
 use crate::theme::ThemeTokens;
@@ -175,14 +172,8 @@ fn show_channel_inspector(ui: &mut Ui, state: &mut RadAirState, band: wifi_core:
                 "Rate-Missing",
                 &format!("{:.1}%", conf.rate_estimated_pct),
             );
-            let unexp = compute_unexplained_occupancy(
-                &state.snapshot,
-                &state.analyzer.store,
-                state.time_range_start_us,
-                state.time_range_end_us,
-                &state.analyzer.dwell_segments,
-            );
-            if let Some(u) = unexp
+            if let Some(u) = state
+                .unexplained
                 .channels
                 .iter()
                 .find(|c| c.band == band && c.channel == ch_num)

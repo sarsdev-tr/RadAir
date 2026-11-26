@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::AnalysisSnapshot;
+use crate::json_min::finite_f32;
 use crate::model::{Band, MacAddr};
 use crate::provenance::{
     MacPseudonymizer, ProvenanceMetadata, anonymize_macs_in_text, format_mac_opt,
@@ -347,8 +348,8 @@ impl TraceDiffReport {
             escape_json(after_label),
             self.before_packets,
             self.after_packets,
-            self.delta_retry_pct,
-            self.delta_mgmt_pct,
+            finite_f32(self.delta_retry_pct),
+            finite_f32(self.delta_mgmt_pct),
         );
         let _ = writeln!(out, "  \"channels\": [");
         for (i, c) in self.channels.iter().enumerate() {
@@ -358,10 +359,10 @@ impl TraceDiffReport {
                 "    {{\"channel\": {}, \"band\": \"{}\", \"before_util_pct\": {:.2}, \"after_util_pct\": {:.2}, \"delta_util_pct\": {:.2}, \"delta_retry_pct\": {:.2}}}{comma}",
                 c.channel,
                 escape_json(c.band.label()),
-                c.before_util_pct,
-                c.after_util_pct,
-                c.delta_util_pct,
-                c.delta_retry_pct,
+                finite_f32(c.before_util_pct),
+                finite_f32(c.after_util_pct),
+                finite_f32(c.delta_util_pct),
+                finite_f32(c.delta_retry_pct),
             );
         }
         let _ = writeln!(out, "  ],");

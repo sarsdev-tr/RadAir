@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use pcap_file::DataLink;
 use pcap_file::pcapng::blocks::enhanced_packet::EnhancedPacketBlock;
-use pcap_file::pcapng::blocks::interface_description::InterfaceDescriptionBlock;
+use pcap_file::pcapng::blocks::interface_description::{
+    InterfaceDescriptionBlock, InterfaceDescriptionOption,
+};
 use pcap_file::pcapng::{PcapNgBlock, PcapNgWriter};
 
 use crate::crypto_wpa::{derive_ptk, encrypt_ccmp_mpdu, hmac_sha1, pbkdf2_hmac_sha1};
@@ -573,7 +575,7 @@ pub fn generate_sample_pcapng_bytes() -> Vec<u8> {
         let if_desc = InterfaceDescriptionBlock {
             linktype: DataLink::IEEE802_11_RADIOTAP,
             snaplen: 65535,
-            options: vec![],
+            options: vec![InterfaceDescriptionOption::IfTsResol(9)],
         };
         writer
             .write_block(&if_desc.into_block())
@@ -1154,7 +1156,9 @@ pub fn generate_sample_pcapng_bytes() -> Vec<u8> {
 
 /// Writes [`generate_sample_pcapng_bytes`] atomically to `path` and returns byte length.
 pub fn write_sample_pcapng(path: &Path) -> std::io::Result<usize> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent)?;
     }
     let bytes = generate_sample_pcapng_bytes();
@@ -1176,7 +1180,7 @@ fn write_packets_to_pcapng(path: &Path, packets: &[(u64, Vec<u8>)]) -> std::io::
     let idb = InterfaceDescriptionBlock {
         linktype: DataLink::IEEE802_11_RADIOTAP,
         snaplen: 65535,
-        options: vec![],
+        options: vec![InterfaceDescriptionOption::IfTsResol(9)],
     };
     writer
         .write_block(&idb.into_block())
@@ -1613,7 +1617,7 @@ pub fn write_benchmark_pcapng(path: &Path, frame_count: usize) -> std::io::Resul
     let idb = InterfaceDescriptionBlock {
         linktype: DataLink::IEEE802_11_RADIOTAP,
         snaplen: 65535,
-        options: vec![],
+        options: vec![InterfaceDescriptionOption::IfTsResol(9)],
     };
     writer
         .write_block(&idb.into_block())

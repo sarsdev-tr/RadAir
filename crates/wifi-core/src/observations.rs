@@ -295,6 +295,7 @@ impl ObservationEngine {
         for ch in &tree.channels {
             // 4. High Management Overhead (> policy.high_mgmt_pct of channel airtime)
             if ch.counters.total_airtime_us > 10_000
+                && ch.utilization_pct >= 2.0
                 && ch.mgmt_pct_of_channel > policy.high_mgmt_pct
             {
                 out.push(Observation {
@@ -723,7 +724,9 @@ impl ObservationEngine {
                         station_mac: None,
                         ssid: Some(essid.clone()),
                         title: format!(
-                            "Mismatched security modes under ESSID '{essid}': {summary_modes}"
+                            "Mismatched security modes on '{essid}' ({}, {}): {summary_modes}",
+                            entry.bssid,
+                            entry.security.label()
                         ),
                         reason: "Different encryption modes on the same SSID cause roaming drops or indicate a potential Evil-Twin AP.".into(),
                         recommendation: "Align security profiles across all authorized APs and verify unknown BSSIDs.".into(),
@@ -750,9 +753,7 @@ impl ObservationEngine {
                 };
                 let mut seen_bssid = BTreeSet::new();
                 for entry in &entries {
-                    if !has_weak_downgrade
-                        && policy.check_authorized_bssid(&essid, entry.bssid) == Some(true)
-                    {
+                    if policy.check_authorized_bssid(&essid, entry.bssid) == Some(true) {
                         continue;
                     }
                     if !seen_bssid.insert(entry.bssid) || !flagged_evil_bssids.insert(entry.bssid) {

@@ -170,6 +170,7 @@ pub struct RadAirState {
     pub config: RadAirConfig,
     pub analyzer: CaptureAnalyzer,
     pub snapshot: AnalysisSnapshot,
+    pub unexplained: wifi_core::UnexplainedOccupancyReport,
     pub snapshot_epoch: u64,
     pub product_state: ProductState,
 
@@ -225,6 +226,7 @@ pub struct RadAirState {
     pub(crate) raw_packet_meta: VecDeque<Option<PacketFilterMeta>>,
     pub(crate) raw_buffer_bytes: usize,
     pub trace_epoch: u64,
+    pub(crate) last_auto_band_trace_epoch: u64,
     pub dropped_raw_packets: u64,
     pub spilled_raw_packets: u64,
     pub spill_file_path: Option<PathBuf>,
@@ -251,7 +253,7 @@ impl Drop for RadAirState {
         }
         self.spill_writer = None;
         if let Some(ref mut w) = self.ring_writer {
-            w.flush();
+            let _ = w.flush();
         }
         self.ring_writer = None;
         if let Some(path) = self.spill_file_path.take() {
@@ -268,10 +270,22 @@ impl Default for RadAirState {
 
 impl RadAirState {
     pub fn new() -> Self {
-        let config = RadAirConfig::load_default();
+        Self::init_with_config(RadAirConfig::load_default(), true)
+    }
+
+    /// Creates an isolated headless CLI state without reading user `config.toml` or spawning
+    /// background wireless adapter discovery threads.
+    pub fn new_headless(profile: wifi_core::RfPolicyProfile) -> Self {
+        let mut config = RadAirConfig::default();
+        config.set_rf_profile(profile);
+        Self::init_with_config(config, false)
+    }
+
+    fn init_with_config(config: RadAirConfig, discover_adapters: bool) -> Self {
         let mut analyzer = CaptureAnalyzer::new(FcsFilterMode::AcceptValidOnly);
         analyzer.policy = config.to_observation_policy();
         let snapshot = analyzer.snapshot(None, None, &FilterQuery::default());
+        let unexplained = wifi_core::UnexplainedOccupancyReport::default();
         let default_remote = config
             .saved_remote_sensors
             .first()
@@ -282,6 +296,7 @@ impl RadAirState {
             config,
             analyzer,
             snapshot,
+            unexplained,
             snapshot_epoch: 0,
             product_state: ProductState::Empty,
             adapters: Vec::new(),
@@ -334,6 +349,7 @@ impl RadAirState {
             raw_packet_meta: VecDeque::new(),
             raw_buffer_bytes: 0,
             trace_epoch: 0,
+            last_auto_band_trace_epoch: u64::MAX,
             dropped_raw_packets: 0,
             spilled_raw_packets: 0,
             spill_file_path: None,
@@ -349,7 +365,9 @@ impl RadAirState {
             worker: None,
             adapter_rx: None,
         };
-        state.refresh_adapters();
+        if discover_adapters {
+            state.refresh_adapters();
+        }
         state
     }
 
@@ -585,6 +603,45 @@ impl RadAirState {
         self.snapshot =
             self.analyzer
                 .snapshot(self.time_range_start_us, self.time_range_end_us, &query);
+        self.unexplained = wifi_core::compute_unexplained_occupancy(
+            &self.snapshot,
+            &self.analyzer.store,
+            self.time_range_start_us,
+            self.time_range_end_us,
+            &self.analyzer.effective_dwell_segments(),
+        );
+        if self.last_auto_band_trace_epoch != self.trace_epoch
+            && !self.snapshot.tree.channels.is_empty()
+        {
+            self.last_auto_band_trace_epoch = self.trace_epoch;
+            let cur_has = self
+                .snapshot
+                .tree
+                .channels
+                .iter()
+                .any(|c| c.band == self.spectrum_band);
+            if !cur_has {
+                if self
+                    .snapshot
+                    .tree
+                    .channels
+                    .iter()
+                    .any(|c| c.band == Band::Band5Ghz)
+                {
+                    self.spectrum_band = Band::Band5Ghz;
+                } else if self
+                    .snapshot
+                    .tree
+                    .channels
+                    .iter()
+                    .any(|c| c.band == Band::Band24Ghz)
+                {
+                    self.spectrum_band = Band::Band24Ghz;
+                } else if let Some(first) = self.snapshot.tree.channels.first() {
+                    self.spectrum_band = first.band;
+                }
+            }
+        }
         self.snapshot_epoch = self.snapshot_epoch.saturating_add(1);
         self.what_if_cache = None;
         self.filter_dirty = false;
@@ -687,8 +744,8 @@ impl RadAirState {
         ) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Escape),
-                i.modifiers.ctrl && i.key_pressed(egui::Key::O),
-                i.modifiers.ctrl && i.key_pressed(egui::Key::F),
+                !any_modal && i.modifiers.command && i.key_pressed(egui::Key::O),
+                !any_modal && i.modifiers.command && i.key_pressed(egui::Key::F),
                 no_any_focus && i.key_pressed(egui::Key::Space),
                 no_text_focus && i.key_pressed(egui::Key::Num1),
                 no_text_focus && i.key_pressed(egui::Key::Num2),

@@ -64,6 +64,18 @@ impl JsonVal {
     }
 }
 
+/// Sanitizes non-finite `f32` values (`NaN`/`Inf`) to `0.0` before JSON serialization.
+#[inline]
+pub fn finite_f32(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// Sanitizes non-finite `f64` values (`NaN`/`Inf`) to `0.0` before JSON serialization.
+#[inline]
+pub fn finite_f64(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
 /// Escapes a string slice for safe inclusion inside JSON double quotes.
 pub fn escape_json_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -89,6 +101,7 @@ pub fn escape_json_string(s: &str) -> String {
 /// Parses JSON input without recursion stack overflow (`MAX_JSON_DEPTH = 64`).
 pub fn parse_json(input: &str) -> Result<JsonVal, String> {
     let mut p = Parser {
+        input,
         bytes: input.as_bytes(),
         pos: 0,
     };
@@ -105,6 +118,7 @@ pub fn parse_json(input: &str) -> Result<JsonVal, String> {
 }
 
 struct Parser<'a> {
+    input: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -244,9 +258,7 @@ impl<'a> Parser<'a> {
             if b < 0x20 {
                 return Err(format!("Unescaped control byte 0x{b:02x} in JSON string"));
             }
-            let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                .map_err(|_| format!("Invalid UTF-8 in JSON string at byte {}", self.pos))?;
-            let Some(ch) = rest.chars().next() else {
+            let Some(ch) = self.input.get(self.pos..).and_then(|s| s.chars().next()) else {
                 break;
             };
             out.push(ch);
@@ -260,8 +272,21 @@ impl<'a> Parser<'a> {
         if self.peek() == Some(b'-') {
             self.pos += 1;
         }
-        while let Some(b'0'..=b'9') = self.peek() {
-            self.pos += 1;
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(format!("Leading zero in JSON number at byte {start}"));
+                }
+            }
+            Some(b'1'..=b'9') => {
+                while let Some(b'0'..=b'9') = self.peek() {
+                    self.pos += 1;
+                }
+            }
+            _ => {
+                return Err(format!("Expected digit in JSON number at byte {start}"));
+            }
         }
         if self.peek() == Some(b'.') {
             self.pos += 1;
@@ -288,10 +313,17 @@ impl<'a> Parser<'a> {
                 return Err(format!("Expected digits in exponent at byte {start}"));
             }
         }
-        let s = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| "Invalid number UTF-8".to_owned())?;
-        s.parse::<f64>()
-            .map_err(|e| format!("Invalid JSON number '{s}': {e}"))
+        let s = self
+            .input
+            .get(start..self.pos)
+            .ok_or_else(|| "Invalid number UTF-8".to_owned())?;
+        let n = s
+            .parse::<f64>()
+            .map_err(|e| format!("Invalid JSON number '{s}': {e}"))?;
+        if !n.is_finite() {
+            return Err(format!("Non-finite JSON number '{s}' at byte {start}"));
+        }
+        Ok(n)
     }
 
     fn parse_array(&mut self, depth: usize) -> Result<JsonVal, String> {

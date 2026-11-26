@@ -7,7 +7,7 @@ use egui::{
     Align2, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind,
     Ui,
 };
-use wifi_core::{Band, BssidNode, MacAddr, compute_unexplained_occupancy, evaluate_confidence};
+use wifi_core::{Band, BssidNode, MacAddr, confidence_for_channel};
 
 use crate::state::{RadAirState, SelectedEntity};
 use crate::theme::ThemeTokens;
@@ -46,6 +46,13 @@ pub fn bssid_spectral_span_mhz(band: Band, channel: u8, width_mhz: u16) -> Optio
     let primary = channel_center_freq_mhz(band, channel)?;
     let bw = f32::from(width_mhz.max(20));
     let center = match (band, width_mhz) {
+        (Band::Band24Ghz, 40) => {
+            if channel <= 7 {
+                primary + 10.0
+            } else {
+                primary - 10.0
+            }
+        }
         (Band::Band5Ghz, 40 | 80 | 160) => {
             // Align center to standard IEEE 5 GHz bonded channel blocks when possible
             let block = (width_mhz / 20) as u8;
@@ -177,23 +184,6 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         .iter()
         .filter(|b| b.meta.band == Band::Band6Ghz)
         .count();
-
-    // Auto-select a populated band when the current band has 0 BSSIDs
-    let cur_empty = match state.spectrum_band {
-        Band::Band24Ghz => count_24 == 0,
-        Band::Band5Ghz => count_5 == 0,
-        Band::Band6Ghz => count_6 == 0,
-        Band::Unknown => true,
-    };
-    if cur_empty {
-        if count_5 > 0 {
-            state.spectrum_band = Band::Band5Ghz;
-        } else if count_24 > 0 {
-            state.spectrum_band = Band::Band24Ghz;
-        } else if count_6 > 0 {
-            state.spectrum_band = Band::Band6Ghz;
-        }
-    }
 
     let band = state.spectrum_band;
 
@@ -441,13 +431,6 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         .map(|c| ((c.band, c.channel), c.utilization_pct))
         .collect();
     let overlap_rows = compute_channel_overlap_rows(&all_bssids, &channel_utils, band);
-    let unexplained = compute_unexplained_occupancy(
-        &state.snapshot,
-        &state.analyzer.store,
-        state.time_range_start_us,
-        state.time_range_end_us,
-        &state.analyzer.dwell_segments,
-    );
     if let Some(bssid) = clicked_bssid {
         state.select_entity(SelectedEntity::Bssid(bssid), false);
     }
@@ -512,13 +495,14 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             )
             .on_hover_text(help_text(MetricHelpKey::UnexplainedOccupancy));
         cols[0].add_space(2.0);
-        let unexp_rows: Vec<_> = unexplained
+        let unexp_rows: Vec<_> = state
+            .unexplained
             .channels
             .iter()
             .filter(|c| c.band == band)
             .collect();
         let display_rows = if unexp_rows.is_empty() {
-            unexplained.channels.iter().collect::<Vec<_>>()
+            state.unexplained.channels.iter().collect::<Vec<_>>()
         } else {
             unexp_rows
         };
@@ -534,12 +518,8 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                 .auto_shrink([false, false])
                 .show(&mut cols[0], |ui| {
                     for row in display_rows {
-                        let badge_info = evaluate_confidence(
-                            row.coverage_pct,
-                            row.est_loss_pct,
-                            state.snapshot.quality.rate_estimated_pct,
-                            100,
-                        );
+                        let badge_info =
+                            confidence_for_channel(&state.snapshot.quality, row.band, row.channel);
                         egui::Frame::new()
                             .fill(ThemeTokens::BG_PANEL)
                             .stroke(Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE))

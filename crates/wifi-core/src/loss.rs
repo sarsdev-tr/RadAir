@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::buckets::TimeSliceSummary;
 use crate::ieee80211::ParsedFrame;
-use crate::json_min::escape_json_string;
+use crate::json_min::{escape_json_string, finite_f32};
 use crate::model::{Band, FrameKind, MacAddr, PhyMode};
 use crate::provenance::{MacPseudonymizer, format_mac_opt};
 
@@ -97,7 +97,7 @@ impl LossAccumulator {
 /// Tracks sequence-number gaps within continuous same-channel dwell intervals and rate fallbacks.
 #[derive(Debug, Clone, Default)]
 pub struct SequenceLossTracker {
-    seq_states: BTreeMap<(MacAddr, SeqCategory), LastSeqState>,
+    seq_states: BTreeMap<(MacAddr, Option<MacAddr>, SeqCategory), LastSeqState>,
     pub overall: LossAccumulator,
     pub by_channel: BTreeMap<(Band, u8), LossAccumulator>,
     pub by_transmitter: BTreeMap<MacAddr, LossAccumulator>,
@@ -181,21 +181,22 @@ impl SequenceLossTracker {
             FrameKind::Control => return,
         };
 
-        let key = (tx, category);
+        let rx_key = if matches!(category, SeqCategory::QosTid(_)) {
+            frame
+                .receiver
+                .filter(|r| !r.is_broadcast() && !r.is_multicast())
+        } else {
+            None
+        };
+        let key = (tx, rx_key, category);
         let prev_opt = self.seq_states.get(&key).copied();
         if prev_opt.is_none() && self.seq_states.len() >= MAX_SEQ_TRACKERS {
             // Bounded state: still record rate totals, avoid unbounded growth.
             return;
         }
-        self.seq_states.insert(
-            key,
-            LastSeqState {
-                seq,
-                ch_key,
-                dwell_epoch,
-            },
-        );
 
+        let is_frag_continuation = frame.fragment_number.unwrap_or(0) > 0 && !frame.retry;
+        let mut should_update_state = true;
         let mut delta_obs = 0u64;
         let mut delta_exp = 0u64;
         let mut delta_miss = 0u64;
@@ -215,7 +216,16 @@ impl SequenceLossTracker {
                 } else {
                     let delta = (seq + 4096 - prev.seq) & 0x0FFF;
                     if delta == 0 {
+                        if is_frag_continuation {
+                            delta_obs = 1;
+                            delta_exp = 1;
+                        } else {
+                            delta_dup = 1;
+                        }
+                    } else if frame.retry && delta > (4096 - MAX_CONTIGUOUS_SEQ_GAP) {
+                        // Out-of-order Block Ack selective retry behind current highest seq: do not rewind baseline.
                         delta_dup = 1;
+                        should_update_state = false;
                     } else if delta <= MAX_CONTIGUOUS_SEQ_GAP {
                         delta_obs = 1;
                         delta_exp = u64::from(delta);
@@ -227,6 +237,16 @@ impl SequenceLossTracker {
                     }
                 }
             }
+        }
+        if should_update_state {
+            self.seq_states.insert(
+                key,
+                LastSeqState {
+                    seq,
+                    ch_key,
+                    dwell_epoch,
+                },
+            );
         }
 
         for acc in [
@@ -474,17 +494,17 @@ impl MeasurementQualitySummary {
             escape_json_string(self.coverage_source.label()),
             self.trace_duration_us,
             self.listened_us,
-            self.coverage_pct,
+            finite_f32(self.coverage_pct),
             self.total_valid_frames,
             self.parse_errors,
             self.expected_seq_frames,
             self.observed_seq_frames,
             self.est_missed_frames,
-            self.est_loss_pct,
+            finite_f32(self.est_loss_pct),
             self.duplicate_retries,
             self.discontinuities,
             self.rate_estimated_frames,
-            self.rate_estimated_pct,
+            finite_f32(self.rate_estimated_pct),
         );
         let _ = write!(out, "    \"channels\": [");
         for (i, c) in self.channels.iter().enumerate() {
@@ -495,14 +515,14 @@ impl MeasurementQualitySummary {
                 escape_json_string(c.band.label()),
                 c.channel,
                 c.listened_us,
-                c.coverage_pct,
+                finite_f32(c.coverage_pct),
                 c.total_frames,
                 c.expected_seq_frames,
                 c.observed_seq_frames,
                 c.est_missed_frames,
-                c.est_loss_pct,
+                finite_f32(c.est_loss_pct),
                 c.rate_estimated_frames,
-                c.rate_estimated_pct,
+                finite_f32(c.rate_estimated_pct),
             );
         }
         let _ = writeln!(out, "],");
@@ -521,7 +541,7 @@ impl MeasurementQualitySummary {
                 t.observed_seq_frames,
                 t.expected_seq_frames,
                 t.est_missed_frames,
-                t.est_loss_pct,
+                finite_f32(t.est_loss_pct),
             );
         }
         let _ = writeln!(out, "]");
@@ -570,6 +590,7 @@ mod tests {
             from_ds: true,
             protected: false,
             sequence_number: Some(seq),
+            fragment_number: None,
             qos_tid: tid,
             receiver: Some(MacAddr([0x11; 6])),
             transmitter: Some(tx),
@@ -620,5 +641,36 @@ mod tests {
         );
         assert_eq!(tracker.overall.est_missed_frames, 2);
         assert_eq!(tracker.overall.discontinuities, 1);
+    }
+
+    #[test]
+    fn isolates_qos_sequences_per_receiver_and_handles_out_of_order_block_ack_retries() {
+        let mut tracker = SequenceLossTracker::default();
+        let ap = MacAddr([0x02, 0xAA, 0x00, 0x00, 0x00, 0x01]);
+        let sta1 = MacAddr([0x02, 0xBB, 0x00, 0x00, 0x00, 0x11]);
+        let sta2 = MacAddr([0x02, 0xBB, 0x00, 0x00, 0x00, 0x22]);
+
+        let mut f1 = dummy_frame(1_000, Band::Band5Ghz, 36, ap, 100, Some(0));
+        f1.receiver = Some(sta1);
+        let mut f2 = dummy_frame(2_000, Band::Band5Ghz, 36, ap, 500, Some(0));
+        f2.receiver = Some(sta2);
+        let mut f3 = dummy_frame(3_000, Band::Band5Ghz, 36, ap, 102, Some(0));
+        f3.receiver = Some(sta1);
+        let mut f4 = dummy_frame(4_000, Band::Band5Ghz, 36, ap, 103, Some(0));
+        f4.receiver = Some(sta1);
+        let mut f_ba_retry = dummy_frame(5_000, Band::Band5Ghz, 36, ap, 101, Some(0));
+        f_ba_retry.receiver = Some(sta1);
+        f_ba_retry.retry = true;
+        let mut f5 = dummy_frame(6_000, Band::Band5Ghz, 36, ap, 104, Some(0));
+        f5.receiver = Some(sta1);
+
+        for f in [&f1, &f2, &f3, &f4, &f_ba_retry, &f5] {
+            tracker.observe_frame(f, Some(0));
+        }
+
+        // Only seq 101 was initially skipped before 102; sta2's seq 500 and BA retry 101 must not fabricate loss/discontinuities.
+        assert_eq!(tracker.overall.est_missed_frames, 1);
+        assert_eq!(tracker.overall.duplicate_retries, 1);
+        assert_eq!(tracker.overall.discontinuities, 0);
     }
 }

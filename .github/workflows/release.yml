@@ -52,14 +52,27 @@ jobs:
       - name: Run clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+      - name: Check GUI-free radair-sensor
+        run: cargo check --locked -p radair --no-default-features --bin radair-sensor
+
       - name: Run workspace tests
         run: cargo test --locked --workspace
+
+      - name: Build rustdoc without warnings
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --workspace --no-deps
+
+      - name: Audit SPDX licenses
+        run: python3 scripts/license_audit.py
 
   bundle:
     name: Package (${{ matrix.platform }})
     needs: validate
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.runner }}
+    env:
+      RADAIR_GIT_COMMIT: ${{ github.sha }}
     strategy:
       fail-fast: false
       matrix:
@@ -136,6 +149,8 @@ jobs:
           }
           Copy-Item dist/windows/RadAir.exe dist/windows/stage/RadAir.exe
           Copy-Item README.md dist/windows/stage/README.md
+          Copy-Item LICENSE dist/windows/stage/LICENSE
+          Copy-Item THIRD_PARTY_NOTICES.md dist/windows/stage/THIRD_PARTY_NOTICES.md
           Copy-Item start_radair.cmd dist/windows/stage/start_radair.cmd
           Copy-Item assets/sample_capture.pcapng dist/windows/stage/assets/sample_capture.pcapng
           Compress-Archive -Path dist/windows/stage/* -DestinationPath dist/windows/radair-windows-x86_64.zip -Force
@@ -159,6 +174,8 @@ jobs:
           cp target/release/radair-sensor dist/linux/bundle/radair-sensor
           cp packaging/radair-sensor.service dist/linux/bundle/radair-sensor.service
           cp README.md dist/linux/bundle/README.md
+          cp LICENSE dist/linux/bundle/LICENSE
+          cp THIRD_PARTY_NOTICES.md dist/linux/bundle/THIRD_PARTY_NOTICES.md
           cp start_radair.sh dist/linux/bundle/start_radair.sh
           chmod +x dist/linux/bundle/start_radair.sh
           cp assets/sample_capture.pcapng dist/linux/bundle/assets/sample_capture.pcapng
@@ -195,6 +212,8 @@ jobs:
           rm -rf dist/macos
           mkdir -p dist/macos/dmg
           cp -Rp "$APP_BUNDLE" dist/macos/dmg/
+          cp LICENSE dist/macos/dmg/LICENSE
+          cp THIRD_PARTY_NOTICES.md dist/macos/dmg/THIRD_PARTY_NOTICES.md
           cp assets/sample_capture.pcapng dist/macos/dmg/sample_capture.pcapng
           find dist/macos/dmg/RadAir.app -name '.DS_Store' -delete
           NOTARIZE_ENABLED=0

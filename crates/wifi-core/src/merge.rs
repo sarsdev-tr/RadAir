@@ -18,10 +18,11 @@ use pcap_file::pcapng::blocks::interface_description::{
 use pcap_file::pcapng::blocks::section_header::{SectionHeaderBlock, SectionHeaderOption};
 use pcap_file::pcapng::{Block, PcapNgBlock, PcapNgReader, PcapNgWriter};
 
+use crate::PcapNgIfaceMeta;
 use crate::ieee80211::parse_80211_frame;
-use crate::json_min::escape_json_string;
+use crate::json_min::{escape_json_string, finite_f32};
 use crate::loss::SequenceLossTracker;
-use crate::model::MacAddr;
+use crate::model::{FrameKind, MacAddr};
 use crate::provenance::ProvenanceMetadata;
 
 /// Default deduplication window when merging simultaneous capture streams from multiple adapters.
@@ -79,7 +80,7 @@ impl MergeReport {
                 a.kept_frames,
                 a.deduped_frames,
                 a.tsf_offset_us,
-                a.est_loss_pct,
+                finite_f32(a.est_loss_pct),
                 a.est_missed_frames
             );
         }
@@ -108,7 +109,7 @@ impl MergeReport {
                 a.kept_frames,
                 a.deduped_frames,
                 a.tsf_offset_us,
-                a.est_loss_pct,
+                finite_f32(a.est_loss_pct),
                 a.est_missed_frames
             );
         }
@@ -118,6 +119,8 @@ impl MergeReport {
     }
 }
 
+type MergeDedupKey = (MacAddr, u16, u8, Option<u8>, FrameKind, bool, usize);
+
 struct LoadedPacket {
     adapter_idx: usize,
     seq_in_adapter: u64,
@@ -125,7 +128,7 @@ struct LoadedPacket {
     aligned_ts_us: u64,
     data: Vec<u8>,
     bssid_tsf: Option<(MacAddr, u64)>,
-    dedup_key: Option<(MacAddr, u16, usize)>,
+    dedup_key: Option<MergeDedupKey>,
 }
 
 fn read_source_packets(
@@ -155,9 +158,17 @@ fn read_source_packets(
         let bssid_tsf = parsed
             .as_ref()
             .and_then(|f| Some((f.bssid?, f.beacon_tsf_us?)));
-        let dedup_key = parsed
-            .as_ref()
-            .and_then(|f| Some((f.transmitter?, f.sequence_number?, f.on_air_bytes)));
+        let dedup_key = parsed.as_ref().and_then(|f| {
+            Some((
+                f.transmitter?,
+                f.sequence_number?,
+                f.fragment_number.unwrap_or(0),
+                f.qos_tid,
+                f.kind,
+                f.retry,
+                f.on_air_bytes,
+            ))
+        });
         out.push(LoadedPacket {
             adapter_idx,
             seq_in_adapter,
@@ -172,25 +183,39 @@ fn read_source_packets(
     if is_pcapng {
         let mut ng = PcapNgReader::new(chained)
             .map_err(|e| format!("Invalid PCAPNG stream '{}': {e}", spec.path.display()))?;
-        let mut ifaces: Vec<DataLink> = Vec::new();
+        let mut ifaces: Vec<PcapNgIfaceMeta> = Vec::new();
         while let Some(block_res) = ng.next_block() {
             let block = block_res
                 .map_err(|e| format!("Corrupt block in '{}': {e}", spec.path.display()))?;
             match block {
                 Block::SectionHeader(_) => ifaces.clear(),
-                Block::InterfaceDescription(idb) => ifaces.push(idb.linktype),
+                Block::InterfaceDescription(idb) => ifaces.push(PcapNgIfaceMeta::from_idb(&idb)),
                 Block::EnhancedPacket(epb) => {
-                    if let Some(&link) = ifaces.get(epb.interface_id as usize)
-                        && link != DataLink::IEEE802_11_RADIOTAP
-                    {
+                    let iface = if ifaces.is_empty() {
+                        PcapNgIfaceMeta {
+                            linktype: DataLink::IEEE802_11_RADIOTAP,
+                            tsresol: None,
+                            tsoffset_s: 0,
+                        }
+                    } else {
+                        *ifaces.get(epb.interface_id as usize).ok_or_else(|| {
+                            format!(
+                                "Source '{}' references unknown interface_id {}.",
+                                spec.path.display(),
+                                epb.interface_id
+                            )
+                        })?
+                    };
+                    if iface.linktype != DataLink::IEEE802_11_RADIOTAP {
                         return Err(format!(
                             "Source '{}' interface {} is {:?}, expected IEEE802_11_RADIOTAP.",
                             spec.path.display(),
                             epb.interface_id,
-                            link
+                            iface.linktype
                         ));
                     }
-                    let ts_us = epb.timestamp.as_micros().min((u64::MAX / 2) as u128) as u64;
+                    let raw_ticks = epb.timestamp.as_nanos().min(u128::from(u64::MAX)) as u64;
+                    let ts_us = iface.epb_ts_us(raw_ticks);
                     push_raw(ts_us, epb.data.into_owned());
                 }
                 Block::SimplePacket(spb) => {
@@ -256,7 +281,9 @@ pub fn merge_pcapng_files(
     // Build beacon TSF index from reference adapter 0 -> host timestamp
     let mut ref_beacons: BTreeMap<(MacAddr, u64), u64> = BTreeMap::new();
     for pkt in &per_adapter_pkts[0] {
-        if let Some((bssid, tsf)) = pkt.bssid_tsf {
+        if let Some((bssid, tsf)) = pkt.bssid_tsf
+            && tsf > 0
+        {
             ref_beacons.entry((bssid, tsf)).or_insert(pkt.host_ts_us);
         }
     }
@@ -348,36 +375,34 @@ pub fn merge_pcapng_files(
         let idb = InterfaceDescriptionBlock {
             linktype: DataLink::IEEE802_11_RADIOTAP,
             snaplen: 65535,
-            options: vec![InterfaceDescriptionOption::IfName(Cow::Owned(
-                spec.adapter_name.clone(),
-            ))],
+            options: vec![
+                InterfaceDescriptionOption::IfName(Cow::Owned(spec.adapter_name.clone())),
+                InterfaceDescriptionOption::IfTsResol(9),
+            ],
         };
         writer
             .write_block(&idb.into_block())
             .map_err(|e| format!("Failed to write merged IDB: {e}"))?;
     }
 
-    // Recent window queue for bounded-memory cross-adapter deduplication:
-    // `(aligned_ts_us, adapter_idx, transmitter, seq_no, on_air_bytes)`.
-    let mut recent: VecDeque<(u64, usize, MacAddr, u16, usize)> = VecDeque::new();
+    // Recent window queue for bounded-memory cross-adapter deduplication.
+    let mut recent: VecDeque<(u64, usize, MergeDedupKey)> = VecDeque::new();
     let mut output_frames = 0u64;
     let mut deduped_frames = 0u64;
 
     for pkt in all_pkts {
-        while let Some(&(ts_front, _, _, _, _)) = recent.front() {
+        while let Some(&(ts_front, _, _)) = recent.front() {
             if pkt.aligned_ts_us.saturating_sub(ts_front) > dedup_window_us {
                 recent.pop_front();
             } else {
                 break;
             }
         }
-        let is_dup = if let Some((tx, seq, len)) = pkt.dedup_key {
-            recent.iter().any(|&(r_ts, r_ad, r_tx, r_seq, r_len)| {
+        let is_dup = if let Some(key) = pkt.dedup_key {
+            recent.iter().any(|&(r_ts, r_ad, r_key)| {
                 r_ad != pkt.adapter_idx
                     && pkt.aligned_ts_us.saturating_sub(r_ts) <= dedup_window_us
-                    && r_tx == tx
-                    && r_seq == seq
-                    && r_len == len
+                    && r_key == key
             })
         } else {
             false
@@ -389,8 +414,8 @@ pub fn merge_pcapng_files(
             continue;
         }
 
-        if let Some((tx, seq, len)) = pkt.dedup_key {
-            recent.push_back((pkt.aligned_ts_us, pkt.adapter_idx, tx, seq, len));
+        if let Some(key) = pkt.dedup_key {
+            recent.push_back((pkt.aligned_ts_us, pkt.adapter_idx, key));
         }
         let epb = EnhancedPacketBlock {
             interface_id: pkt.adapter_idx as u32,
@@ -458,7 +483,7 @@ mod tests {
         let idb = InterfaceDescriptionBlock {
             linktype: DataLink::IEEE802_11_RADIOTAP,
             snaplen: 65535,
-            options: vec![],
+            options: vec![InterfaceDescriptionOption::IfTsResol(9)],
         };
         w.write_block(&idb.into_block()).expect("idb");
         for (ts, d) in pkts {

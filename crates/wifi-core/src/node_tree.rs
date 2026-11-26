@@ -197,7 +197,10 @@ impl BssidMetadata {
             self.ssid = ssid.clone();
             self.is_hidden_ssid = ies.is_hidden_ssid;
         }
-        if let Some(ch) = ies.ds_channel.or(ies.ht_primary_channel)
+        if let Some(ch) = ies
+            .ds_channel
+            .or(ies.ht_primary_channel)
+            .or(ies.he_6ghz_primary_channel)
             && self.channel == 0
         {
             self.channel = ch;
@@ -240,9 +243,14 @@ impl BssidMetadata {
             if self.observed_securities.len() > 1 {
                 self.security_flap_detected = true;
             }
+            self.security = resolved_sec;
+            self.mfp_required = ies.security.mfp_required;
+        } else if self.observed_securities.is_empty() {
+            // Preserve previously confirmed security when a clipped frame drops RSN; only use
+            // best-effort fallback when no untruncated beacon/probe has been seen yet.
+            self.security = resolved_sec;
+            self.mfp_required = ies.security.mfp_required;
         }
-        self.security = resolved_sec;
-        self.mfp_required = ies.security.mfp_required;
         self.amendments = ies.amendments;
         self.latest_ies.clone_from(&ies.ies);
         self.latest_vendor_ies.clone_from(&ies.vendor_ies);

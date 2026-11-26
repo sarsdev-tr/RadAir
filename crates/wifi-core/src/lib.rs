@@ -34,6 +34,9 @@ use std::io::Cursor;
 
 use pcap_file::DataLink;
 use pcap_file::pcap::PcapReader;
+use pcap_file::pcapng::blocks::interface_description::{
+    InterfaceDescriptionBlock, InterfaceDescriptionOption,
+};
 use pcap_file::pcapng::{Block, PcapNgReader};
 
 pub use airtime::{AirtimeResult, calculate_frame_airtime};
@@ -199,6 +202,24 @@ impl CaptureAnalyzer {
         self.pending_dwell = None;
     }
 
+    /// Extracts completed dwell segments and any in-progress live dwell segment for state preservation.
+    pub fn take_dwell_state(&mut self) -> (Vec<ChannelDwellSegment>, Option<ChannelDwellSegment>) {
+        (
+            std::mem::take(&mut self.dwell_segments),
+            self.pending_dwell.take(),
+        )
+    }
+
+    /// Restores previously saved dwell segments and pending dwell segment (e.g. after FCS re-ingest).
+    pub fn restore_dwell_state(
+        &mut self,
+        segs: Vec<ChannelDwellSegment>,
+        pending: Option<ChannelDwellSegment>,
+    ) {
+        self.set_dwell_segments(segs);
+        self.pending_dwell = pending;
+    }
+
     /// Records a live channel tune/hop event into the dwell segment timeline.
     pub fn record_channel_switch(
         &mut self,
@@ -207,10 +228,10 @@ impl CaptureAnalyzer {
         width_mhz: u16,
         ok: bool,
     ) {
-        let (band, channel) = if channel_or_freq >= 5955 {
+        let (band, channel) = if channel_or_freq >= 2400 {
             let (b, c) = Band::from_freq_mhz(channel_or_freq.min(u32::from(u16::MAX)) as u16);
             (
-                if b == Band::Unknown {
+                if b == Band::Unknown && channel_or_freq >= 5925 {
                     Band::Band6Ghz
                 } else {
                     b
@@ -249,13 +270,38 @@ impl CaptureAnalyzer {
         }
     }
 
+    fn touch_catalog_lru(&mut self, bssid: MacAddr) {
+        if let Some(old_seq) = self.catalog_last_seen_seq.insert(bssid, self.ingest_seq) {
+            self.catalog_seq_index.remove(&(old_seq, bssid));
+        } else if self.catalog.len() >= MAX_TRACKED_BSSIDS
+            && let Some((_, lru_bssid)) = self.catalog_seq_index.pop_first()
+        {
+            self.catalog.remove(&lru_bssid);
+            self.catalog_last_seen_seq.remove(&lru_bssid);
+        }
+        self.catalog_seq_index.insert((self.ingest_seq, bssid));
+    }
+
     /// Computes capture-wide or slice-wide measurement coverage, sequence loss, and missing-rate metrics.
     pub fn measurement_quality(&self, slice: &TimeSliceSummary) -> MeasurementQualitySummary {
-        let mut all_dwells = self.dwell_segments.clone();
-        if let Some(mut pend) = self.pending_dwell {
-            let latest = self.store.last_ts_us.unwrap_or(pend.start_ts_us);
-            pend.end_ts_us = latest.max(pend.start_ts_us);
-            all_dwells.push(pend);
+        self.measurement_quality_for_slice(slice, false)
+    }
+
+    fn measurement_quality_for_slice(
+        &self,
+        slice: &TimeSliceSummary,
+        clip_dwell_to_slice: bool,
+    ) -> MeasurementQualitySummary {
+        let mut all_dwells = self.effective_dwell_segments();
+        if clip_dwell_to_slice && !all_dwells.is_empty() {
+            let origin = self.store.first_ts_us.unwrap_or(0);
+            let clip_start = origin.saturating_add(slice.start_us);
+            let clip_end = origin.saturating_add(slice.end_us);
+            for seg in &mut all_dwells {
+                seg.start_ts_us = seg.start_ts_us.max(clip_start);
+                seg.end_ts_us = seg.end_ts_us.min(clip_end);
+            }
+            all_dwells.retain(|s| s.end_ts_us > s.start_ts_us);
         }
         let non_empty_buckets = self
             .store
@@ -264,15 +310,7 @@ impl CaptureAnalyzer {
             .filter(|&&idx| {
                 let rel_start = idx.saturating_mul(self.store.bucket_duration_us);
                 let rel_end = (idx + 1).saturating_mul(self.store.bucket_duration_us);
-                let slice_start = self
-                    .store
-                    .first_ts_us
-                    .map_or(0, |f| slice.start_us.saturating_sub(f));
-                let slice_end = self
-                    .store
-                    .first_ts_us
-                    .map_or(u64::MAX, |f| slice.end_us.saturating_sub(f));
-                rel_end >= slice_start && rel_start <= slice_end
+                rel_start < slice.end_us && rel_end > slice.start_us
             })
             .count()
             .max(usize::from(slice.totals.packet_count > 0));
@@ -359,15 +397,7 @@ impl CaptureAnalyzer {
             self.station_tracker.observe_frame(&frame, self.ingest_seq);
             self.roaming_tracker.observe_frame(&frame, self.ingest_seq);
             if let Some(bssid) = frame.bssid {
-                if let Some(old_seq) = self.catalog_last_seen_seq.insert(bssid, self.ingest_seq) {
-                    self.catalog_seq_index.remove(&(old_seq, bssid));
-                } else if self.catalog.len() >= MAX_TRACKED_BSSIDS
-                    && let Some((_, lru_bssid)) = self.catalog_seq_index.pop_first()
-                {
-                    self.catalog.remove(&lru_bssid);
-                    self.catalog_last_seen_seq.remove(&lru_bssid);
-                }
-                self.catalog_seq_index.insert((self.ingest_seq, bssid));
+                self.touch_catalog_lru(bssid);
                 if let Some(meta) = self.catalog.get_mut(&bssid) {
                     meta.update_from_frame(&frame);
                 } else {
@@ -381,6 +411,7 @@ impl CaptureAnalyzer {
                     && let Some(ref ies) = frame.ies
                     && !ies.non_transmitted_bssids.is_empty()
                 {
+                    let adv_ch = frame.beacon_advertised_channel();
                     let ref_width = self
                         .catalog
                         .get(&bssid)
@@ -391,33 +422,43 @@ impl CaptureAnalyzer {
                         .get(&bssid)
                         .map(|m| m.max_phy)
                         .unwrap_or(frame.airtime.phy);
-                    for prof in &ies.non_transmitted_bssids {
-                        let virt_bssid = derive_nontransmitted_bssid(
-                            bssid,
-                            prof.max_bssid_indicator,
-                            prof.bssid_index,
-                        );
+                    let mbssid_profiles: Vec<_> = ies
+                        .non_transmitted_bssids
+                        .iter()
+                        .map(|prof| {
+                            (
+                                derive_nontransmitted_bssid(
+                                    bssid,
+                                    prof.max_bssid_indicator,
+                                    prof.bssid_index,
+                                ),
+                                prof.ssid.clone(),
+                                prof.is_hidden_ssid,
+                                prof.security,
+                                prof.mfp_required,
+                            )
+                        })
+                        .collect();
+                    for (virt_bssid, prof_ssid, prof_hidden, prof_sec, prof_mfp) in mbssid_profiles
+                    {
                         if virt_bssid == bssid {
                             continue;
                         }
-                        if self.catalog.len() < MAX_TRACKED_BSSIDS
-                            || self.catalog.contains_key(&virt_bssid)
-                        {
-                            let entry = self.catalog.entry(virt_bssid).or_insert_with(|| {
-                                BssidMetadata::from_bssid(virt_bssid, frame.band, frame.channel)
-                            });
-                            entry.is_nontransmitted_mbssid = true;
-                            entry.channel = frame.channel;
-                            entry.band = frame.band;
-                            entry.channel_width_mhz = entry.channel_width_mhz.max(ref_width);
-                            entry.max_phy = entry.max_phy.max(ref_phy);
-                            if !prof.is_hidden_ssid || entry.ssid == "<Unknown SSID>" {
-                                entry.ssid = prof.ssid.clone();
-                                entry.is_hidden_ssid = prof.is_hidden_ssid;
-                            }
-                            entry.security = prof.security;
-                            entry.mfp_required = prof.mfp_required;
+                        self.touch_catalog_lru(virt_bssid);
+                        let entry = self.catalog.entry(virt_bssid).or_insert_with(|| {
+                            BssidMetadata::from_bssid(virt_bssid, frame.band, adv_ch)
+                        });
+                        entry.is_nontransmitted_mbssid = true;
+                        entry.channel = adv_ch;
+                        entry.band = frame.band;
+                        entry.channel_width_mhz = entry.channel_width_mhz.max(ref_width);
+                        entry.max_phy = entry.max_phy.max(ref_phy);
+                        if !prof_hidden || entry.ssid == "<Unknown SSID>" {
+                            entry.ssid = prof_ssid;
+                            entry.is_hidden_ssid = prof_hidden;
                         }
+                        entry.security = prof_sec;
+                        entry.mfp_required = prof_mfp;
                     }
                 }
 
@@ -480,7 +521,8 @@ impl CaptureAnalyzer {
             let filtered_obs = ObservationEngine::filter_for_tree(all_observations, &filtered_tree);
             (filtered_tree, filtered_obs)
         };
-        let quality = self.measurement_quality(&slice);
+        let quality = self
+            .measurement_quality_for_slice(&slice, start_rel_us.is_some() || end_rel_us.is_some());
         AnalysisSnapshot {
             slice,
             tree,
@@ -497,6 +539,64 @@ pub fn extract_raw_packets_from_bytes(bytes: &[u8]) -> Result<Vec<(u64, Vec<u8>)
     Ok(out)
 }
 
+/// PCAPNG Interface Description Block link and timestamp resolution metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PcapNgIfaceMeta {
+    pub linktype: DataLink,
+    pub tsresol: Option<u8>,
+    pub tsoffset_s: u64,
+}
+
+impl PcapNgIfaceMeta {
+    /// Extracts linktype, `if_tsresol`, and `if_tsoffset` from an IDB block.
+    pub fn from_idb(idb: &InterfaceDescriptionBlock<'_>) -> Self {
+        let mut tsresol = None;
+        let mut tsoffset_s = 0u64;
+        for opt in &idb.options {
+            match opt {
+                InterfaceDescriptionOption::IfTsResol(r) => tsresol = Some(*r),
+                InterfaceDescriptionOption::IfTsOffset(off) => tsoffset_s = *off,
+                _ => {}
+            }
+        }
+        Self {
+            linktype: idb.linktype,
+            tsresol,
+            tsoffset_s,
+        }
+    }
+
+    /// Converts raw 64-bit EPB timestamp ticks into microseconds honoring `if_tsresol` (default `10^-6` us).
+    pub fn epb_ts_us(&self, raw_ticks: u64) -> u64 {
+        let resol = self.tsresol.unwrap_or(6);
+        let ticks_us = if (resol & 0x80) == 0 {
+            let p = resol & 0x7F;
+            if p == 6 {
+                u128::from(raw_ticks)
+            } else if p > 6 {
+                let diff = p - 6;
+                if diff > 38 {
+                    0
+                } else {
+                    u128::from(raw_ticks) / 10u128.pow(u32::from(diff))
+                }
+            } else {
+                u128::from(raw_ticks).saturating_mul(10u128.pow(u32::from(6 - p)))
+            }
+        } else {
+            let p = u32::from(resol & 0x7F);
+            if p >= 128 {
+                0
+            } else {
+                u128::from(raw_ticks).saturating_mul(1_000_000) >> p
+            }
+        };
+        ticks_us
+            .saturating_add(u128::from(self.tsoffset_s).saturating_mul(1_000_000))
+            .min((u64::MAX / 2) as u128) as u64
+    }
+}
+
 fn visit_capture_frames(
     bytes: &[u8],
     mut on_frame: impl FnMut(u64, &[u8]),
@@ -505,16 +605,23 @@ fn visit_capture_frames(
     if bytes.starts_with(&[0x0A, 0x0D, 0x0D, 0x0A]) {
         let mut reader = PcapNgReader::new(Cursor::new(bytes))
             .map_err(|e| CoreError::CaptureFormat(e.to_string()))?;
-        let mut interfaces: Vec<DataLink> = Vec::new();
+        let mut interfaces: Vec<PcapNgIfaceMeta> = Vec::new();
         let mut count = 0usize;
         while let Some(block) = reader.next_block() {
             match block.map_err(|e| CoreError::CaptureFormat(e.to_string()))? {
+                Block::SectionHeader(_) => {
+                    interfaces.clear();
+                }
                 Block::InterfaceDescription(idb) => {
-                    interfaces.push(idb.linktype);
+                    interfaces.push(PcapNgIfaceMeta::from_idb(&idb));
                 }
                 Block::EnhancedPacket(epb) => {
-                    let link = if interfaces.is_empty() {
-                        DataLink::IEEE802_11_RADIOTAP
+                    let iface = if interfaces.is_empty() {
+                        PcapNgIfaceMeta {
+                            linktype: DataLink::IEEE802_11_RADIOTAP,
+                            tsresol: None,
+                            tsoffset_s: 0,
+                        }
                     } else {
                         *interfaces.get(epb.interface_id as usize).ok_or_else(|| {
                             CoreError::CaptureFormat(format!(
@@ -523,17 +630,18 @@ fn visit_capture_frames(
                             ))
                         })?
                     };
-                    if link != DataLink::IEEE802_11_RADIOTAP {
-                        return Err(CoreError::UnsupportedDatalink(link));
+                    if iface.linktype != DataLink::IEEE802_11_RADIOTAP {
+                        return Err(CoreError::UnsupportedDatalink(iface.linktype));
                     }
-                    let ts_us = epb.timestamp.as_micros().min((u64::MAX / 2) as u128) as u64;
+                    let raw_ticks = epb.timestamp.as_nanos().min(u128::from(u64::MAX)) as u64;
+                    let ts_us = iface.epb_ts_us(raw_ticks);
                     on_frame(ts_us, &epb.data);
                     count += 1;
                 }
                 Block::SimplePacket(spb) => {
                     let link = interfaces
                         .first()
-                        .copied()
+                        .map(|m| m.linktype)
                         .unwrap_or(DataLink::IEEE802_11_RADIOTAP);
                     if link != DataLink::IEEE802_11_RADIOTAP {
                         return Err(CoreError::UnsupportedDatalink(link));
@@ -1092,6 +1200,7 @@ mod tests {
             from_ds: false,
             protected: false,
             sequence_number: Some(1),
+            fragment_number: None,
             qos_tid: None,
             receiver: None,
             transmitter: None,
@@ -1157,7 +1266,7 @@ mod tests {
         assert_eq!(mcs_table::ht_kbps(40, 32, true), 6_700);
         assert_eq!(mcs_table::eht_kbps(20, 12, 1, 800), (143_400 * 27) / 25);
         assert_eq!(mcs_table::eht_kbps(20, 13, 1, 800), (143_400 * 6) / 5);
-        assert_eq!(mcs_table::eht_kbps(80, 14, 1, 800), 18_000);
+        assert_eq!(mcs_table::eht_kbps(80, 14, 1, 800), 9_000);
         assert_eq!(mcs_table::eht_kbps(80, 15, 1, 800), 18_000);
 
         // 2. SERVICE+tail (22 bits), 3SS HT-LTF count (4), and is_cck_channel OFDM rate guard
@@ -1300,6 +1409,101 @@ mod tests {
             .ingest_capture_bytes(&buf_bad)
             .unwrap_err();
         assert!(matches!(err, CoreError::CaptureFormat(_)));
+    }
+
+    #[test]
+    fn pcapng_if_tsresol_default_us_and_ns_produce_identical_duration_and_util() {
+        use pcap_file::pcapng::blocks::enhanced_packet::EnhancedPacketBlock;
+        use pcap_file::pcapng::{PcapNgBlock, PcapNgWriter};
+        use std::borrow::Cow;
+        use std::time::Duration;
+
+        let bssid = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let mut mpdu = vec![0x80, 0x00, 0x00, 0x00];
+        mpdu.extend_from_slice(&[0xFF; 6]);
+        mpdu.extend_from_slice(&bssid);
+        mpdu.extend_from_slice(&bssid);
+        mpdu.extend_from_slice(&0x0010u16.to_le_bytes());
+        mpdu.extend_from_slice(&1_000u64.to_le_bytes());
+        mpdu.extend_from_slice(&100u16.to_le_bytes());
+        mpdu.extend_from_slice(&0x0411u16.to_le_bytes());
+        mpdu.extend_from_slice(&[0x00, 4, b'T', b'E', b'S', b'T']);
+        let frame_raw = synth_pcap::build_radiotap_frame(
+            synth_pcap::SynthRadio {
+                tsft_us: 1_000,
+                freq_mhz: 5180,
+                rssi_dbm: -48,
+                bad_fcs: false,
+                ampdu_ref: None,
+                phy: synth_pcap::SynthPhy::Legacy { rate_500kbps: 12 },
+            },
+            &mpdu,
+        );
+
+        let ts_list = [1_700_000_000_000_000u64, 1_700_000_005_000_000u64];
+
+        // Case A: Wireshark default resolution (no if_tsresol option => ticks are microseconds).
+        let mut buf_ws = Vec::new();
+        {
+            let mut w = PcapNgWriter::new(&mut buf_ws).unwrap();
+            let idb = InterfaceDescriptionBlock {
+                linktype: DataLink::IEEE802_11_RADIOTAP,
+                snaplen: 65535,
+                options: vec![],
+            };
+            w.write_block(&idb.into_block()).unwrap();
+            for &ts_us in &ts_list {
+                let epb = EnhancedPacketBlock {
+                    interface_id: 0,
+                    timestamp: Duration::from_nanos(ts_us),
+                    original_len: frame_raw.len() as u32,
+                    data: Cow::Borrowed(&frame_raw),
+                    options: vec![],
+                };
+                w.write_block(&epb.into_block()).unwrap();
+            }
+        }
+
+        // Case B: Explicit IfTsResol(9) nanosecond resolution (pcap-file Duration::from_micros).
+        let mut buf_ns = Vec::new();
+        {
+            let mut w = PcapNgWriter::new(&mut buf_ns).unwrap();
+            let idb = InterfaceDescriptionBlock {
+                linktype: DataLink::IEEE802_11_RADIOTAP,
+                snaplen: 65535,
+                options: vec![InterfaceDescriptionOption::IfTsResol(9)],
+            };
+            w.write_block(&idb.into_block()).unwrap();
+            for &ts_us in &ts_list {
+                let epb = EnhancedPacketBlock {
+                    interface_id: 0,
+                    timestamp: Duration::from_micros(ts_us),
+                    original_len: frame_raw.len() as u32,
+                    data: Cow::Borrowed(&frame_raw),
+                    options: vec![],
+                };
+                w.write_block(&epb.into_block()).unwrap();
+            }
+        }
+
+        let mut az_ws = CaptureAnalyzer::default();
+        assert_eq!(az_ws.ingest_capture_bytes(&buf_ws).unwrap(), 2);
+        let snap_ws = az_ws.snapshot(None, None, &FilterQuery::default());
+
+        let mut az_ns = CaptureAnalyzer::default();
+        assert_eq!(az_ns.ingest_capture_bytes(&buf_ns).unwrap(), 2);
+        let snap_ns = az_ns.snapshot(None, None, &FilterQuery::default());
+
+        assert_eq!(snap_ws.quality.trace_duration_us, 6_000_000);
+        assert_eq!(
+            snap_ws.quality.trace_duration_us,
+            snap_ns.quality.trace_duration_us
+        );
+        assert!(
+            (snap_ws.tree.channels[0].utilization_pct - snap_ns.tree.channels[0].utilization_pct)
+                .abs()
+                < 1e-6
+        );
     }
 
     #[test]

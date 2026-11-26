@@ -584,11 +584,13 @@ pub fn parse_whatif_args(args: &[String]) -> Result<WhatIfCliArgs, String> {
             "--retry-cap" => {
                 i += 1;
                 let v = args.get(i).ok_or("--retry-cap requires percentage")?;
-                retry_cap_pct = Some(
-                    v.parse::<f32>()
-                        .map_err(|_| format!("Invalid --retry-cap '{v}'"))?
-                        .clamp(1.0, 99.0),
-                );
+                let parsed = v
+                    .parse::<f32>()
+                    .map_err(|_| format!("Invalid --retry-cap '{v}'"))?;
+                if !parsed.is_finite() {
+                    return Err(format!("Invalid --retry-cap '{v}'"));
+                }
+                retry_cap_pct = Some(parsed.clamp(1.0, 99.0));
             }
             "--beacon-mult" => {
                 i += 1;
@@ -774,16 +776,19 @@ fn load_state_sync(
     psk: Option<&str>,
     filter: Option<&str>,
 ) -> Result<RadAirState, String> {
-    let mut state = RadAirState::new();
-    let mut obs_policy = wifi_core::ObservationPolicy::from_profile(policy);
-    obs_policy.authorized_aps = state.config.authorized_aps.clone();
-    state.analyzer.policy = obs_policy;
+    let mut state = RadAirState::new_headless(policy);
 
     if source == "--sample" {
         state.load_sample_capture();
         if let Some(p) = psk {
+            if p.trim().is_empty() {
+                return Err("Invalid or empty --psk specification".into());
+            }
             state.wpa_psk_input = p.to_owned();
             state.apply_wpa_psk();
+            if let Some(err) = state.wpa_modal_error.clone() {
+                return Err(err);
+            }
         }
         if let Some(f) = filter {
             state.filter_text = f.to_owned();
@@ -792,8 +797,10 @@ fn load_state_sync(
         return Ok(state);
     }
 
-    if let Some(p) = psk {
-        state.stage_wpa_keyring_from_str(p);
+    if let Some(p) = psk
+        && state.stage_wpa_keyring_from_str(p) == 0
+    {
+        return Err("Invalid or empty --psk specification".into());
     }
     let query = filter.map(FilterQuery::parse).unwrap_or_default();
     let keep_raw = query
@@ -986,47 +993,51 @@ fn frame_matches_filter(
     let subtype_lower = frame.subtype.label().to_ascii_lowercase();
     let phy_lower = frame.airtime.phy.short_label().to_ascii_lowercase();
 
-    query.eval_with(|pred| match pred {
-        FilterPredicate::Channel(ch) => frame.channel == *ch,
-        FilterPredicate::Band(b) => frame.band == *b,
-        FilterPredicate::ChannelWidthMhz(w) => frame.airtime.bw_mhz == *w,
-        FilterPredicate::PhyContains(q) => phy_lower.contains(q),
-        FilterPredicate::FrameKindMatch(k) => frame.kind == *k,
-        FilterPredicate::SubtypeContains(q) => subtype_lower.contains(q),
-        FilterPredicate::StationContains(q) => sta_lower.contains(q),
-        FilterPredicate::BssidContains(q) => bssid_lower.contains(q),
-        FilterPredicate::SsidContains(q) => ssid_lower.contains(q),
-        FilterPredicate::VendorContains(q) => {
-            meta_opt.is_some_and(|m| m.vendor_short.to_ascii_lowercase().contains(q))
-        }
-        FilterPredicate::SecurityContains(q) => {
-            meta_opt.is_some_and(|m| m.security.label().to_ascii_lowercase().contains(q))
-        }
-        FilterPredicate::MinRssiDbm(min) => frame.rssi_dbm.is_some_and(|r| r >= *min),
-        FilterPredicate::MaxRssiDbm(max) => frame.rssi_dbm.is_some_and(|r| r <= *max),
-        FilterPredicate::HasIeTag(tag) => frame
-            .ies
-            .as_ref()
-            .is_some_and(|ies| ies.ies.iter().any(|d| d.tag_id == *tag)),
-        FilterPredicate::HasVendorOui(oui) => frame.ies.as_ref().is_some_and(|ies| {
-            ies.ies
-                .iter()
-                .any(|d| d.tag_id == 0xDD && d.raw_payload.get(0..3) == Some(&oui[..]))
-        }),
-        FilterPredicate::DecryptedOnly => {
-            frame.protected && analyzer.wpa_decryptor.try_decrypt_frame(raw).is_some()
-        }
-        FilterPredicate::FreeText(q) => {
-            ssid_lower.contains(q)
-                || bssid_lower.contains(q)
-                || sta_lower.contains(q)
-                || meta_opt.is_some_and(|m| m.vendor_short.to_ascii_lowercase().contains(q))
-        }
-        FilterPredicate::MinRetryPct(_)
-        | FilterPredicate::MinAirtimePct(_)
-        | FilterPredicate::HasWarning
-        | FilterPredicate::HasWids => true,
-    })
+    query
+        .eval_kleene(|pred| match pred {
+            FilterPredicate::Channel(ch) => Some(frame.channel == *ch),
+            FilterPredicate::Band(b) => Some(frame.band == *b),
+            FilterPredicate::ChannelWidthMhz(w) => Some(frame.airtime.bw_mhz == *w),
+            FilterPredicate::PhyContains(q) => Some(phy_lower.contains(q)),
+            FilterPredicate::FrameKindMatch(k) => Some(frame.kind == *k),
+            FilterPredicate::SubtypeContains(q) => Some(subtype_lower.contains(q)),
+            FilterPredicate::StationContains(q) => Some(sta_lower.contains(q)),
+            FilterPredicate::BssidContains(q) => Some(bssid_lower.contains(q)),
+            FilterPredicate::SsidContains(q) => Some(ssid_lower.contains(q)),
+            FilterPredicate::VendorContains(q) => {
+                Some(meta_opt.is_some_and(|m| m.vendor_short.to_ascii_lowercase().contains(q)))
+            }
+            FilterPredicate::SecurityContains(q) => {
+                Some(meta_opt.is_some_and(|m| m.security.label().to_ascii_lowercase().contains(q)))
+            }
+            FilterPredicate::MinRssiDbm(min) => Some(frame.rssi_dbm.is_some_and(|r| r >= *min)),
+            FilterPredicate::MaxRssiDbm(max) => Some(frame.rssi_dbm.is_some_and(|r| r <= *max)),
+            FilterPredicate::HasIeTag(tag) => Some(
+                frame
+                    .ies
+                    .as_ref()
+                    .is_some_and(|ies| ies.ies.iter().any(|d| d.tag_id == *tag)),
+            ),
+            FilterPredicate::HasVendorOui(oui) => Some(frame.ies.as_ref().is_some_and(|ies| {
+                ies.ies
+                    .iter()
+                    .any(|d| d.tag_id == 0xDD && d.raw_payload.get(0..3) == Some(&oui[..]))
+            })),
+            FilterPredicate::DecryptedOnly => {
+                Some(frame.protected && analyzer.wpa_decryptor.try_decrypt_frame(raw).is_some())
+            }
+            FilterPredicate::FreeText(q) => Some(
+                ssid_lower.contains(q)
+                    || bssid_lower.contains(q)
+                    || sta_lower.contains(q)
+                    || meta_opt.is_some_and(|m| m.vendor_short.to_ascii_lowercase().contains(q)),
+            ),
+            FilterPredicate::MinRetryPct(_)
+            | FilterPredicate::MinAirtimePct(_)
+            | FilterPredicate::HasWarning
+            | FilterPredicate::HasWids => None,
+        })
+        .unwrap_or(true)
 }
 
 /// Streams per-frame metrics directly to `writer` in O(1) memory with 1-based `frame_no`.
@@ -1035,8 +1046,10 @@ pub fn execute_frames_to_writer<W: Write>(
     writer: &mut W,
 ) -> Result<u64, String> {
     let mut analyzer = if let Some(ref psk) = args.psk {
-        let mut st = RadAirState::new();
-        st.stage_wpa_keyring_from_str(psk);
+        let mut st = RadAirState::new_headless(RfPolicyProfile::Default);
+        if st.stage_wpa_keyring_from_str(psk) == 0 {
+            return Err("Invalid or empty --psk specification".into());
+        }
         std::mem::take(&mut st.analyzer)
     } else {
         CaptureAnalyzer::new(FcsFilterMode::AcceptValidOnly)
@@ -1225,13 +1238,28 @@ pub fn execute_timeline(args: &TimelineCliArgs) -> Result<String, String> {
         include_csv_comments: !args.no_header_comments,
     };
     let prov = state.build_provenance(&opts);
-    let report = compute_unexplained_occupancy(
+    let mut report = compute_unexplained_occupancy(
         &state.snapshot,
         &state.analyzer.store,
         state.time_range_start_us,
         state.time_range_end_us,
-        &state.analyzer.dwell_segments,
+        &state.analyzer.effective_dwell_segments(),
     );
+    if args.filter.is_some() {
+        let allowed_ch: std::collections::BTreeSet<(wifi_core::Band, u8)> = state
+            .snapshot
+            .tree
+            .channels
+            .iter()
+            .map(|c| (c.band, c.channel))
+            .collect();
+        report
+            .timeline_points
+            .retain(|p| allowed_ch.contains(&(p.band, p.channel)));
+        report
+            .channels
+            .retain(|c| allowed_ch.contains(&(c.band, c.channel)));
+    }
     let mut buf = Vec::new();
     if args.jsonl {
         report
@@ -1266,13 +1294,28 @@ pub fn execute_unexplained(args: &UnexplainedCliArgs) -> Result<String, String> 
         include_csv_comments: !args.no_header_comments,
     };
     let prov = state.build_provenance(&opts);
-    let report = compute_unexplained_occupancy(
+    let mut report = compute_unexplained_occupancy(
         &state.snapshot,
         &state.analyzer.store,
         state.time_range_start_us,
         state.time_range_end_us,
-        &state.analyzer.dwell_segments,
+        &state.analyzer.effective_dwell_segments(),
     );
+    if args.filter.is_some() {
+        let allowed_ch: std::collections::BTreeSet<(wifi_core::Band, u8)> = state
+            .snapshot
+            .tree
+            .channels
+            .iter()
+            .map(|c| (c.band, c.channel))
+            .collect();
+        report
+            .timeline_points
+            .retain(|p| allowed_ch.contains(&(p.band, p.channel)));
+        report
+            .channels
+            .retain(|c| allowed_ch.contains(&(c.band, c.channel)));
+    }
     let out_str = match args.format {
         HeadlessFormat::Json | HeadlessFormat::Jsonl => report.to_json(Some(&prov)),
         HeadlessFormat::Markdown | HeadlessFormat::PrescriptionMd => {

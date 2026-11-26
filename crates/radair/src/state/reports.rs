@@ -9,6 +9,7 @@ use wifi_core::{
     MacPseudonymizer, ProvenanceMetadata, VendorIeTimelineRecord, WhatIfScenarioReport,
     anonymize_macs_in_text, build_prescription_report, compute_unexplained_occupancy,
     confidence_for_channel, confidence_for_trace, format_mac_opt,
+    provenance::{md_code_span, sanitize_md_inline},
 };
 
 use super::{ProductState, RadAirState, SourceKind};
@@ -355,7 +356,7 @@ impl RadAirState {
             &self.analyzer.store,
             self.time_range_start_us,
             self.time_range_end_us,
-            &self.analyzer.dwell_segments,
+            &self.analyzer.effective_dwell_segments(),
         );
         let prescriptions = build_prescription_report(
             &self.snapshot,
@@ -574,7 +575,7 @@ impl RadAirState {
             &self.analyzer.store,
             self.time_range_start_us,
             self.time_range_end_us,
-            &self.analyzer.dwell_segments,
+            &self.analyzer.effective_dwell_segments(),
         );
         let prescriptions = build_prescription_report(
             &self.snapshot,
@@ -798,7 +799,7 @@ impl RadAirState {
             &self.analyzer.store,
             self.time_range_start_us,
             self.time_range_end_us,
-            &self.analyzer.dwell_segments,
+            &self.analyzer.effective_dwell_segments(),
         );
         let prescriptions = build_prescription_report(
             &self.snapshot,
@@ -949,7 +950,7 @@ impl RadAirState {
             &self.analyzer.store,
             self.time_range_start_us,
             self.time_range_end_us,
-            &self.analyzer.dwell_segments,
+            &self.analyzer.effective_dwell_segments(),
         );
 
         let mut csv = if opts.include_csv_comments {
@@ -1044,7 +1045,7 @@ impl RadAirState {
                 .collect();
             let _ = writeln!(
                 csv,
-                "STATION_IE_CLUSTER,{},{},,,,,{},{}",
+                "STATION_IE_CLUSTER,{},{},,,MACs:{},,,{}",
                 escape_csv_cell(&cl.fingerprint),
                 escape_csv_cell(&cl.shared_probed_ssids.join("; ")),
                 cl.macs.len(),
@@ -1125,43 +1126,5 @@ pub(crate) fn escape_csv_cell(s: &str) -> String {
 }
 
 pub(crate) fn escape_md_cell(s: &str) -> String {
-    sanitize_md_inline(s).replace('|', "\\|")
-}
-
-fn md_code_span(s: &str) -> String {
-    let cleaned = s.replace("\r\n", " ").replace(['\r', '\n'], " ");
-    let mut max_run = 0usize;
-    let mut cur_run = 0usize;
-    for ch in cleaned.chars() {
-        if ch == '`' {
-            cur_run += 1;
-            max_run = max_run.max(cur_run);
-        } else {
-            cur_run = 0;
-        }
-    }
-    let fence = "`".repeat(max_run + 1);
-    if cleaned.starts_with('`') || cleaned.ends_with('`') {
-        format!("{fence} {cleaned} {fence}")
-    } else {
-        format!("{fence}{cleaned}{fence}")
-    }
-}
-
-fn sanitize_md_inline(s: &str) -> String {
-    let normalized = s.replace("\r\n", " ");
-    let mut out = String::with_capacity(normalized.len());
-    for ch in normalized.chars() {
-        match ch {
-            '\r' | '\n' => out.push(' '),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '\\' | '[' | ']' | '`' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            other => out.push(other),
-        }
-    }
-    out
+    sanitize_md_inline(s)
 }

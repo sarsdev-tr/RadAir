@@ -44,7 +44,8 @@ pub enum FilterExpr {
 }
 
 impl FilterExpr {
-    fn eval_with<F>(&self, eval_pred: &mut F) -> bool
+    /// Evaluates the boolean AST with two-valued logic.
+    pub fn eval_with<F>(&self, eval_pred: &mut F) -> bool
     where
         F: FnMut(&FilterPredicate) -> bool,
     {
@@ -53,6 +54,39 @@ impl FilterExpr {
             Self::Not(inner) => !inner.eval_with(eval_pred),
             Self::And(items) => items.iter().all(|item| item.eval_with(eval_pred)),
             Self::Or(items) => items.iter().any(|item| item.eval_with(eval_pred)),
+        }
+    }
+
+    /// Evaluates the boolean AST under Strong Kleene 3-valued logic (`None` = not applicable at this layer).
+    pub fn eval_kleene<F>(&self, eval_pred: &mut F) -> Option<bool>
+    where
+        F: FnMut(&FilterPredicate) -> Option<bool>,
+    {
+        match self {
+            Self::Atom(pred) => eval_pred(pred),
+            Self::Not(inner) => inner.eval_kleene(eval_pred).map(|b| !b),
+            Self::And(items) => {
+                let mut all_true = true;
+                for item in items {
+                    match item.eval_kleene(eval_pred) {
+                        Some(false) => return Some(false),
+                        Some(true) => {}
+                        None => all_true = false,
+                    }
+                }
+                if all_true { Some(true) } else { None }
+            }
+            Self::Or(items) => {
+                let mut all_false = true;
+                for item in items {
+                    match item.eval_kleene(eval_pred) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => all_false = false,
+                    }
+                }
+                if all_false { Some(false) } else { None }
+            }
         }
     }
 }
@@ -122,6 +156,18 @@ fn tokenize_dsl(input: &str) -> Vec<DslToken> {
             continue;
         }
         if ch == '"' || ch == '\'' {
+            if !cur_quoted && !cur.is_empty() {
+                if cur == "!" || cur == "-" {
+                    cur.clear();
+                    tokens.push(DslToken::Bang);
+                } else if let Some(rest) = cur.strip_prefix('!').or_else(|| cur.strip_prefix('-'))
+                    && !rest.is_empty()
+                    && !rest.starts_with(|c: char| c.is_ascii_digit())
+                {
+                    cur = rest.to_owned();
+                    tokens.push(DslToken::Bang);
+                }
+            }
             quote = Some(ch);
             cur_quoted = true;
             continue;
@@ -573,6 +619,17 @@ impl FilterQuery {
         }
     }
 
+    /// Evaluates the boolean AST under Strong Kleene 3-valued logic (`None` = inapplicable at this layer).
+    pub fn eval_kleene<F>(&self, mut eval_pred: F) -> Option<bool>
+    where
+        F: FnMut(&FilterPredicate) -> Option<bool>,
+    {
+        match &self.expr {
+            Some(expr) => expr.eval_kleene(&mut eval_pred),
+            None => Some(true),
+        }
+    }
+
     pub fn has_packet_level_predicates(&self) -> bool {
         self.predicates.iter().any(|p| {
             matches!(
@@ -597,38 +654,41 @@ impl FilterQuery {
         let phy_lower = ctx.max_phy.short_label().to_ascii_lowercase();
         let sec_lower = ctx.security.label().to_ascii_lowercase();
 
-        self.eval_with(|pred| match pred {
+        self.eval_kleene(|pred| match pred {
             FilterPredicate::FreeText(q) => {
-                ssid_lower.contains(q) || bssid_lower.contains(q) || vendor_lower.contains(q)
+                Some(ssid_lower.contains(q) || bssid_lower.contains(q) || vendor_lower.contains(q))
             }
-            FilterPredicate::SsidContains(q) => ssid_lower.contains(q),
-            FilterPredicate::BssidContains(q) => bssid_lower.contains(q),
-            FilterPredicate::StationContains(_) => true,
-            FilterPredicate::VendorContains(q) => vendor_lower.contains(q),
-            FilterPredicate::Channel(ch) => ctx.channel == *ch,
-            FilterPredicate::Band(b) => ctx.band == *b,
-            FilterPredicate::ChannelWidthMhz(bw) => ctx.channel_width_mhz == *bw,
-            FilterPredicate::PhyContains(q) => phy_lower.contains(q),
-            FilterPredicate::SecurityContains(q) => {
-                if q == "weak" {
-                    ctx.security.is_weak()
-                } else {
-                    sec_lower.contains(q)
-                }
+            FilterPredicate::SsidContains(q) => Some(ssid_lower.contains(q)),
+            FilterPredicate::BssidContains(q) => Some(bssid_lower.contains(q)),
+            FilterPredicate::VendorContains(q) => Some(vendor_lower.contains(q)),
+            FilterPredicate::Channel(ch) => Some(ctx.channel == *ch),
+            FilterPredicate::Band(b) => Some(ctx.band == *b),
+            FilterPredicate::ChannelWidthMhz(bw) => Some(ctx.channel_width_mhz == *bw),
+            FilterPredicate::PhyContains(q) => Some(phy_lower.contains(q)),
+            FilterPredicate::SecurityContains(q) => Some(if q == "weak" {
+                ctx.security.is_weak()
+            } else {
+                sec_lower.contains(q)
+            }),
+            FilterPredicate::MinRssiDbm(min_dbm) => {
+                Some(ctx.avg_rssi_dbm.is_some_and(|r| r >= *min_dbm))
             }
-            FilterPredicate::MinRssiDbm(min_dbm) => ctx.avg_rssi_dbm.is_some_and(|r| r >= *min_dbm),
-            FilterPredicate::MaxRssiDbm(max_dbm) => ctx.avg_rssi_dbm.is_some_and(|r| r <= *max_dbm),
-            FilterPredicate::MinRetryPct(pct) => ctx.retry_pct > *pct,
-            FilterPredicate::MinAirtimePct(pct) => ctx.airtime_pct > *pct,
-            FilterPredicate::HasIeTag(tag) => ctx.ie_tags.contains(tag),
-            FilterPredicate::HasVendorOui(oui) => ctx.vendor_ouis.contains(oui),
-            FilterPredicate::HasWarning => ctx.has_warnings,
-            FilterPredicate::HasWids => ctx.has_wids,
-            // Packet-only predicates do not prune BSSIDs from the tree unless negated explicitly
-            FilterPredicate::FrameKindMatch(_)
+            FilterPredicate::MaxRssiDbm(max_dbm) => {
+                Some(ctx.avg_rssi_dbm.is_some_and(|r| r <= *max_dbm))
+            }
+            FilterPredicate::MinRetryPct(pct) => Some(ctx.retry_pct > *pct),
+            FilterPredicate::MinAirtimePct(pct) => Some(ctx.airtime_pct > *pct),
+            FilterPredicate::HasIeTag(tag) => Some(ctx.ie_tags.contains(tag)),
+            FilterPredicate::HasVendorOui(oui) => Some(ctx.vendor_ouis.contains(oui)),
+            FilterPredicate::HasWarning => Some(ctx.has_warnings),
+            FilterPredicate::HasWids => Some(ctx.has_wids),
+            // Packet-only predicates evaluate to Unknown (None) at the BSSID layer so `!type:ctrl` doesn't prune BSSIDs
+            FilterPredicate::StationContains(_)
+            | FilterPredicate::FrameKindMatch(_)
             | FilterPredicate::SubtypeContains(_)
-            | FilterPredicate::DecryptedOnly => true,
+            | FilterPredicate::DecryptedOnly => None,
         })
+        .unwrap_or(true)
     }
 }
 
@@ -665,6 +725,10 @@ mod tests {
                 .matches_bssid(&ctx)
         );
         assert!(!FilterQuery::parse("!ssid:\"Guest WiFi\"").matches_bssid(&ctx));
+        assert!(!FilterQuery::parse("-ssid:\"Guest WiFi\"").matches_bssid(&ctx));
+        assert!(FilterQuery::parse("!type:ctrl").matches_bssid(&ctx));
+        assert!(FilterQuery::parse("!(band:2.4 OR type:ctrl)").matches_bssid(&ctx));
+        assert!(!FilterQuery::parse("!(band:5 OR type:ctrl)").matches_bssid(&ctx));
         assert!(FilterQuery::parse("-band:2.4 band:5").matches_bssid(&ctx));
         assert!(FilterQuery::parse("band:6 OR ch:36").matches_bssid(&ctx));
         assert!(FilterQuery::parse("band:6 || ch:36").matches_bssid(&ctx));

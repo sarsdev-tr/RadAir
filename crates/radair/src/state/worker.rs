@@ -172,7 +172,7 @@ impl RadAirState {
         self.spill_failed = false;
         self.spill_writer = None;
         if let Some(mut w) = self.ring_writer.take() {
-            w.flush();
+            let _ = w.flush();
         }
         self.ring_recorded_packets = 0;
         self.ring_record_failed = false;
@@ -221,10 +221,10 @@ impl RadAirState {
 
     fn flush_capture_writers(&mut self) {
         if let Some(ref mut w) = self.spill_writer {
-            w.flush();
+            let _ = w.flush();
         }
         if let Some(ref mut w) = self.ring_writer {
-            w.flush();
+            let _ = w.flush();
         }
     }
 
@@ -234,7 +234,9 @@ impl RadAirState {
         }
         self.fcs_mode = mode;
         let packets = std::mem::take(&mut self.raw_packets);
+        let (dwells, pending_dwell) = self.analyzer.take_dwell_state();
         self.reinit_analyzer_preserving_psk(mode);
+        self.analyzer.restore_dwell_state(dwells, pending_dwell);
         self.raw_packet_meta.clear();
         self.raw_packet_meta.reserve(packets.len());
         for (ts_us, data) in &packets {
@@ -881,7 +883,13 @@ impl RadAirState {
             && self.ring_last_flush.elapsed() >= std::time::Duration::from_secs(2)
             && let Some(ref mut ring) = self.ring_writer
         {
-            ring.flush();
+            if let Err(err) = ring.flush() {
+                self.ring_record_failed = true;
+                self.status_notice = Some(format!(
+                    "Ring recorder disabled after flush error: {}",
+                    err.what_happened
+                ));
+            }
             self.ring_last_flush = Instant::now();
         }
 
@@ -910,7 +918,10 @@ impl RadAirState {
             self.rebuild_snapshot();
         }
 
-        if self.worker.is_some() || self.diff_in_progress {
+        let has_backlog = self.worker.as_ref().is_some_and(|w| !w.rx.is_empty());
+        if has_backlog {
+            ctx.request_repaint();
+        } else if self.worker.is_some() || self.diff_in_progress {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
     }

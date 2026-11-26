@@ -115,7 +115,7 @@ pub fn read_file_packets(
             can_fallback_to_offline: true,
             requires_elevation: false,
         })?;
-        let mut interfaces: Vec<DataLink> = Vec::new();
+        let mut interfaces: Vec<wifi_core::PcapNgIfaceMeta> = Vec::new();
         while let Some(block_res) = ng.next_block() {
             let block = block_res.map_err(|e| ActionableCaptureError {
                 what_happened: "Error while reading PCAPNG block.".into(),
@@ -130,11 +130,15 @@ pub fn read_file_packets(
                     interfaces.clear();
                 }
                 Block::InterfaceDescription(idb) => {
-                    interfaces.push(idb.linktype);
+                    interfaces.push(wifi_core::PcapNgIfaceMeta::from_idb(&idb));
                 }
                 Block::EnhancedPacket(epb) => {
-                    let link = if interfaces.is_empty() {
-                        DataLink::IEEE802_11_RADIOTAP
+                    let iface = if interfaces.is_empty() {
+                        wifi_core::PcapNgIfaceMeta {
+                            linktype: DataLink::IEEE802_11_RADIOTAP,
+                            tsresol: None,
+                            tsoffset_s: 0,
+                        }
                     } else {
                         *interfaces
                             .get(epb.interface_id as usize)
@@ -153,8 +157,9 @@ pub fn read_file_packets(
         requires_elevation: false,
                             })?
                     };
-                    ensure_radiotap(link, path)?;
-                    let ts_us = epb.timestamp.as_micros().min((u64::MAX / 2) as u128) as u64;
+                    ensure_radiotap(iface.linktype, path)?;
+                    let raw_ticks = epb.timestamp.as_nanos().min(u128::from(u64::MAX)) as u64;
+                    let ts_us = iface.epb_ts_us(raw_ticks);
                     if !on_packet(ts_us, bounded_packet_vec(epb.data.as_ref())) {
                         return Ok((packet_count, started.elapsed().as_millis() as u64));
                     }
@@ -170,7 +175,7 @@ pub fn read_file_packets(
                 Block::SimplePacket(spb) => {
                     let link = interfaces
                         .first()
-                        .copied()
+                        .map(|m| m.linktype)
                         .unwrap_or(DataLink::IEEE802_11_RADIOTAP);
                     ensure_radiotap(link, path)?;
                     if !on_packet(0, bounded_packet_vec(spb.data.as_ref())) {
@@ -495,6 +500,7 @@ fn make_radiotap_idb(meta: &PcapNgWriteMetadata) -> InterfaceDescriptionBlock<'s
             desc.clone(),
         )));
     }
+    options.push(InterfaceDescriptionOption::IfTsResol(9));
     InterfaceDescriptionBlock {
         linktype: DataLink::IEEE802_11_RADIOTAP,
         snaplen: 65535,
@@ -516,6 +522,7 @@ pub fn export_packet_slices_to_pcapng_with_meta<'a>(
     packets: impl IntoIterator<Item = (u64, &'a [u8])>,
     meta: &PcapNgWriteMetadata,
 ) -> Result<usize, ActionableCaptureError> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -528,15 +535,14 @@ pub fn export_packet_slices_to_pcapng_with_meta<'a>(
     })?;
 
     let mut writer =
-        PcapNgWriter::with_section_header(file, make_section_header(meta)).map_err(|e| {
-            ActionableCaptureError {
+        PcapNgWriter::with_section_header(BufWriter::new(file), make_section_header(meta))
+            .map_err(|e| ActionableCaptureError {
                 what_happened: "Failed to initialize PCAPNG writer.".into(),
                 why_it_happened: e.to_string(),
                 what_to_do_next: "Check available disk space and try again.".into(),
                 can_fallback_to_offline: false,
                 requires_elevation: false,
-            }
-        })?;
+            })?;
 
     let idb = make_radiotap_idb(meta);
     writer
@@ -569,6 +575,16 @@ pub fn export_packet_slices_to_pcapng_with_meta<'a>(
             })?;
         written += 1;
     }
+    writer
+        .get_mut()
+        .flush()
+        .map_err(|e| ActionableCaptureError {
+            what_happened: "Failed to flush exported PCAPNG file.".into(),
+            why_it_happened: e.to_string(),
+            what_to_do_next: "Check available disk space.".into(),
+            can_fallback_to_offline: false,
+            requires_elevation: false,
+        })?;
     Ok(written)
 }
 
@@ -681,9 +697,18 @@ impl PcapNgSpillWriter {
             })
     }
 
-    pub fn flush(&mut self) {
+    pub fn flush(&mut self) -> Result<(), ActionableCaptureError> {
         use std::io::Write;
-        let _ = self.writer.get_mut().flush();
+        self.writer
+            .get_mut()
+            .flush()
+            .map_err(|e| ActionableCaptureError {
+                what_happened: "Failed to flush PCAPNG capture file.".into(),
+                why_it_happened: e.to_string(),
+                what_to_do_next: "Check available disk space.".into(),
+                can_fallback_to_offline: true,
+                requires_elevation: false,
+            })
     }
 }
 
@@ -720,7 +745,7 @@ impl PcapNgRingWriter {
 
     fn rotate(&mut self) -> Result<(), ActionableCaptureError> {
         if let Some(ref mut w) = self.active {
-            w.flush();
+            w.flush()?;
         }
         self.active = None;
         self.seq = self.seq.saturating_add(1);
@@ -753,10 +778,11 @@ impl PcapNgRingWriter {
         Ok(())
     }
 
-    pub fn flush(&mut self) {
+    pub fn flush(&mut self) -> Result<(), ActionableCaptureError> {
         if let Some(ref mut w) = self.active {
-            w.flush();
+            w.flush()?;
         }
+        Ok(())
     }
 
     pub fn retained_files(&self) -> Vec<std::path::PathBuf> {
@@ -812,7 +838,13 @@ pub fn write_dwell_csv(
             });
         }
     }
-    let _ = w.flush();
+    w.flush().map_err(|e| ActionableCaptureError {
+        what_happened: "Failed flushing dwell log CSV.".into(),
+        why_it_happened: e.to_string(),
+        what_to_do_next: "Check available disk space.".into(),
+        can_fallback_to_offline: false,
+        requires_elevation: false,
+    })?;
     Ok(())
 }
 
@@ -892,6 +924,13 @@ fn resolve_headless_adapter_pair(
     (trimmed.to_owned(), trimmed.to_owned())
 }
 
+fn system_now_us() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0)
+}
+
 /// Captures live 802.11 Radiotap frames headlessly on `iface` for `duration`, saving `<out_path>`
 /// and its paired `<out_path>.dwell.csv` sidecar.
 pub fn run_headless_capture_to_file(
@@ -908,6 +947,7 @@ pub fn run_headless_capture_to_file(
     let meta = build_write_metadata(Some(&guid_owned));
     let mut writer = PcapNgSpillWriter::create_output_with_meta(out_path, &meta)?;
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let sig_guard = crate::live::install_signal_stop_watcher(&stop_flag);
     let stop_worker = Arc::clone(&stop_flag);
     let (tx, rx) = crossbeam_channel::bounded::<CaptureEvent>(4_096);
 
@@ -964,10 +1004,16 @@ pub fn run_headless_capture_to_file(
     stop_flag.store(true, Ordering::Relaxed);
     drop(rx);
     let _ = worker.join();
-    writer.flush();
+    if let Some(h) = sig_guard {
+        let _ = h.join();
+    }
+    if let Err(e) = writer.flush() {
+        write_err.get_or_insert(e);
+    }
 
-    if last_pkt_ts > 0 {
-        analyzer.finish_pending_dwell(last_pkt_ts);
+    let end_ts = system_now_us().max(last_pkt_ts);
+    if end_ts > 0 {
+        analyzer.finish_pending_dwell(end_ts);
     }
     let dwells = analyzer.effective_dwell_segments();
     if !dwells.is_empty() {
@@ -982,6 +1028,88 @@ pub fn run_headless_capture_to_file(
         return Err(err);
     }
     Ok((written, dwells.len()))
+}
+
+/// Captures live 802.11 Radiotap frames directly into an in-memory [`CaptureAnalyzer`]
+/// without writing temporary files to disk.
+pub fn run_headless_capture_to_analyzer(
+    iface: &str,
+    plan: crate::LiveChannelPlan,
+    duration: Duration,
+    fcs_mode: wifi_core::FcsFilterMode,
+) -> Result<CaptureAnalyzer, ActionableCaptureError> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let adapters = crate::enumerate_wireless_adapters();
+    let (guid_owned, dev_owned) = resolve_headless_adapter_pair(iface, &adapters);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let sig_guard = crate::live::install_signal_stop_watcher(&stop_flag);
+    let stop_worker = Arc::clone(&stop_flag);
+    let (tx, rx) = crossbeam_channel::bounded::<CaptureEvent>(4_096);
+
+    let worker = std::thread::spawn(move || {
+        crate::live::run_live_capture_loop_with_channel(
+            &guid_owned,
+            &dev_owned,
+            plan,
+            &stop_worker,
+            &tx,
+        );
+    });
+
+    let deadline = Instant::now() + duration.max(Duration::from_millis(200));
+    let mut analyzer = CaptureAnalyzer::new(fcs_mode);
+    let mut written = 0u64;
+    let mut last_pkt_ts = 0u64;
+    let mut capture_err: Option<ActionableCaptureError> = None;
+
+    loop {
+        if Instant::now() >= deadline {
+            stop_flag.store(true, Ordering::Relaxed);
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(CaptureEvent::Packet { ts_us, data }) => {
+                last_pkt_ts = last_pkt_ts.max(ts_us);
+                let _ = analyzer.ingest_radiotap_packet(&data, ts_us);
+                written += 1;
+            }
+            Ok(CaptureEvent::ChannelSwitch {
+                ts_us,
+                channel,
+                width_mhz,
+                ok,
+            }) => {
+                analyzer.record_channel_switch(ts_us, channel, width_mhz, ok);
+            }
+            Ok(CaptureEvent::Completed { .. }) => break,
+            Ok(CaptureEvent::Error(e)) => {
+                capture_err = Some(e);
+                break;
+            }
+            Ok(CaptureEvent::Progress(_)) => {}
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    stop_flag.store(true, Ordering::Relaxed);
+    drop(rx);
+    let _ = worker.join();
+    if let Some(h) = sig_guard {
+        let _ = h.join();
+    }
+
+    let end_ts = system_now_us().max(last_pkt_ts);
+    if end_ts > 0 {
+        analyzer.finish_pending_dwell(end_ts);
+    }
+    if let Some(err) = capture_err
+        && written == 0
+    {
+        return Err(err);
+    }
+    Ok(analyzer)
 }
 
 #[cfg(test)]
@@ -1066,7 +1194,7 @@ mod tests {
             ring.append_packet(i * 1_000, &rt_frame)
                 .expect("ring append");
         }
-        ring.flush();
+        ring.flush().expect("ring flush");
 
         let files = ring.retained_files();
         assert_eq!(files.len(), 2, "must retain at most max_files=2");

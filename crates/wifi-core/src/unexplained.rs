@@ -6,8 +6,8 @@ use std::fmt::Write as _;
 use std::io::Write;
 
 use crate::AnalysisSnapshot;
-use crate::buckets::{BUCKET_DURATION_US, TimeSeriesStore};
-use crate::json_min::escape_json_string;
+use crate::buckets::TimeSeriesStore;
+use crate::json_min::{escape_json_string, finite_f32};
 use crate::loss::ChannelDwellSegment;
 use crate::model::Band;
 use crate::provenance::{ProvenanceMetadata, escape_csv_cell};
@@ -116,12 +116,14 @@ pub fn compute_unexplained_occupancy(
     end_rel_us: Option<u64>,
     dwell_segments: &[ChannelDwellSegment],
 ) -> UnexplainedOccupancyReport {
-    let bucket_dur = store.bucket_duration_us.max(BUCKET_DURATION_US);
+    let bucket_dur = store.bucket_duration_us.max(100_000);
     let origin = store.first_ts_us.unwrap_or(0);
     let buckets = store.buckets_in_range(start_rel_us, end_rel_us);
+    let is_sliced = start_rel_us.is_some() || end_rel_us.is_some();
 
     let mut timeline_points = Vec::new();
     let mut qbss_all_by_ch: BTreeMap<(Band, u8), Vec<f32>> = BTreeMap::new();
+    let mut slice_listened_by_ch: BTreeMap<(Band, u8), u64> = BTreeMap::new();
 
     for bucket in buckets {
         let sec_start_ts = origin.saturating_add(bucket.bucket_index.saturating_mul(bucket_dur));
@@ -150,9 +152,12 @@ pub fn compute_unexplained_occupancy(
             if listened_us == 0 && counters.total_airtime_us == 0 {
                 continue;
             }
-            let denom = listened_us.max(1);
-            let computed_util_pct =
-                ((counters.total_airtime_us as f64 / denom as f64) * 100.0).min(100.0) as f32;
+            *slice_listened_by_ch.entry((band, channel)).or_insert(0) += listened_us;
+            let computed_util_pct = if listened_us == 0 {
+                0.0
+            } else {
+                ((counters.total_airtime_us as f64 / listened_us as f64) * 100.0).min(100.0) as f32
+            };
             let qbss_median = qbss_vals.and_then(|v| median_f32(v));
             let qbss_max = qbss_vals.and_then(|v| {
                 v.iter()
@@ -188,14 +193,16 @@ pub fn compute_unexplained_occupancy(
         }
     }
 
-    // Fallback: if time-bucket QBSS values were empty but BSSID metadata captured QBSS Load, include them.
-    for ch in &snap.tree.channels {
-        let entry = qbss_all_by_ch.entry((ch.band, ch.channel)).or_default();
-        if entry.is_empty() {
-            for ap in &ch.physical_aps {
-                for b in &ap.bssids {
-                    if let Some(u) = b.meta.qbss_util_pct {
-                        entry.push(u);
+    // Fallback: if full-trace time-bucket QBSS values were empty but BSSID metadata captured QBSS Load, include them.
+    if !is_sliced {
+        for ch in &snap.tree.channels {
+            let entry = qbss_all_by_ch.entry((ch.band, ch.channel)).or_default();
+            if entry.is_empty() {
+                for ap in &ch.physical_aps {
+                    for b in &ap.bssids {
+                        if let Some(u) = b.meta.qbss_util_pct {
+                            entry.push(u);
+                        }
                     }
                 }
             }
@@ -218,10 +225,18 @@ pub fn compute_unexplained_occupancy(
             .unwrap_or(qbss_med);
 
         let ch_q = snap.quality.channel_quality(ch.band, ch.channel);
-        let listened_us = ch_q
-            .filter(|_| !dwell_segments.is_empty() && ch_q.is_some_and(|q| q.listened_us > 0))
-            .map_or(ch.active_window_us, |q| q.listened_us)
-            .max(1);
+        let listened_us = if is_sliced && !dwell_segments.is_empty() {
+            slice_listened_by_ch
+                .get(&(ch.band, ch.channel))
+                .copied()
+                .filter(|&v| v > 0)
+                .unwrap_or(ch.active_window_us)
+                .max(1)
+        } else {
+            ch_q.filter(|_| !dwell_segments.is_empty() && ch_q.is_some_and(|q| q.listened_us > 0))
+                .map_or(ch.active_window_us, |q| q.listened_us)
+                .max(1)
+        };
         let computed_util_pct =
             ((ch.counters.total_airtime_us as f64 / listened_us as f64) * 100.0).min(100.0) as f32;
         let signed_gap_pct = qbss_med - computed_util_pct;
@@ -295,7 +310,10 @@ impl UnexplainedOccupancyReport {
     /// Streams per-second channel timeline (`radair timeline --format jsonl`).
     pub fn write_timeline_jsonl<W: Write>(&self, w: &mut W) -> std::io::Result<()> {
         for pt in &self.timeline_points {
-            let opt_f = |v: Option<f32>| v.map_or_else(|| "null".to_owned(), |x| format!("{x:.2}"));
+            let opt_f = |v: Option<f32>| {
+                v.filter(|x| x.is_finite())
+                    .map_or_else(|| "null".to_owned(), |x| format!("{x:.2}"))
+            };
             writeln!(
                 w,
                 "{{\"sec_idx\":{},\"start_ts_us\":{},\"band\":\"{}\",\"channel\":{},\"listened_us\":{},\"airtime_us\":{},\"computed_util_pct\":{:.2},\"qbss_median_util_pct\":{},\"qbss_max_util_pct\":{},\"unexplained_pct\":{},\"frames\":{},\"retry_pct\":{:.2}}}",
@@ -305,12 +323,12 @@ impl UnexplainedOccupancyReport {
                 pt.channel,
                 pt.listened_us,
                 pt.airtime_us,
-                pt.computed_util_pct,
+                finite_f32(pt.computed_util_pct),
                 opt_f(pt.qbss_median_util_pct),
                 opt_f(pt.qbss_max_util_pct),
                 opt_f(pt.unexplained_pct),
                 pt.frames,
-                pt.retry_pct
+                finite_f32(pt.retry_pct)
             )?;
         }
         Ok(())
@@ -393,13 +411,13 @@ impl UnexplainedOccupancyReport {
                 c.channel,
                 c.qbss_samples,
                 c.listened_us,
-                c.computed_util_pct,
-                c.qbss_median_util_pct,
-                c.qbss_max_util_pct,
-                c.unexplained_pct,
-                c.signed_gap_pct,
-                c.coverage_pct,
-                c.est_loss_pct,
+                finite_f32(c.computed_util_pct),
+                finite_f32(c.qbss_median_util_pct),
+                finite_f32(c.qbss_max_util_pct),
+                finite_f32(c.unexplained_pct),
+                finite_f32(c.signed_gap_pct),
+                finite_f32(c.coverage_pct),
+                finite_f32(c.est_loss_pct),
                 c.confidence.label(),
                 escape_json_string(c.diagnostic_note)
             );

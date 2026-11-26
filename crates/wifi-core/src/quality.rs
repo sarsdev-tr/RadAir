@@ -28,9 +28,9 @@ pub const MED_CONF_MIN_FRAMES: u64 = 10;
 /// Standardized measurement trust classification displayed across GUI badges and CLI exports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ConfidenceLevel {
-    High,
-    Medium,
     Low,
+    Medium,
+    High,
 }
 
 impl ConfidenceLevel {

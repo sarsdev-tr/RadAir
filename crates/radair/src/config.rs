@@ -112,12 +112,19 @@ impl RadAirConfig {
             .unwrap_or_default()
     }
 
-    /// Saves config to `path`, creating parent directories as needed via atomic temp-write/rename.
+    /// Saves config to `path`, creating parent directories as needed via atomic temp-write/rename
+    /// with restrictive `0700`/`0600` Unix permissions to protect saved credentials.
     pub fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
+            let existed = parent.exists();
             std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            if !existed {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
         let body = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
@@ -127,7 +134,24 @@ impl RadAirConfig {
             .unwrap_or("config.toml");
         let tmp_name = format!(".{fname}.tmp.{}", std::process::id());
         let tmp_path = path.with_file_name(tmp_name);
-        std::fs::write(&tmp_path, body)?;
+        {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
+            file.write_all(body.as_bytes())?;
+            file.flush()?;
+        }
         if let Err(err) = std::fs::rename(&tmp_path, path) {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(err);
@@ -232,5 +256,24 @@ mod tests {
         assert_eq!(fallback.rf_profile(), RfPolicyProfile::Default);
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_save_sets_restrictive_unix_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("radair_cfg_perm_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let nested = dir.join("radair");
+        let file = nested.join("config.toml");
+        let cfg = RadAirConfig::default();
+        cfg.save_to_path(&file).expect("save config");
+
+        let dir_mode = std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

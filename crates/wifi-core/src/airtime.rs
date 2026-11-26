@@ -156,7 +156,15 @@ pub fn calculate_frame_airtime(
         let preamble_us = if is_ampdu_subframe {
             0
         } else {
-            36 + 4 * u64::from(vht.nss)
+            // IEEE 802.11ac Table 21-13: N_VHT-LTF for N_STS 1..=8 is [1, 2, 4, 4, 6, 6, 8, 8].
+            let vht_ltfs = match vht.nss.max(1) {
+                1 => 1u64,
+                2 => 2,
+                3 | 4 => 4,
+                5 | 6 => 6,
+                _ => 8,
+            };
+            36 + 4 * vht_ltfs
         };
         let gi_ns = if vht.short_gi { 400 } else { 800 };
         let sym_ns = 3_200 + u64::from(gi_ns);

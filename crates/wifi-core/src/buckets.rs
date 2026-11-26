@@ -324,12 +324,20 @@ impl TimeSeriesStore {
         start_rel_us: Option<u64>,
         end_rel_us: Option<u64>,
     ) -> Vec<&PacketTimeBucket> {
+        if let (Some(s), Some(e)) = (start_rel_us, end_rel_us)
+            && s > e
+        {
+            return Vec::new();
+        }
         let Some(&last_idx) = self.buckets.keys().next_back() else {
             return Vec::new();
         };
         let bucket_dur = self.bucket_duration_us.max(100_000);
         let lo_idx = start_rel_us.map_or(0, |s| s / bucket_dur);
         let hi_idx = end_rel_us.map_or(last_idx, |e| e / bucket_dur);
+        if lo_idx > hi_idx {
+            return Vec::new();
+        }
         self.buckets
             .range(lo_idx..=hi_idx)
             .map(|(_, b)| b)

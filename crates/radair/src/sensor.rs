@@ -15,11 +15,13 @@ use wifi_core::merge::{DEFAULT_MERGE_DEDUP_WINDOW_US, MergeSourceSpec, merge_pca
 use wifi_core::provenance::{ProvenanceMetadata, escape_csv_cell};
 use wifi_core::synth_pcap::{
     generate_sample_pcapng_bytes, write_benchmark_pcapng, write_multi_phy_accuracy_pcapng,
-    write_vendor_ie_fp_pair, write_what_if_validation_pair,
+    write_sample_pcapng, write_vendor_ie_fp_pair, write_what_if_validation_pair,
 };
 use wifi_core::{
     CaptureAnalyzer, FcsFilterMode, FilterQuery, ObservationPolicy, confidence_for_channel,
-    confidence_for_trace, escape_json_string, json_min::JsonVal, json_min::parse_json, synth_pcap,
+    confidence_for_trace, escape_json_string,
+    json_min::{JsonVal, finite_f32, finite_f64, parse_json},
+    synth_pcap,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +86,7 @@ pub struct MergeCliArgs {
 pub struct BenchGenCliArgs {
     pub frames: usize,
     pub out_path: Option<PathBuf>,
+    pub sample_out: Option<PathBuf>,
     pub multi_phy_out: Option<PathBuf>,
     pub vendor_ie_pair: Option<(PathBuf, PathBuf)>,
     pub whatif_pair: Option<(PathBuf, PathBuf)>,
@@ -274,9 +277,9 @@ fn append_sensor_summary_jsonl(
             "{{\"band\":\"{}\",\"channel\":{},\"utilization_pct\":{:.2},\"frames\":{},\"retry_pct\":{:.2},\"confidence\":\"{}\"}}{comma}",
             escape_json_string(ch.band.label()),
             ch.channel,
-            ch.utilization_pct,
+            finite_f32(ch.utilization_pct),
             ch.counters.packet_count,
-            ch.counters.retry_pct(),
+            finite_f32(ch.counters.retry_pct()),
             ch_conf.label
         );
     }
@@ -290,11 +293,11 @@ fn append_sensor_summary_jsonl(
         snap.tree.total_packets,
         b_ch,
         escape_json_string(b_band),
-        b_util,
-        snap.tree.overall_retry_pct,
-        snap.tree.overall_mgmt_pct,
-        snap.quality.coverage_pct,
-        snap.quality.est_loss_pct,
+        finite_f32(b_util),
+        finite_f32(snap.tree.overall_retry_pct),
+        finite_f32(snap.tree.overall_mgmt_pct),
+        finite_f32(snap.quality.coverage_pct),
+        finite_f32(snap.quality.est_loss_pct),
         trace_conf.label,
         ch_arr,
     )
@@ -344,42 +347,24 @@ pub fn execute_sensor(args: &SensorCliArgs) -> Result<String, String> {
         ));
     }
 
-    let tmp_base = std::env::temp_dir().join(format!("radair_sensor_win_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&tmp_base);
     let mut idx = 0u64;
     while args.max_intervals.is_none_or(|max| idx < max) {
         let win_start = current_unix_s(args.deterministic);
-        let cap_path = tmp_base.join("window.pcapng");
-        offline::run_headless_capture_to_file(
+        let analyzer = offline::run_headless_capture_to_analyzer(
             &args.iface,
             args.plan,
             Duration::from_secs(args.interval_s),
-            &cap_path,
+            FcsFilterMode::AcceptValidOnly,
         )
         .map_err(|e| format!("{}: {}", e.what_happened, e.why_it_happened))?;
-
-        let mut analyzer = CaptureAnalyzer::new(FcsFilterMode::AcceptValidOnly);
-        offline::read_file_packets(
-            &cap_path,
-            |ts_us, data| {
-                let _ = analyzer.ingest_radiotap_packet(&data, ts_us);
-                true
-            },
-            |_| {},
-        )
-        .map_err(|e| format!("{}: {}", e.what_happened, e.why_it_happened))?;
-        let dwell_path = offline::dwell_sidecar_path(&cap_path);
-        if let Ok(segs) = offline::read_dwell_csv(&dwell_path) {
-            analyzer.set_dwell_segments(segs);
-        }
-        let _ = std::fs::remove_file(&cap_path);
-        let _ = std::fs::remove_file(&dwell_path);
 
         let _ = append_sensor_summary_jsonl(&args.out_dir, win_start, args.interval_s, &analyzer)?;
         windows_written += 1;
         idx += 1;
+        if wifi_capture::live::signal_stop_requested() {
+            break;
+        }
     }
-    let _ = std::fs::remove_dir_all(&tmp_base);
     Ok(format!(
         "Sensor completed {windows_written} interval(s) in {}.\n",
         args.out_dir.display()
@@ -572,12 +557,12 @@ pub fn execute_trend(args: &TrendCliArgs) -> Result<String, String> {
                     escape_json_string(period_key),
                     b.windows,
                     b.total_packets,
-                    b.sum_busy / n,
-                    b.min_busy,
-                    b.max_busy,
-                    b.sum_retry / n,
-                    b.sum_cov / n,
-                    b.sum_loss / n,
+                    finite_f64(b.sum_busy / n),
+                    finite_f64(b.min_busy),
+                    finite_f64(b.max_busy),
+                    finite_f64(b.sum_retry / n),
+                    finite_f64(b.sum_cov / n),
+                    finite_f64(b.sum_loss / n),
                 ));
             }
             format!(
@@ -840,6 +825,7 @@ pub fn execute_merge(args: &MergeCliArgs) -> Result<String, String> {
 pub fn parse_bench_gen_args(args: &[String]) -> Result<BenchGenCliArgs, String> {
     let mut frames = 1_000_000usize;
     let mut out_path = None;
+    let mut sample_out = None;
     let mut multi_phy_out = None;
     let mut vendor_ie_pair = None;
     let mut whatif_pair = None;
@@ -857,6 +843,12 @@ pub fn parse_bench_gen_args(args: &[String]) -> Result<BenchGenCliArgs, String> 
             "--out" | "-o" => {
                 i += 1;
                 out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires path")?));
+            }
+            "--sample-out" => {
+                i += 1;
+                sample_out = Some(PathBuf::from(
+                    args.get(i).ok_or("--sample-out requires path")?,
+                ));
             }
             "--multi-phy-out" => {
                 i += 1;
@@ -890,12 +882,13 @@ pub fn parse_bench_gen_args(args: &[String]) -> Result<BenchGenCliArgs, String> 
     }
 
     if out_path.is_none()
+        && sample_out.is_none()
         && multi_phy_out.is_none()
         && vendor_ie_pair.is_none()
         && whatif_pair.is_none()
     {
         return Err(
-            "Provide --out PATH (and --frames N), --multi-phy-out PATH, --vendor-ie-pair STATIC MUTATING, or --whatif-pair BEFORE AFTER."
+            "Provide --out PATH (and --frames N), --sample-out PATH, --multi-phy-out PATH, --vendor-ie-pair STATIC MUTATING, or --whatif-pair BEFORE AFTER."
                 .into(),
         );
     }
@@ -903,6 +896,7 @@ pub fn parse_bench_gen_args(args: &[String]) -> Result<BenchGenCliArgs, String> 
     Ok(BenchGenCliArgs {
         frames,
         out_path,
+        sample_out,
         multi_phy_out,
         vendor_ie_pair,
         whatif_pair,
@@ -919,6 +913,15 @@ pub fn execute_bench_gen(args: &BenchGenCliArgs) -> Result<String, String> {
             "Generated {} benchmark frames ({bytes} bytes) -> {}",
             args.frames,
             out.display()
+        );
+    }
+    if let Some(ref p) = args.sample_out {
+        let bytes = write_sample_pcapng(p)
+            .map_err(|e| format!("Failed writing sample trace '{}': {e}", p.display()))?;
+        let _ = writeln!(
+            summary,
+            "Generated sample capture ({bytes} bytes) -> {}",
+            p.display()
         );
     }
     if let Some(ref p) = args.multi_phy_out {

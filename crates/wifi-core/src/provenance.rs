@@ -150,6 +150,47 @@ impl Default for ProvenanceMetadata {
     }
 }
 
+/// Sanitizes inline Markdown text: strips newlines and escapes `` ` ``, `|`, `<`, `>`, `[`, `]`, `\`.
+pub fn sanitize_md_inline(s: &str) -> String {
+    let normalized = s.replace("\r\n", " ");
+    let mut out = String::with_capacity(normalized.len());
+    for ch in normalized.chars() {
+        match ch {
+            '\r' | '\n' => out.push(' '),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\\' | '[' | ']' | '`' | '|' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Wraps a string in a Markdown code span using a dynamically lengthened backtick fence so
+/// embedded backticks or newlines cannot break out of inline code.
+pub fn md_code_span(s: &str) -> String {
+    let cleaned = s.replace("\r\n", " ").replace(['\r', '\n'], " ");
+    let mut max_run = 0usize;
+    let mut cur_run = 0usize;
+    for ch in cleaned.chars() {
+        if ch == '`' {
+            cur_run += 1;
+            max_run = max_run.max(cur_run);
+        } else {
+            cur_run = 0;
+        }
+    }
+    let fence = "`".repeat(max_run + 1);
+    if cleaned.starts_with('`') || cleaned.ends_with('`') {
+        format!("{fence} {cleaned} {fence}")
+    } else {
+        format!("{fence}{cleaned}{fence}")
+    }
+}
+
 impl ProvenanceMetadata {
     pub fn new(
         input_source: impl Into<String>,
@@ -295,20 +336,20 @@ impl ProvenanceMetadata {
         let mut md = String::new();
         let _ = writeln!(
             md,
-            "- **Provenance:** RadAir `{}` (`{}`) | **Policy:** `{}` | **Deterministic:** `{}` | **Anonymized MACs:** `{}`",
-            self.radair_version,
-            self.git_commit,
-            self.policy_profile,
+            "- **Provenance:** RadAir {} ({}) | **Policy:** {} | **Deterministic:** `{}` | **Anonymized MACs:** `{}`",
+            md_code_span(&self.radair_version),
+            md_code_span(&self.git_commit),
+            md_code_span(&self.policy_profile),
             self.deterministic,
             self.anonymized_macs
         );
         let _ = writeln!(
             md,
-            "- **Input Digest:** source `{}` | bytes `{}` | sha256 `{}`",
-            self.input_source,
+            "- **Input Digest:** source {} | bytes `{}` | sha256 {}",
+            md_code_span(&self.input_source),
             self.input_bytes
                 .map_or_else(|| "unknown".into(), |b| b.to_string()),
-            self.input_sha256.as_deref().unwrap_or("none")
+            md_code_span(self.input_sha256.as_deref().unwrap_or("none"))
         );
         if self.adapter_model.is_some()
             || self.driver_name.is_some()
@@ -325,15 +366,17 @@ impl ProvenanceMetadata {
             let iface_part = self
                 .pcapng_if_name
                 .as_deref()
-                .map_or_else(String::new, |iface| format!(" | iface `{iface}`"));
+                .map_or_else(String::new, |iface| {
+                    format!(" | iface {}", md_code_span(iface))
+                });
             let _ = writeln!(
                 md,
-                "- **Capture Host/Environment:** adapter `{}`{} | driver `{}` | kernel `{}` | shb_os `{}`",
-                adapter_display,
+                "- **Capture Host/Environment:** adapter {}{} | driver {} | kernel {} | shb_os {}",
+                md_code_span(adapter_display),
                 iface_part,
-                self.driver_name.as_deref().unwrap_or("n/a"),
-                self.kernel_release.as_deref().unwrap_or("n/a"),
-                self.pcapng_shb_os.as_deref().unwrap_or("n/a")
+                md_code_span(self.driver_name.as_deref().unwrap_or("n/a")),
+                md_code_span(self.kernel_release.as_deref().unwrap_or("n/a")),
+                md_code_span(self.pcapng_shb_os.as_deref().unwrap_or("n/a"))
             );
         }
         md

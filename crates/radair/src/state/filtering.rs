@@ -4,13 +4,108 @@
 use std::collections::BTreeSet;
 
 use wifi_core::{
-    Band, FcsFilterMode, FilterQuery, MacAddr, VendorIeTimelineRecord, filter::FilterPredicate,
-    parse_80211_frame,
+    FilterQuery, MacAddr, VendorIeTimelineRecord, filter::FilterPredicate, parse_80211_frame,
 };
 
 use super::{PacketFilterMeta, RadAirState};
 
 impl RadAirState {
+    pub(crate) fn active_warning_and_wids_bssids(&self) -> (BTreeSet<MacAddr>, BTreeSet<MacAddr>) {
+        let mut warn = BTreeSet::new();
+        let mut wids = BTreeSet::new();
+        for obs in &self.snapshot.observations {
+            if let Some(b) = obs.bssid {
+                warn.insert(b);
+                if obs.kind.is_wids() {
+                    wids.insert(b);
+                }
+            }
+        }
+        (warn, wids)
+    }
+
+    pub(crate) fn eval_bssid_predicate(
+        &self,
+        bssid: MacAddr,
+        pred: &FilterPredicate,
+        warn_bssids: &BTreeSet<MacAddr>,
+        wids_bssids: &BTreeSet<MacAddr>,
+    ) -> Option<bool> {
+        let Some(meta) = self.analyzer.catalog.get(&bssid) else {
+            return match pred {
+                FilterPredicate::StationContains(_)
+                | FilterPredicate::FrameKindMatch(_)
+                | FilterPredicate::SubtypeContains(_)
+                | FilterPredicate::DecryptedOnly => None,
+                FilterPredicate::BssidContains(q) => {
+                    Some(bssid.to_string().to_ascii_lowercase().contains(q))
+                }
+                _ => Some(false),
+            };
+        };
+        let counters = self.snapshot.slice.by_bssid.get(&bssid);
+        let ch_key = (meta.band, meta.channel);
+        let bucket_us = if self.snapshot.slice.bucket_duration_us > 0 {
+            self.snapshot.slice.bucket_duration_us
+        } else {
+            wifi_core::BUCKET_DURATION_US
+        };
+        let active_buckets = self
+            .snapshot
+            .slice
+            .channel_active_buckets
+            .get(&ch_key)
+            .copied()
+            .unwrap_or(1)
+            .max(1);
+        let active_window_us =
+            (active_buckets * bucket_us).min(self.snapshot.slice.window_us.max(bucket_us));
+        let airtime_pct = counters.map_or(0.0, |c| {
+            ((c.total_airtime_us as f64 / active_window_us.max(1) as f64) * 100.0).min(100.0) as f32
+        });
+        let retry_pct = counters.map_or(0.0, |c| c.retry_pct());
+        let avg_rssi_dbm = counters.and_then(|c| c.avg_rssi_dbm());
+        let bssid_lower = bssid.to_string().to_ascii_lowercase();
+        let ssid_lower = meta.ssid.to_ascii_lowercase();
+        let vendor_lower = meta.vendor_short.to_ascii_lowercase();
+        let phy_lower = meta.max_phy.short_label().to_ascii_lowercase();
+        let sec_lower = meta.security.label().to_ascii_lowercase();
+
+        match pred {
+            FilterPredicate::FreeText(q) => {
+                Some(ssid_lower.contains(q) || bssid_lower.contains(q) || vendor_lower.contains(q))
+            }
+            FilterPredicate::SsidContains(q) => Some(ssid_lower.contains(q)),
+            FilterPredicate::BssidContains(q) => Some(bssid_lower.contains(q)),
+            FilterPredicate::VendorContains(q) => Some(vendor_lower.contains(q)),
+            FilterPredicate::Channel(ch) => Some(meta.channel == *ch),
+            FilterPredicate::Band(b) => Some(meta.band == *b),
+            FilterPredicate::ChannelWidthMhz(bw) => Some(meta.channel_width_mhz == *bw),
+            FilterPredicate::PhyContains(q) => Some(phy_lower.contains(q)),
+            FilterPredicate::SecurityContains(q) => Some(if q == "weak" {
+                meta.security.is_weak()
+            } else {
+                sec_lower.contains(q)
+            }),
+            FilterPredicate::MinRssiDbm(min_dbm) => {
+                Some(avg_rssi_dbm.is_some_and(|r| r >= *min_dbm))
+            }
+            FilterPredicate::MaxRssiDbm(max_dbm) => {
+                Some(avg_rssi_dbm.is_some_and(|r| r <= *max_dbm))
+            }
+            FilterPredicate::MinRetryPct(pct) => Some(retry_pct > *pct),
+            FilterPredicate::MinAirtimePct(pct) => Some(airtime_pct > *pct),
+            FilterPredicate::HasIeTag(tag) => Some(meta.ie_tags.contains(tag)),
+            FilterPredicate::HasVendorOui(oui) => Some(meta.vendor_ouis.contains(oui)),
+            FilterPredicate::HasWarning => Some(warn_bssids.contains(&bssid)),
+            FilterPredicate::HasWids => Some(wids_bssids.contains(&bssid)),
+            FilterPredicate::StationContains(_)
+            | FilterPredicate::FrameKindMatch(_)
+            | FilterPredicate::SubtypeContains(_)
+            | FilterPredicate::DecryptedOnly => None,
+        }
+    }
+
     /// Returns `0xDD` Vendor-IE records matching the active Filter DSL query.
     pub fn matching_vendor_ie_records(&self) -> Vec<&VendorIeTimelineRecord> {
         let query = FilterQuery::parse(&self.filter_text);
@@ -18,13 +113,7 @@ impl RadAirState {
         if query.is_empty() && !time_sliced {
             return self.analyzer.vendor_tracker.records().collect();
         }
-        let allowed_bssids: BTreeSet<MacAddr> = self
-            .snapshot
-            .tree
-            .all_bssids()
-            .into_iter()
-            .map(|b| b.meta.bssid)
-            .collect();
+        let (warn_bssids, wids_bssids) = self.active_warning_and_wids_bssids();
 
         self.analyzer
             .vendor_tracker
@@ -58,22 +147,36 @@ impl RadAirState {
                     .map(|m| m.vendor_short.to_ascii_lowercase())
                     .unwrap_or_default();
 
-                query.eval_with(|pred| match pred {
-                    FilterPredicate::HasVendorOui(oui) => rec.key.oui == *oui,
-                    FilterPredicate::VendorContains(q) => {
-                        vendor_lower.contains(q) || ap_vendor_lower.contains(q)
-                    }
-                    FilterPredicate::BssidContains(q) => bssid_str.contains(q),
-                    FilterPredicate::FreeText(q) => {
-                        vendor_lower.contains(q)
-                            || oui_colon.contains(q)
-                            || oui_compact.contains(q)
-                            || bssid_str.contains(q)
-                            || sig_lower.contains(q)
-                            || allowed_bssids.contains(&rec.key.bssid)
-                    }
-                    _ => allowed_bssids.contains(&rec.key.bssid),
-                })
+                query
+                    .eval_kleene(|pred| match pred {
+                        FilterPredicate::HasVendorOui(oui) => Some(rec.key.oui == *oui),
+                        FilterPredicate::VendorContains(q) => {
+                            Some(vendor_lower.contains(q) || ap_vendor_lower.contains(q))
+                        }
+                        FilterPredicate::BssidContains(q) => Some(bssid_str.contains(q)),
+                        FilterPredicate::FreeText(q) => Some(
+                            vendor_lower.contains(q)
+                                || oui_colon.contains(q)
+                                || oui_compact.contains(q)
+                                || bssid_str.contains(q)
+                                || sig_lower.contains(q)
+                                || self
+                                    .eval_bssid_predicate(
+                                        rec.key.bssid,
+                                        pred,
+                                        &warn_bssids,
+                                        &wids_bssids,
+                                    )
+                                    .unwrap_or(false),
+                        ),
+                        other => self.eval_bssid_predicate(
+                            rec.key.bssid,
+                            other,
+                            &warn_bssids,
+                            &wids_bssids,
+                        ),
+                    })
+                    .unwrap_or(true)
             })
             .collect()
     }
@@ -93,36 +196,8 @@ impl RadAirState {
             .unwrap_or(0);
         let query = FilterQuery::parse(&self.filter_text);
         let has_filter = !query.is_empty();
-        let has_pkt_preds = query.has_packet_level_predicates();
-        let has_bssid_level_preds = query.predicates.iter().any(|p| {
-            !matches!(
-                p,
-                FilterPredicate::Channel(_)
-                    | FilterPredicate::Band(_)
-                    | FilterPredicate::FrameKindMatch(_)
-                    | FilterPredicate::SubtypeContains(_)
-                    | FilterPredicate::StationContains(_)
-                    | FilterPredicate::DecryptedOnly
-                    | FilterPredicate::MinRssiDbm(_)
-                    | FilterPredicate::MaxRssiDbm(_)
-            )
-        });
-        let (allowed_bssids, allowed_channels) = if has_filter {
-            let bssids: BTreeSet<MacAddr> = self
-                .snapshot
-                .tree
-                .all_bssids()
-                .into_iter()
-                .map(|b| b.meta.bssid)
-                .collect();
-            let channels: BTreeSet<(Band, u8)> = self
-                .snapshot
-                .tree
-                .channels
-                .iter()
-                .map(|c| (c.band, c.channel))
-                .collect();
-            (bssids, channels)
+        let (warn_bssids, wids_bssids) = if has_filter {
+            self.active_warning_and_wids_bssids()
         } else {
             (BTreeSet::new(), BTreeSet::new())
         };
@@ -150,49 +225,50 @@ impl RadAirState {
                         .map(|f| PacketFilterMeta::from_frame(&f))?
                 };
                 match self.fcs_mode {
-                    FcsFilterMode::AcceptValidOnly if meta.bad_fcs => return None,
-                    FcsFilterMode::AcceptCorruptOnly if !meta.bad_fcs => return None,
+                    wifi_core::FcsFilterMode::AcceptValidOnly if meta.bad_fcs => return None,
+                    wifi_core::FcsFilterMode::AcceptCorruptOnly if !meta.bad_fcs => return None,
                     _ => {}
                 }
                 if has_filter {
-                    let bssid_allowed = if let Some(bssid) = meta.bssid {
-                        allowed_bssids.contains(&bssid)
-                    } else {
-                        !has_bssid_level_preds
-                            && allowed_channels.contains(&(meta.band, meta.channel))
-                    };
-                    if has_pkt_preds {
-                        let subtype_lower = meta.subtype.label().to_ascii_lowercase();
-                        let sta_lower = meta
-                            .station_mac
-                            .map(|m| m.to_string().to_ascii_lowercase())
-                            .unwrap_or_default();
-                        let pkt_ok = query.eval_with(|pred| match pred {
-                            FilterPredicate::Channel(ch) => meta.channel == *ch,
-                            FilterPredicate::Band(b) => meta.band == *b,
-                            FilterPredicate::FrameKindMatch(k) => meta.kind == *k,
-                            FilterPredicate::SubtypeContains(q) => subtype_lower.contains(q),
-                            FilterPredicate::StationContains(q) => sta_lower.contains(q),
+                    let subtype_lower = meta.subtype.label().to_ascii_lowercase();
+                    let sta_lower = meta
+                        .station_mac
+                        .map(|m| m.to_string().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let pkt_ok = query
+                        .eval_kleene(|pred| match pred {
+                            FilterPredicate::Channel(ch) => Some(meta.channel == *ch),
+                            FilterPredicate::Band(b) => Some(meta.band == *b),
+                            FilterPredicate::FrameKindMatch(k) => Some(meta.kind == *k),
+                            FilterPredicate::SubtypeContains(q) => Some(subtype_lower.contains(q)),
+                            FilterPredicate::StationContains(q) => Some(sta_lower.contains(q)),
                             FilterPredicate::MinRssiDbm(min_dbm) => {
-                                meta.rssi_dbm.is_some_and(|r| r >= *min_dbm)
+                                Some(meta.rssi_dbm.is_some_and(|r| r >= *min_dbm))
                             }
                             FilterPredicate::MaxRssiDbm(max_dbm) => {
-                                meta.rssi_dbm.is_some_and(|r| r <= *max_dbm)
+                                Some(meta.rssi_dbm.is_some_and(|r| r <= *max_dbm))
                             }
-                            FilterPredicate::DecryptedOnly => {
+                            FilterPredicate::DecryptedOnly => Some(
                                 meta.protected
                                     && self
                                         .analyzer
                                         .wpa_decryptor
                                         .try_decrypt_frame(data)
-                                        .is_some()
+                                        .is_some(),
+                            ),
+                            FilterPredicate::FreeText(q) => {
+                                let bss_hit = meta.bssid.is_some_and(|b| {
+                                    self.eval_bssid_predicate(b, pred, &warn_bssids, &wids_bssids)
+                                        .unwrap_or(false)
+                                });
+                                Some(sta_lower.contains(q) || bss_hit)
                             }
-                            _ => bssid_allowed,
-                        });
-                        if !pkt_ok {
-                            return None;
-                        }
-                    } else if !bssid_allowed {
+                            other => meta.bssid.map_or(Some(false), |b| {
+                                self.eval_bssid_predicate(b, other, &warn_bssids, &wids_bssids)
+                            }),
+                        })
+                        .unwrap_or(true);
+                    if !pkt_ok {
                         return None;
                     }
                 }

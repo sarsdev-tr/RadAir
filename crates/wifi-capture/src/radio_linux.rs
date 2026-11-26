@@ -68,6 +68,7 @@ fn parse_iw_channel(iface: &str) -> Option<u32> {
     None
 }
 
+/// Returns `true` when running as effective UID 0 (`root`).
 pub(crate) fn is_effective_root() -> bool {
     if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
         for line in status.lines() {
@@ -87,9 +88,28 @@ pub(crate) fn is_effective_root() -> bool {
         .is_some_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "0")
 }
 
+/// Returns `true` when the current process holds effective root OR both `CAP_NET_ADMIN` (12)
+/// and `CAP_NET_RAW` (13) in `/proc/self/status` `CapEff:` (e.g. `systemd` `AmbientCapabilities=`).
+pub fn has_capture_privileges() -> bool {
+    if is_effective_root() {
+        return true;
+    }
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("CapEff:")
+                && let Ok(mask) = u64::from_str_radix(rest.trim(), 16)
+            {
+                const REQUIRED: u64 = (1u64 << 12) | (1u64 << 13);
+                return (mask & REQUIRED) == REQUIRED;
+            }
+        }
+    }
+    false
+}
+
 fn run_priv_cmd_output(program: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
     let bin = resolve_tool(program);
-    if is_effective_root() {
+    if has_capture_privileges() {
         Command::new(&bin).args(args).output()
     } else {
         Command::new(resolve_tool("sudo"))
@@ -303,6 +323,7 @@ pub fn enumerate_adapters() -> Vec<WirelessAdapter> {
 /// Validates that a Linux wireless interface or USB recovery ID contains safe identifier bytes only.
 pub(crate) fn is_safe_adapter_ident(ident: &str) -> bool {
     !ident.is_empty()
+        && ident != "."
         && ident.len() <= 64
         && !ident.starts_with('-')
         && !ident.contains("..")
@@ -472,6 +493,20 @@ pub fn set_monitor_mode(iface: &str, mode: CaptureMode) -> Result<(), Actionable
     let down_out = run_priv_cmd_output("ip", &["link", "set", iface, "down"]);
     let iw_out = run_priv_cmd_output("iw", &["dev", iface, "set", "type", target]);
     let up_out = run_priv_cmd_output("ip", &["link", "set", iface, "up"]);
+    if mode == CaptureMode::Monitor
+        && iw_out.as_ref().is_ok_and(|o| o.status.success())
+        && !up_out.as_ref().is_ok_and(|o| o.status.success())
+    {
+        // Cleanly roll back monitor transition if link bring-up failed so NM regains control.
+        let _ = run_priv_cmd_output("iw", &["dev", iface, "set", "type", "managed"]);
+        let _ = run_priv_cmd_output("ip", &["link", "set", iface, "up"]);
+        let _ = Command::new(&nmcli)
+            .args(["device", "set", iface, "managed", "yes"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
     if mode == CaptureMode::Normal {
         let _ = Command::new(&nmcli)
             .args(["device", "set", iface, "managed", "yes"])
@@ -646,7 +681,12 @@ pub fn set_channel_with_width(
     let val_str = channel.to_string();
     let base_cmd = if channel >= 5955 { "freq" } else { "channel" };
 
-    let out = if let Some(w) = width_iw_token {
+    let out = if let Some(w) = width_iw_token.filter(|tok| {
+        matches!(
+            *tok,
+            "HT20" | "HT40+" | "HT40-" | "80MHz" | "160MHz" | "320MHz"
+        )
+    }) {
         let wide_res = run_priv_cmd_output("iw", &["dev", iface, "set", base_cmd, &val_str, w]);
         match wide_res {
             Ok(o) if o.status.success() => Ok(o),
@@ -733,6 +773,7 @@ mod tests {
         assert!(is_safe_adapter_ident("wlan0"));
         assert!(is_safe_adapter_ident("usb-recover:0e8d:7612"));
         assert!(!is_safe_adapter_ident(""));
+        assert!(!is_safe_adapter_ident("."));
         assert!(!is_safe_adapter_ident("-rf"));
         assert!(!is_safe_adapter_ident("wlan0;rm"));
         assert!(!is_safe_adapter_ident("wlan0 name"));

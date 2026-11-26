@@ -172,6 +172,8 @@ impl RoamingTracker {
                 let st = self.touch_station(sta, seq);
                 if let Some(code) = status
                     && code != 0
+                    && code != 76
+                    && code != 126
                 {
                     let from_bss = st.current_bssid;
                     self.push_event(RoamEvent {

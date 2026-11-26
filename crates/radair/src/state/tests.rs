@@ -797,3 +797,89 @@ fn compare_against_file_runs_in_background_and_completes_via_poll_worker() {
     assert_eq!(report.before_packets, report.after_packets);
     assert!(report.delta_retry_pct.abs() < 0.01);
 }
+
+#[test]
+fn filter_dsl_kleene_negation_consistent_across_all_views() {
+    let mut state = RadAirState::new_headless(wifi_core::RfPolicyProfile::Default);
+    state.load_sample_capture();
+
+    let (total_bssid_count, guest_bssid) = {
+        let all_bssids = state.snapshot.tree.all_bssids();
+        assert!(!all_bssids.is_empty());
+        let guest = all_bssids
+            .iter()
+            .find(|b| b.meta.ssid == "Corp-Guest")
+            .map(|b| b.meta.bssid)
+            .expect("sample capture contains Corp-Guest BSSID");
+        (all_bssids.len(), guest)
+    };
+
+    // 1. Complex parenthesized OR + quoted negated SSID + RSSI threshold
+    let q1_text = r#"(band:5 OR band:6) !ssid:"Guest WiFi" rssi>-95"#;
+    let q1 = wifi_core::FilterQuery::parse(q1_text);
+    assert!(!q1.is_empty());
+    state.filter_text = q1_text.into();
+    state.rebuild_snapshot();
+    assert!(!state.snapshot.tree.all_bssids().is_empty());
+
+    // 2. Quoted hyphen-negation + packet-only predicate (`type:mgmt`) must not double-negate
+    //    BSSIDs, stations, or Vendor-IE records, nor collapse non-excluded APs.
+    let q2_text = r#"-ssid:"Corp-Guest" type:mgmt"#;
+    state.filter_text = q2_text.into();
+    state.rebuild_snapshot();
+    let bssids_q2: Vec<_> = state
+        .snapshot
+        .tree
+        .all_bssids()
+        .into_iter()
+        .map(|b| b.meta.bssid)
+        .collect();
+    assert!(
+        !bssids_q2.is_empty() && !bssids_q2.contains(&guest_bssid),
+        "Corp-Guest should be excluded without dropping all other BSSIDs"
+    );
+    let stations_q2 = crate::ui::networks_view::matching_stations(&state);
+    assert!(
+        !stations_q2.is_empty()
+            && stations_q2
+                .iter()
+                .all(|s| !s.associated_bssids.contains(&guest_bssid)),
+        "stations associated with Corp-Guest must be excluded without double negation"
+    );
+    let ie_q2 = state.matching_vendor_ie_records();
+    assert!(
+        ie_q2.iter().all(|rec| rec.key.bssid != guest_bssid),
+        "Vendor-IE records for Corp-Guest must be excluded without double negation"
+    );
+    let pkts_q2 = state.matching_packet_indices();
+    assert!(
+        !pkts_q2.is_empty()
+            && pkts_q2.iter().all(|&idx| {
+                state
+                    .raw_packet_meta
+                    .get(idx)
+                    .and_then(|m| m.as_ref())
+                    .is_some_and(|m| m.kind == wifi_core::FrameKind::Management)
+            }),
+        "matching packets for -ssid:\"Corp-Guest\" type:mgmt must only contain management frames"
+    );
+
+    // 3. Negating a packet-only predicate (`!type:ctrl`) must keep non-packet views intact
+    //    while removing Control frames from matching_packet_indices().
+    state.filter_text = "!type:ctrl".into();
+    state.rebuild_snapshot();
+    assert_eq!(state.snapshot.tree.all_bssids().len(), total_bssid_count);
+    assert!(!crate::ui::networks_view::matching_stations(&state).is_empty());
+    let pkts_q3 = state.matching_packet_indices();
+    assert!(
+        !pkts_q3.is_empty()
+            && pkts_q3.iter().all(|&idx| {
+                state
+                    .raw_packet_meta
+                    .get(idx)
+                    .and_then(|m| m.as_ref())
+                    .is_some_and(|m| m.kind != wifi_core::FrameKind::Control)
+            }),
+        "!type:ctrl must exclude control frames from matching_packet_indices"
+    );
+}

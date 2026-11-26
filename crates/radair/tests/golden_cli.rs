@@ -4,6 +4,9 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static GOLDEN_ENV_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 fn radair_bin() -> &'static str {
     env!("CARGO_BIN_EXE_radair")
@@ -16,10 +19,19 @@ fn golden_dir() -> PathBuf {
 }
 
 fn run_radair(args: &[&str]) -> String {
+    let seq = GOLDEN_ENV_SEQ.fetch_add(1, Ordering::Relaxed);
+    let iso =
+        std::env::temp_dir().join(format!("radair_golden_env_{}_{}", std::process::id(), seq));
+    let _ = std::fs::remove_dir_all(&iso);
+    let _ = std::fs::create_dir_all(&iso);
     let out = Command::new(radair_bin())
         .args(args)
+        .env("HOME", &iso)
+        .env("XDG_CONFIG_HOME", &iso)
+        .env("APPDATA", &iso)
         .output()
         .expect("spawn radair binary");
+    let _ = std::fs::remove_dir_all(&iso);
     assert!(
         out.status.success(),
         "radair {:?} failed (status {:?}): {}",

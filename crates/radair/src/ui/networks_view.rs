@@ -646,11 +646,13 @@ fn draw_bssid_row(ui: &mut Ui, b: &BssidNode, is_selected: bool, has_critical_ob
 }
 
 fn station_matches_filter(
+    state: &RadAirState,
     sta: &StationProfile,
     query: &FilterQuery,
     time_sliced: bool,
     active_stations: &BTreeSet<MacAddr>,
-    allowed_bssids: &BTreeSet<MacAddr>,
+    warn_bssids: &BTreeSet<MacAddr>,
+    wids_bssids: &BTreeSet<MacAddr>,
 ) -> bool {
     let slice_ok = !time_sliced || active_stations.contains(&sta.mac);
     if !slice_ok {
@@ -661,42 +663,51 @@ fn station_matches_filter(
     }
     let mac_str = sta.mac.to_string().to_ascii_lowercase();
     let vendor_str = sta.vendor_short.to_ascii_lowercase();
-    let associated_allowed = sta
-        .associated_bssids
-        .iter()
-        .any(|b| allowed_bssids.contains(b));
-    query.eval_with(|pred| match pred {
-        FilterPredicate::FreeText(q) => {
-            associated_allowed
-                || mac_str.contains(q)
-                || vendor_str.contains(q)
-                || sta
-                    .probed_ssids
+    let any_assoc_bssid = |pred: &FilterPredicate| {
+        sta.associated_bssids
+            .iter()
+            .any(|&b| state.eval_bssid_predicate(b, pred, warn_bssids, wids_bssids) == Some(true))
+    };
+    query
+        .eval_kleene(|pred| match pred {
+            FilterPredicate::FrameKindMatch(_)
+            | FilterPredicate::SubtypeContains(_)
+            | FilterPredicate::DecryptedOnly => None,
+            FilterPredicate::FreeText(q) => Some(
+                mac_str.contains(q)
+                    || vendor_str.contains(q)
+                    || sta
+                        .probed_ssids
+                        .iter()
+                        .any(|s| s.to_ascii_lowercase().contains(q))
+                    || any_assoc_bssid(pred),
+            ),
+            FilterPredicate::SsidContains(q) => Some(
+                sta.probed_ssids
                     .iter()
                     .any(|s| s.to_ascii_lowercase().contains(q))
-        }
-        FilterPredicate::SsidContains(q) => {
-            associated_allowed
-                || sta
-                    .probed_ssids
-                    .iter()
-                    .any(|s| s.to_ascii_lowercase().contains(q))
-        }
-        FilterPredicate::BssidContains(q) => {
-            mac_str.contains(q)
-                || sta
-                    .associated_bssids
-                    .iter()
-                    .any(|b| b.to_string().to_ascii_lowercase().contains(q))
-        }
-        FilterPredicate::StationContains(q) => mac_str.contains(q),
-        FilterPredicate::VendorContains(q) => vendor_str.contains(q),
-        FilterPredicate::Channel(ch) => sta.last_channel == *ch,
-        FilterPredicate::Band(b) => sta.last_band == *b,
-        FilterPredicate::MinRssiDbm(min_dbm) => sta.last_rssi_dbm.is_some_and(|r| r >= *min_dbm),
-        FilterPredicate::MaxRssiDbm(max_dbm) => sta.last_rssi_dbm.is_some_and(|r| r <= *max_dbm),
-        _ => associated_allowed,
-    })
+                    || any_assoc_bssid(pred),
+            ),
+            FilterPredicate::BssidContains(q) => Some(
+                mac_str.contains(q)
+                    || sta
+                        .associated_bssids
+                        .iter()
+                        .any(|b| b.to_string().to_ascii_lowercase().contains(q)),
+            ),
+            FilterPredicate::StationContains(q) => Some(mac_str.contains(q)),
+            FilterPredicate::VendorContains(q) => Some(vendor_str.contains(q)),
+            FilterPredicate::Channel(ch) => Some(sta.last_channel == *ch),
+            FilterPredicate::Band(b) => Some(sta.last_band == *b),
+            FilterPredicate::MinRssiDbm(min_dbm) => {
+                Some(sta.last_rssi_dbm.is_some_and(|r| r >= *min_dbm))
+            }
+            FilterPredicate::MaxRssiDbm(max_dbm) => {
+                Some(sta.last_rssi_dbm.is_some_and(|r| r <= *max_dbm))
+            }
+            _ => Some(any_assoc_bssid(pred)),
+        })
+        .unwrap_or(true)
 }
 
 pub(crate) fn matching_stations(state: &RadAirState) -> Vec<StationProfile> {
@@ -710,19 +721,21 @@ pub(crate) fn matching_stations(state: &RadAirState) -> Vec<StationProfile> {
         .map(|&(_, sta)| sta)
         .chain(state.snapshot.slice.active_probe_stations.iter().copied())
         .collect();
-    let allowed_bssids: BTreeSet<MacAddr> = state
-        .snapshot
-        .tree
-        .all_bssids()
-        .into_iter()
-        .map(|b| b.meta.bssid)
-        .collect();
+    let (warn_bssids, wids_bssids) = state.active_warning_and_wids_bssids();
     let mut stations: Vec<StationProfile> = state
         .analyzer
         .station_tracker
         .profiles()
         .filter(|p| {
-            station_matches_filter(p, &query, time_sliced, &active_stations, &allowed_bssids)
+            station_matches_filter(
+                state,
+                p,
+                &query,
+                time_sliced,
+                &active_stations,
+                &warn_bssids,
+                &wids_bssids,
+            )
         })
         .cloned()
         .collect();

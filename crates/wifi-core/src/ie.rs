@@ -336,6 +336,7 @@ pub struct ParsedIeList {
     pub is_hidden_ssid: bool,
     pub ds_channel: Option<u8>,
     pub ht_primary_channel: Option<u8>,
+    pub he_6ghz_primary_channel: Option<u8>,
     pub channel_width_mhz: u16,
     pub ht_secondary_offset: u8,
     pub max_phy: Option<PhyMode>,
@@ -477,6 +478,7 @@ pub fn parse_ies(ie_bytes: &[u8], privacy_bit: bool) -> ParsedIeList {
         ..Default::default()
     };
 
+    let mut mbssid_inherit: Vec<(usize, bool)> = Vec::new();
     let mut pos = 0usize;
     while pos + 2 <= ie_bytes.len() && out.ies.len() < 128 {
         let tag_id = ie_bytes[pos];
@@ -619,6 +621,8 @@ pub fn parse_ies(ie_bytes: &[u8], privacy_bit: bool) -> ParsedIeList {
                             let mut hidden = false;
                             let mut bssid_idx: Option<u8> = None;
                             let mut sec = SecurityInfo::default();
+                            let mut saw_sec_ie = false;
+                            let mut rsn_excluded = false;
                             while inner_off + 2 <= sub_body.len() {
                                 let t_id = sub_body[inner_off];
                                 let t_len = usize::from(sub_body[inner_off + 1]);
@@ -646,7 +650,25 @@ pub fn parse_ies(ie_bytes: &[u8], privacy_bit: bool) -> ParsedIeList {
                                         bssid_idx = Some(t_body[0]);
                                     }
                                     0x30 => {
+                                        saw_sec_ie = true;
                                         let _ = parse_rsn_body(t_body, &mut sec);
+                                    }
+                                    0xDD if t_body.len() >= 4
+                                        && t_body[0..3] == [0x00, 0x50, 0xF2]
+                                        && t_body[3] == 0x01 =>
+                                    {
+                                        saw_sec_ie = true;
+                                        sec.has_wpa1 = true;
+                                    }
+                                    0xFF if t_body.first() == Some(&56) => {
+                                        // Non-Inheritance (802.11ax/be): [ext_id=56, elem_len, elem_ids..., ext_len, ext_ids...]
+                                        if let Some(&elem_len) = t_body.get(1)
+                                            && t_body
+                                                .get(2..2 + usize::from(elem_len))
+                                                .is_some_and(|list| list.contains(&0x30))
+                                        {
+                                            rsn_excluded = true;
+                                        }
                                     }
                                     _ => {}
                                 }
@@ -656,6 +678,9 @@ pub fn parse_ies(ie_bytes: &[u8], privacy_bit: bool) -> ParsedIeList {
                                 && idx > 0
                             {
                                 decoded_cnt += 1;
+                                let profile_pos = out.non_transmitted_bssids.len();
+                                mbssid_inherit
+                                    .push((profile_pos, privacy && !saw_sec_ie && !rsn_excluded));
                                 out.non_transmitted_bssids.push(NonTransmittedBssidProfile {
                                     max_bssid_indicator: max_ind,
                                     bssid_index: idx,
@@ -784,6 +809,10 @@ pub fn parse_ies(ie_bytes: &[u8], privacy_bit: bool) -> ParsedIeList {
                                     off_6g += 1;
                                 }
                                 if (ext_body[2] & 0x02) != 0 && ext_body.len() >= off_6g + 5 {
+                                    let prim6 = ext_body[off_6g];
+                                    if prim6 > 0 {
+                                        out.he_6ghz_primary_channel = Some(prim6);
+                                    }
                                     let control = ext_body[off_6g + 1];
                                     let w6 = match control & 0x03 {
                                         0 => 20,
@@ -847,6 +876,15 @@ pub fn parse_ies(ie_bytes: &[u8], privacy_bit: bool) -> ParsedIeList {
     if out.security.mfp_required {
         out.amendments.dot11w = true;
     }
-    out.security.level = Some(out.security.resolved_level());
+    let tx_level = out.security.resolved_level();
+    out.security.level = Some(tx_level);
+    if out.security.has_rsn || out.security.has_wpa1 {
+        for (idx, should_inherit) in mbssid_inherit {
+            if should_inherit && let Some(prof) = out.non_transmitted_bssids.get_mut(idx) {
+                prof.security = tx_level;
+                prof.mfp_required = out.security.mfp_required;
+            }
+        }
+    }
     out
 }

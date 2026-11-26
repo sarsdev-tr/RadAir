@@ -205,14 +205,25 @@ struct PcapTimeval {
     tv_usec: i32,
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "netbsd"))]
 #[repr(C)]
 struct PcapTimeval {
     tv_sec: std::ffi::c_long,
     tv_usec: std::ffi::c_int,
 }
 
-#[cfg(all(not(windows), not(any(target_os = "macos", target_os = "ios"))))]
+#[cfg(all(unix, target_env = "musl"))]
+#[repr(C)]
+struct PcapTimeval {
+    tv_sec: i64,
+    tv_usec: i64,
+}
+
+#[cfg(all(
+    not(windows),
+    not(any(target_os = "macos", target_os = "ios", target_os = "netbsd")),
+    not(target_env = "musl")
+))]
 #[repr(C)]
 struct PcapTimeval {
     tv_sec: std::ffi::c_long,
@@ -256,15 +267,18 @@ struct DynPcap {
 impl DynPcap {
     fn load() -> Result<Self, ActionableCaptureError> {
         #[cfg(windows)]
-        let candidates: Vec<String> = {
-            let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        let candidates: Vec<(String, u32)> = {
+            let sys32 = crate::win_helpers::windows_system32_dir();
             vec![
-                format!(r"{root}\System32\Npcap\wpcap.dll"),
-                format!(r"{root}\System32\wpcap.dll"),
+                (
+                    format!(r"{sys32}\Npcap\wpcap.dll"),
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+                ),
+                ("wpcap.dll".to_owned(), LOAD_LIBRARY_SEARCH_SYSTEM32),
             ]
         };
         #[cfg(target_os = "linux")]
-        let candidates = ["libpcap.so.0.8", "libpcap.so"];
+        let candidates = ["libpcap.so.1", "libpcap.so.0.8", "libpcap.so"];
         #[cfg(not(any(windows, target_os = "linux")))]
         let candidates = ["/usr/lib/libpcap.A.dylib", "libpcap.dylib"];
 
@@ -272,14 +286,8 @@ impl DynPcap {
         let mut last_err = String::new();
         for cand in candidates {
             #[cfg(windows)]
-            // SAFETY: Loads wpcap.dll from System32/Npcap using explicit safe search flags.
-            let res = unsafe {
-                WinLibrary::load_with_flags(
-                    &cand,
-                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
-                )
-                .map(Library::from)
-            };
+            // SAFETY: Loads wpcap.dll from System32/Npcap or System32 using explicit safe search flags.
+            let res = unsafe { WinLibrary::load_with_flags(&cand.0, cand.1).map(Library::from) };
             #[cfg(not(windows))]
             // SAFETY: Loads system libpcap shared library using standard OS loader resolution.
             let res = unsafe { Library::new(cand) };
@@ -461,7 +469,7 @@ pub fn run_live_capture_loop_with_channel(
     tx: &Sender<CaptureEvent>,
 ) {
     #[cfg(target_os = "linux")]
-    if !crate::radio_linux::is_effective_root() {
+    if !crate::radio_linux::has_capture_privileges() {
         run_elevated_worker_linux(adapter_guid, npf_device, channel_plan, stop_flag, tx);
         return;
     }
@@ -527,7 +535,8 @@ fn open_activated_radiotap_handle(
     // SAFETY: `c_dev` is a valid NUL-terminated CString and `errbuf` is a 256-byte writable buffer.
     let handle = unsafe { (pcap.create)(c_dev.as_ptr(), errbuf.as_mut_ptr() as *mut c_char) };
     if handle.is_null() {
-        // SAFETY: `pcap_create` populates `errbuf` with a NUL-terminated diagnostic string on failure.
+        errbuf[255] = 0;
+        // SAFETY: `errbuf` is forced NUL-terminated on byte 255 and populated by `pcap_create`.
         let msg = unsafe { CStr::from_ptr(errbuf.as_ptr() as *const c_char) }
             .to_string_lossy()
             .into_owned();
@@ -806,14 +815,28 @@ fn pump_live_packets(
         let rc = unsafe { (pcap.next_ex)(handle, &mut hdr_ptr, &mut data_ptr) };
         if rc == 1 && !hdr_ptr.is_null() && !data_ptr.is_null() {
             // SAFETY: `rc == 1` guarantees non-null `hdr_ptr` and `data_ptr` valid for `caplen` bytes until the next pcap call.
-            let (ts_us, slice) = unsafe {
+            let pkt_opt = unsafe {
                 let hdr = &*hdr_ptr;
-                let sec = u64::try_from(hdr.ts.tv_sec).unwrap_or(0);
-                let usec = u64::try_from(hdr.ts.tv_usec).unwrap_or(0);
-                let us = sec.saturating_mul(1_000_000).saturating_add(usec);
-                let len = (hdr.caplen as usize).min(65_535);
-                let bytes = std::slice::from_raw_parts(data_ptr, len).to_vec();
-                (if us > 0 { us } else { fallback_now_us() }, bytes)
+                if hdr.caplen == 0 || hdr.caplen > hdr.len || hdr.caplen > 65_535 {
+                    None
+                } else {
+                    #[allow(clippy::useless_conversion)]
+                    let sec = i64::from(hdr.ts.tv_sec);
+                    #[allow(clippy::useless_conversion)]
+                    let usec = i64::from(hdr.ts.tv_usec);
+                    let us = if sec > 0 && (0..1_000_000).contains(&usec) {
+                        (sec as u64)
+                            .saturating_mul(1_000_000)
+                            .saturating_add(usec as u64)
+                    } else {
+                        fallback_now_us()
+                    };
+                    let bytes = std::slice::from_raw_parts(data_ptr, hdr.caplen as usize).to_vec();
+                    Some((us, bytes))
+                }
+            };
+            let Some((ts_us, slice)) = pkt_opt else {
+                continue;
             };
             total += 1;
             if tx
@@ -931,6 +954,10 @@ pub fn run_live_capture_loop_direct(
             return;
         }
     };
+    let mut pcap_guard = PcapHandleGuard {
+        pcap: &pcap,
+        handle,
+    };
 
     if (cfg!(windows) || !entered_monitor)
         && let Err(err) = apply_initial_channel_plan(
@@ -942,10 +969,7 @@ pub fn run_live_capture_loop_direct(
             Some(tx),
         )
     {
-        // SAFETY: `handle` is non-null, open, and not closed elsewhere before returning.
-        unsafe {
-            (pcap.close)(handle);
-        }
+        pcap_guard.close_now();
         cleanup_guard.restore_now();
         let _ = tx.send(CaptureEvent::Error(err));
         return;
@@ -961,16 +985,13 @@ pub fn run_live_capture_loop_direct(
         )
     });
 
-    let (total, disconnect_err) = pump_live_packets(&pcap, handle, stop_flag, tx);
+    let (total, disconnect_err) = pump_live_packets(&pcap, pcap_guard.handle, stop_flag, tx);
 
     stop_flag.store(true, Ordering::Relaxed);
     if let Some(h) = hopper_handle {
         let _ = h.join();
     }
-    // SAFETY: The hopper thread has joined and `handle` is still open and owned solely by this function.
-    unsafe {
-        (pcap.close)(handle);
-    }
+    pcap_guard.close_now();
     cleanup_guard.restore_now();
     if let Some(err) = disconnect_err {
         let _ = tx.send(CaptureEvent::Error(err));
@@ -982,17 +1003,59 @@ pub fn run_live_capture_loop_direct(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 static WORKER_SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 extern "C" fn handle_worker_signal(_sig: c_int) {
     WORKER_SIGNAL_STOP.store(true, Ordering::SeqCst);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 unsafe extern "C" {
     fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
+}
+
+/// Installs an async-signal-safe `SIGINT`/`SIGTERM` watcher on Unix that flips `stop_flag` when signaled.
+pub fn install_signal_stop_watcher(
+    stop_flag: &Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    #[cfg(unix)]
+    {
+        WORKER_SIGNAL_STOP.store(false, Ordering::SeqCst);
+        // SAFETY: `handle_worker_signal` is async-signal-safe and only writes an `AtomicBool`.
+        unsafe {
+            let _ = signal(2, handle_worker_signal); // SIGINT
+            let _ = signal(15, handle_worker_signal); // SIGTERM
+        }
+        let sig_stop = Arc::clone(stop_flag);
+        Some(std::thread::spawn(move || {
+            while !sig_stop.load(Ordering::Relaxed) {
+                if WORKER_SIGNAL_STOP.load(Ordering::Relaxed) {
+                    sig_stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = stop_flag;
+        None
+    }
+}
+
+/// Returns `true` if `SIGINT` or `SIGTERM` was delivered since the last [`install_signal_stop_watcher`].
+pub fn signal_stop_requested() -> bool {
+    #[cfg(unix)]
+    {
+        WORKER_SIGNAL_STOP.load(Ordering::Relaxed)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 /// Entrypoint for `--capture-worker <adapter_guid> <npf_device> <plan>`:
@@ -1010,27 +1073,7 @@ pub fn run_privileged_worker_stdio(
     }
 
     let stop_flag = Arc::new(AtomicBool::new(false));
-    #[cfg(target_os = "linux")]
-    let sig_handle = {
-        WORKER_SIGNAL_STOP.store(false, Ordering::SeqCst);
-        // SAFETY: `handle_worker_signal` is an async-signal-safe `extern "C"` handler that only writes an `AtomicBool`.
-        unsafe {
-            let _ = signal(2, handle_worker_signal); // SIGINT
-            let _ = signal(15, handle_worker_signal); // SIGTERM
-        }
-        let sig_stop = Arc::clone(&stop_flag);
-        Some(std::thread::spawn(move || {
-            while !sig_stop.load(Ordering::Relaxed) {
-                if WORKER_SIGNAL_STOP.load(Ordering::Relaxed) {
-                    sig_stop.store(true, Ordering::Relaxed);
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        }))
-    };
-    #[cfg(not(target_os = "linux"))]
-    let sig_handle: Option<std::thread::JoinHandle<()>> = None;
+    let sig_handle = install_signal_stop_watcher(&stop_flag);
     let stop_for_stdin = Arc::clone(&stop_flag);
     std::thread::spawn(move || {
         let mut stdin = std::io::stdin().lock();
@@ -1634,6 +1677,29 @@ fn fallback_now_us() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_micros() as u64)
         .unwrap_or(0)
+}
+
+struct PcapHandleGuard<'a> {
+    pcap: &'a DynPcap,
+    handle: *mut c_void,
+}
+
+impl PcapHandleGuard<'_> {
+    fn close_now(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: `handle` is open and non-null, and cleared to null to guarantee single close.
+            unsafe {
+                (self.pcap.close)(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+impl Drop for PcapHandleGuard<'_> {
+    fn drop(&mut self) {
+        self.close_now();
+    }
 }
 
 struct MonitorRestoreOnDrop {

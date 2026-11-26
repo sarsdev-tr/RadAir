@@ -94,8 +94,18 @@ pub fn vht_kbps(bw_mhz: u16, mcs: u8, nss: u8, short_gi: bool) -> u32 {
         },
         (80, false) => VHT_80_LGI_1SS[idx],
         (80, true) => VHT_80_SGI_1SS[idx],
-        (_, false) => VHT_160_LGI_1SS[idx],
-        (_, true) => VHT_160_SGI_1SS[idx],
+        (160, false) => VHT_160_LGI_1SS[idx],
+        (160, true) => VHT_160_SGI_1SS[idx],
+        (_, false) => match idx {
+            8 => 78_000,
+            9 => 86_700,
+            _ => HT_20_LGI_1SS[idx],
+        },
+        (_, true) => match idx {
+            8 => 86_700,
+            9 => 96_300,
+            _ => HT_20_SGI_1SS[idx],
+        },
     };
     base_1ss * streams
 }
@@ -108,7 +118,8 @@ pub fn he_kbps(bw_mhz: u16, mcs: u8, nss: u8, gi_ns: u16) -> u32 {
         20 => HE_20_GI800_1SS[idx],
         40 => HE_40_GI800_1SS[idx],
         80 => HE_80_GI800_1SS[idx],
-        _ => HE_160_GI800_1SS[idx],
+        160 => HE_160_GI800_1SS[idx],
+        _ => HE_20_GI800_1SS[idx],
     };
     // Symbol durations: 13.6 us (0.8us GI), 14.4 us (1.6us GI), 16.0 us (3.2us GI)
     let scaled = match gi_ns {
@@ -128,8 +139,10 @@ pub fn eht_kbps(bw_mhz: u16, mcs: u8, nss: u8, gi_ns: u16) -> u32 {
         12 => (he_kbps(effective_bw, 11, nss, gi_ns) * bw_scale * 27) / 25,
         // 4096-QAM rate 5/6 (10 b/sym vs 8.333 b/sym = 6/5 = 1.20x)
         13 => (he_kbps(effective_bw, 11, nss, gi_ns) * bw_scale * 6) / 5,
-        // BPSK-DCM / EHT-DUP low-rate modes (roughly half of 1SS MCS 0)
-        14 | 15 => (he_kbps(effective_bw, 0, 1, gi_ns) * bw_scale / 2).max(1_000),
+        // EHT-DUP (MCS 14: 20 MHz BPSK-DCM 1/2 duplicated across 2 subchannels -> 1/4 of 1SS MCS 0)
+        14 => (he_kbps(effective_bw, 0, 1, gi_ns) * bw_scale / 4).max(1_000),
+        // BPSK-DCM (MCS 15: BPSK 1/2 DCM -> 1/2 of 1SS MCS 0)
+        15 => (he_kbps(effective_bw, 0, 1, gi_ns) * bw_scale / 2).max(1_000),
         m => he_kbps(effective_bw, m.min(11), nss, gi_ns) * bw_scale,
     }
 }

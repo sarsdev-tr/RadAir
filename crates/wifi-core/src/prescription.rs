@@ -5,7 +5,7 @@ use std::fmt::Write;
 
 use crate::AnalysisSnapshot;
 use crate::buckets::TimeSeriesStore;
-use crate::json_min::escape_json_string;
+use crate::json_min::{escape_json_string, finite_f32};
 use crate::model::Band;
 use crate::provenance::{MacPseudonymizer, ProvenanceMetadata, format_mac_opt};
 use crate::quality::{ConfidenceLevel, confidence_for_channel, confidence_for_trace};
@@ -234,14 +234,28 @@ impl PrescriptionReport {
             return md;
         }
         for item in &self.items {
-            let _ = writeln!(md, "{}. **{}**", item.rank, item.title);
-            let _ = writeln!(md, "   - {}", item.summary);
+            let affected: Vec<String> = item
+                .affected_bssids
+                .iter()
+                .map(|s| crate::provenance::sanitize_md_inline(s))
+                .collect();
             let _ = writeln!(
                 md,
-                "   - **Affected BSSIDs:** {}",
-                item.affected_bssids.join(", ")
+                "{}. **{}**",
+                item.rank,
+                crate::provenance::sanitize_md_inline(item.title)
             );
-            let _ = writeln!(md, "   - **How to apply:** {}", item.implementation_note);
+            let _ = writeln!(
+                md,
+                "   - {}",
+                crate::provenance::sanitize_md_inline(&item.summary)
+            );
+            let _ = writeln!(md, "   - **Affected BSSIDs:** {}", affected.join(", "));
+            let _ = writeln!(
+                md,
+                "   - **How to apply:** {}",
+                crate::provenance::sanitize_md_inline(item.implementation_note)
+            );
         }
         md
     }
@@ -304,10 +318,10 @@ impl PrescriptionReport {
                 escape_json_string(&item.summary),
                 band,
                 ch,
-                item.estimated_saving_pct,
-                item.channel_saving_pp,
-                item.ci_low_pct,
-                item.ci_high_pct,
+                finite_f32(item.estimated_saving_pct),
+                finite_f32(item.channel_saving_pp),
+                finite_f32(item.ci_low_pct),
+                finite_f32(item.ci_high_pct),
                 item.confidence.label(),
                 escape_json_string(item.implementation_note)
             );

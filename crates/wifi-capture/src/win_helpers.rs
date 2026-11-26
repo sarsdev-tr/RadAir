@@ -3,14 +3,37 @@
 
 use std::path::Path;
 
+#[cfg(windows)]
+pub(crate) fn windows_system32_dir() -> String {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+    }
+    let mut buf = [0u16; 320];
+    // SAFETY: `buf` is a writable UTF-16 buffer of `buf.len()` code units.
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len > 0 && len < buf.len() {
+        String::from_utf16_lossy(&buf[..len])
+    } else {
+        r"C:\Windows\System32".to_owned()
+    }
+}
+
 /// Verifies that both `wpcap.dll` and `Packet.dll` are paired in either
-/// `<system_root>\System32\Npcap` or `<system_root>\System32`.
-pub(crate) fn npcap_dll_present_in_root(system_root: &Path) -> bool {
-    let sys32 = system_root.join("System32");
+/// `<sys32>\Npcap` or `<sys32>`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn npcap_dll_present_in_sys32(sys32: &Path) -> bool {
     let npcap = sys32.join("Npcap");
     let in_npcap = npcap.join("wpcap.dll").is_file() && npcap.join("Packet.dll").is_file();
     let in_sys32 = sys32.join("wpcap.dll").is_file() && sys32.join("Packet.dll").is_file();
     in_npcap || in_sys32
+}
+
+/// Verifies that both `wpcap.dll` and `Packet.dll` are paired in either
+/// `<system_root>\System32\Npcap` or `<system_root>\System32`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn npcap_dll_present_in_root(system_root: &Path) -> bool {
+    npcap_dll_present_in_sys32(&system_root.join("System32"))
 }
 
 /// Escapes a single CLI argument using Windows `CommandLineToArgvW` / MSVC CRT quoting rules.

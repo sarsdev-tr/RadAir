@@ -18,7 +18,7 @@ fn write_stdout_graceful(text: &str) {
 fn print_help() {
     let help = format!(
         "RadAir Sensor {} -- Unattended GUI-free 802.11 RF Telemetry Sensor\n\n\
-         USAGE:\n  radair-sensor sensor --iface IFACE [--channel N[/WIDTH] | --hop all|2.4g|5g|6g] [--interval SECS] [--max-intervals N] --out DIR [--deterministic]\n  radair-sensor sensor --replay <TRACE|--sample> [--interval SECS] [--max-intervals N] --out DIR [--deterministic]\n  radair-sensor trend <DIR> [--period daily|weekly] [--format md|csv|json] [--out PATH] [--deterministic]\n  radair-sensor capture --iface IFACE [--channel N[/WIDTH] | --hop all|2.4g|5g|6g] [--duration SECS] --out PATH\n  radair-sensor capture-multi --spec IFACE:PLAN [--spec IFACE2:PLAN2 ...] [--duration SECS] --out PATH [--dedup-window-us US]\n  radair-sensor merge <IN1> <IN2> [...] --out PATH [--dedup-window-us US] [--format md|json]\n  radair-sensor bench-gen [--frames N --out PATH] [--multi-phy-out PATH] [--vendor-ie-pair STATIC MUTATING] [--whatif-pair BEFORE AFTER]\n\n\
+         USAGE:\n  radair-sensor sensor --iface IFACE [--channel N[/WIDTH] | --hop all|2.4g|5g|6g] [--interval SECS] [--max-intervals N] --out DIR [--deterministic]\n  radair-sensor sensor --replay <TRACE|--sample> [--interval SECS] [--max-intervals N] --out DIR [--deterministic]\n  radair-sensor trend <DIR> [--period daily|weekly] [--format md|csv|json] [--out PATH] [--deterministic]\n  radair-sensor capture --iface IFACE [--channel N[/WIDTH] | --hop all|2.4g|5g|6g] [--duration SECS] --out PATH\n  radair-sensor capture-multi --spec IFACE:PLAN [--spec IFACE2:PLAN2 ...] [--duration SECS] --out PATH [--dedup-window-us US]\n  radair-sensor merge <IN1> <IN2> [...] --out PATH [--dedup-window-us US] [--format md|json]\n  radair-sensor bench-gen [--frames N --out PATH] [--sample-out PATH] [--multi-phy-out PATH] [--vendor-ie-pair STATIC MUTATING] [--whatif-pair BEFORE AFTER]\n\n\
          OPTIONS:\n  -h, --help      Print help information\n  -V, --version   Print version and GPL-3.0-or-later notice\n",
         env!("CARGO_PKG_VERSION")
     );
@@ -92,6 +92,17 @@ fn main() {
                 std::process::exit(1);
             }
         },
+        Some("--capture-worker") => {
+            if args.len() >= 5 {
+                let plan = wifi_capture::LiveChannelPlan::from_cli_arg(&args[4]);
+                let code =
+                    wifi_capture::live::run_privileged_worker_stdio(&args[2], &args[3], plan);
+                std::process::exit(code);
+            } else {
+                eprintln!("radair-sensor --capture-worker requires <guid> <dev> <plan>");
+                std::process::exit(2);
+            }
+        }
         Some(other) => {
             eprintln!("Unknown subcommand '{other}'. Run 'radair-sensor --help'.");
             std::process::exit(2);

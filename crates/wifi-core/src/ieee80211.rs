@@ -24,6 +24,7 @@ pub struct ParsedFrame {
     pub from_ds: bool,
     pub protected: bool,
     pub sequence_number: Option<u16>,
+    pub fragment_number: Option<u8>,
     /// IEEE 802.11e QoS TID (`0..=15`) when `subtype` is QoS Data / QoS Null.
     pub qos_tid: Option<u8>,
     pub receiver: Option<MacAddr>,
@@ -57,11 +58,14 @@ pub struct ParsedFrame {
 
 impl ParsedFrame {
     /// Returns the AP's authoritative operating channel advertised inside Beacon/ProbeResp IEs
-    /// (`DS Parameter Set` Tag 3 or `HT Operation` primary channel) when consistent with `self.band`,
-    /// falling back to the Radiotap reception channel (`self.channel`).
+    /// (`DS Parameter Set` Tag 3, `HT Operation` primary channel, or 6 GHz `HE Operation` primary channel)
+    /// when consistent with `self.band`, falling back to the Radiotap reception channel (`self.channel`).
     pub fn beacon_advertised_channel(&self) -> u8 {
         if let Some(ref ies) = self.ies
-            && let Some(ie_ch) = ies.ds_channel.or(ies.ht_primary_channel)
+            && let Some(ie_ch) = ies
+                .ds_channel
+                .or(ies.ht_primary_channel)
+                .or(ies.he_6ghz_primary_channel)
             && ie_ch > 0
         {
             let valid_for_band = match self.band {
@@ -235,10 +239,11 @@ pub fn parse_80211_frame(
         None
     };
 
-    let sequence_number = if kind != FrameKind::Control && mpdu.len() >= 24 {
-        Some(u16::from_le_bytes([mpdu[22], mpdu[23]]) >> 4)
+    let (sequence_number, fragment_number) = if kind != FrameKind::Control && mpdu.len() >= 24 {
+        let seq_ctrl = u16::from_le_bytes([mpdu[22], mpdu[23]]);
+        (Some(seq_ctrl >> 4), Some((seq_ctrl & 0x000F) as u8))
     } else {
-        None
+        (None, None)
     };
     let qos_tid = if kind == FrameKind::Data
         && matches!(subtype, FrameSubtype::QosData | FrameSubtype::QosNull)
@@ -347,6 +352,7 @@ pub fn parse_80211_frame(
             channel = parsed_ies
                 .ds_channel
                 .or(parsed_ies.ht_primary_channel)
+                .or(parsed_ies.he_6ghz_primary_channel)
                 .unwrap_or(0);
         }
         if band == Band::Unknown && channel > 0 {
@@ -380,6 +386,7 @@ pub fn parse_80211_frame(
         from_ds,
         protected,
         sequence_number,
+        fragment_number,
         qos_tid,
         receiver,
         transmitter,

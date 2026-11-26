@@ -452,12 +452,17 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
                 (0, 0, data.len(), false)
             };
 
+            let row_count = data.len().div_ceil(16).max(1);
             egui::ScrollArea::vertical()
                 .id_salt(("packet_hex_scroll", raw_idx))
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
+                .show_rows(ui, 18.0, row_count, |ui, row_range| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    for chunk_start in (0..data.len()).step_by(16) {
+                    for row_idx in row_range {
+                        let chunk_start = row_idx * 16;
+                        if chunk_start >= data.len() {
+                            break;
+                        }
                         let end = (chunk_start + 16).min(data.len());
                         ui.horizontal(|ui| {
                             ui.label(
