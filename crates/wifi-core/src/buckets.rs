@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ieee80211::ParsedFrame;
 use crate::model::{Band, FcsFilterMode, FrameKind, FrameSubtype, MacAddr, PhyMode, SecurityLevel};
-use crate::observations::ObservationSeverity;
+use crate::observations::{ObservationPolicy, ObservationSeverity};
 
 /// Default bucket resolution: 1 second (1,000,000 microseconds).
 pub const BUCKET_DURATION_US: u64 = 1_000_000;
@@ -229,23 +229,34 @@ pub struct PacketTimeBucket {
 }
 
 impl PacketTimeBucket {
-    /// Returns the highest WIDS or RF-anomaly severity observed in this 1-second bucket.
-    pub fn alert_severity(&self) -> Option<ObservationSeverity> {
-        if self.deauth_disassoc_count >= 10
+    /// Returns the highest WIDS or RF-anomaly severity observed in this 1-second bucket
+    /// evaluated against the supplied [`ObservationPolicy`].
+    pub fn alert_severity_with_policy(
+        &self,
+        policy: &ObservationPolicy,
+    ) -> Option<ObservationSeverity> {
+        let deauth_warn = (policy.deauth_peak_threshold * 2 / 5).max(2);
+        if self.deauth_disassoc_count >= policy.deauth_peak_threshold
             || self
                 .beacon_bssids_by_channel
                 .values()
-                .any(|s| s.len() >= 25)
+                .any(|s| s.len() >= policy.beacon_flood_threshold)
         {
             Some(ObservationSeverity::Critical)
-        } else if self.deauth_disassoc_count >= 4
-            || self.auth_frame_count >= 25
-            || (self.totals.packet_count >= 50 && self.totals.retry_pct() > 40.0)
+        } else if self.deauth_disassoc_count >= deauth_warn
+            || self.auth_frame_count >= policy.auth_peak_threshold
+            || (self.totals.packet_count >= 50 && self.totals.retry_pct() > policy.high_retry_pct)
         {
             Some(ObservationSeverity::Warning)
         } else {
             None
         }
+    }
+
+    /// Returns the highest WIDS or RF-anomaly severity observed in this 1-second bucket
+    /// using [`ObservationPolicy::default`].
+    pub fn alert_severity(&self) -> Option<ObservationSeverity> {
+        self.alert_severity_with_policy(&ObservationPolicy::default())
     }
 }
 
@@ -555,16 +566,38 @@ impl TimeSeriesStore {
         true
     }
 
-    /// Returns all 1-second bucket indices with an active WIDS or high-retry alert across the store.
+    /// Returns all 1-second bucket indices with an active WIDS or high-retry alert across the store
+    /// evaluated against [`ObservationPolicy::default`].
     pub fn all_alert_buckets(&self) -> BTreeMap<u64, ObservationSeverity> {
+        self.all_alert_buckets_with_policy(&ObservationPolicy::default())
+    }
+
+    /// Returns all 1-second bucket indices with an active WIDS or high-retry alert evaluated
+    /// against `policy`.
+    pub fn all_alert_buckets_with_policy(
+        &self,
+        policy: &ObservationPolicy,
+    ) -> BTreeMap<u64, ObservationSeverity> {
         self.buckets
             .iter()
-            .filter_map(|(&idx, b)| b.alert_severity().map(|sev| (idx, sev)))
+            .filter_map(|(&idx, b)| b.alert_severity_with_policy(policy).map(|sev| (idx, sev)))
             .collect()
     }
 
-    /// Aggregates all buckets overlapping the relative microsecond window `[start_us, end_us]`.
+    /// Aggregates all buckets overlapping the relative microsecond window `[start_us, end_us]`
+    /// using [`ObservationPolicy::default`].
     pub fn slice(&self, start_rel_us: Option<u64>, end_rel_us: Option<u64>) -> TimeSliceSummary {
+        self.slice_with_policy(start_rel_us, end_rel_us, &ObservationPolicy::default())
+    }
+
+    /// Aggregates all buckets overlapping the relative microsecond window `[start_us, end_us]`,
+    /// scoring alert markers with `policy`.
+    pub fn slice_with_policy(
+        &self,
+        start_rel_us: Option<u64>,
+        end_rel_us: Option<u64>,
+        policy: &ObservationPolicy,
+    ) -> TimeSliceSummary {
         if let (Some(s), Some(e)) = (start_rel_us, end_rel_us)
             && s > e
         {
@@ -608,7 +641,7 @@ impl TimeSeriesStore {
                 .max(bucket.deauth_disassoc_count);
             summary.auth_frame_count += bucket.auth_frame_count;
             summary.peak_auth_per_sec = summary.peak_auth_per_sec.max(bucket.auth_frame_count);
-            if let Some(sev) = bucket.alert_severity() {
+            if let Some(sev) = bucket.alert_severity_with_policy(policy) {
                 summary.alert_buckets.insert(idx, sev);
             }
             for &bss in &bucket.security_flap_bssids {

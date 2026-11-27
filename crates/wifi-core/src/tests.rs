@@ -1419,6 +1419,24 @@ fn wids_detects_deauth_beacon_auth_floods_and_evil_twin_without_false_positives(
 }
 
 #[test]
+fn bucket_alert_severity_respects_observation_policy() {
+    let bucket = PacketTimeBucket {
+        deauth_disassoc_count: 6,
+        ..Default::default()
+    };
+    let default_policy = ObservationPolicy::from_profile(RfPolicyProfile::Default);
+    let strict_policy = ObservationPolicy::from_profile(RfPolicyProfile::WidsStrict);
+    assert_eq!(
+        bucket.alert_severity_with_policy(&default_policy),
+        Some(ObservationSeverity::Warning)
+    );
+    assert_eq!(
+        bucket.alert_severity_with_policy(&strict_policy),
+        Some(ObservationSeverity::Critical)
+    );
+}
+
+#[test]
 fn station_forensics_tracks_probed_ssids_clusters_randomized_macs_and_bounds_memory() {
     let mut tracker = StationForensicsTracker::new();
     let radio = SynthRadio {

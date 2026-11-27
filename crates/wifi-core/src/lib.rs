@@ -561,7 +561,9 @@ impl CaptureAnalyzer {
         end_rel_us: Option<u64>,
         filter: &FilterQuery,
     ) -> AnalysisSnapshot {
-        let slice = self.store.slice(start_rel_us, end_rel_us);
+        let slice = self
+            .store
+            .slice_with_policy(start_rel_us, end_rel_us, &self.policy);
         // Evaluate global unfiltered observations for accurate warning badges & channel context
         let mut full_tree = NodeTree::build_with_wids_and_oui(
             &slice,
