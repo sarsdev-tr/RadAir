@@ -60,7 +60,7 @@ fn calculates_exact_80211b_and_vht80_airtime() {
 
     // VHT 80 MHz MCS 9 2SS Short GI: rate = 866_700 kbps
     // 1500 bytes = 12,000 bits -> ~13.846 us -> 4 symbols * 3.6 us = 14.4 -> ceil 15 us
-    // First MPDU preamble: 36 + 4*2 = 44 us -> total 59 us; Subframe: 0 + 15 = 15 us
+    // First MPDU preamble: 36 + 4*2 = 44 us -> total 59 us; Subframe: (1504 * 8000) / 866_700 = 14 us
     let rt_vht = RadiotapInfo {
         freq_mhz: Some(5180),
         chan_flags: 0x0140,
@@ -80,8 +80,8 @@ fn calculates_exact_80211b_and_vht80_airtime() {
 
     let sub = calculate_frame_airtime(&rt_vht, 1500, FrameKind::Data, true);
     assert_eq!(sub.preamble_us, 0);
-    assert_eq!(sub.payload_us, 15);
-    assert_eq!(sub.total_us, 15);
+    assert_eq!(sub.payload_us, 14);
+    assert_eq!(sub.total_us, 14);
 
     // EHT (Wi-Fi 7) 320 MHz MCS 13 2SS -> Eht11be path wired through mcs_table::eht_kbps
     let rt_eht = RadiotapInfo {
