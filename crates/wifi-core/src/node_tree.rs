@@ -57,7 +57,7 @@ impl BssidMetadata {
         let oui_db = OuiDatabase::embedded();
         let vendor_short = oui_db
             .lookup_mac(bssid.0)
-            .map(|e| e.short_name.clone())
+            .map(|e| e.short_name.to_owned())
             .unwrap_or_else(|| "Unknown".into());
         Self {
             bssid,
@@ -423,7 +423,8 @@ impl NodeTree {
                 meta.channel = channel;
             }
             if let Some(entry) = oui_db.lookup_mac(bssid.0) {
-                meta.vendor_short.clone_from(&entry.short_name);
+                meta.vendor_short.clear();
+                meta.vendor_short.push_str(entry.short_name);
             }
 
             let ch_key = (meta.band, meta.channel);
@@ -474,7 +475,7 @@ impl NodeTree {
                         .min(100.0) as f32;
                     let vendor_short = oui_db
                         .lookup_mac(sta.0)
-                        .map(|e| e.short_name.clone())
+                        .map(|e| e.short_name.to_owned())
                         .unwrap_or_else(|| "Client".into());
                     ClientNode {
                         mac: sta,

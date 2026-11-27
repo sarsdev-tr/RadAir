@@ -347,7 +347,8 @@ impl CaptureAnalyzer {
         self.oui_db = oui_db;
         for (bssid, meta) in &mut self.catalog {
             if let Some(entry) = self.oui_db.lookup_mac(bssid.0) {
-                meta.vendor_short.clone_from(&entry.short_name);
+                meta.vendor_short.clear();
+                meta.vendor_short.push_str(entry.short_name);
             }
         }
     }
@@ -467,7 +468,8 @@ impl CaptureAnalyzer {
                 } else {
                     let mut meta = BssidMetadata::from_bssid(bssid, frame.band, frame.channel);
                     if let Some(entry) = self.oui_db.lookup_mac(bssid.0) {
-                        meta.vendor_short.clone_from(&entry.short_name);
+                        meta.vendor_short.clear();
+                        meta.vendor_short.push_str(entry.short_name);
                     }
                     meta.update_from_frame(&frame);
                     self.catalog.insert(bssid, meta);
@@ -515,7 +517,8 @@ impl CaptureAnalyzer {
                         let entry = self.catalog.entry(virt_bssid).or_insert_with(|| {
                             let mut m = BssidMetadata::from_bssid(virt_bssid, frame.band, adv_ch);
                             if let Some(o) = self.oui_db.lookup_mac(virt_bssid.0) {
-                                m.vendor_short.clone_from(&o.short_name);
+                                m.vendor_short.clear();
+                                m.vendor_short.push_str(o.short_name);
                             }
                             m
                         });

@@ -54,7 +54,7 @@ impl StationProfile {
         } else {
             OuiDatabase::embedded()
                 .lookup_mac(mac.0)
-                .map(|e| e.short_name.clone())
+                .map(|e| e.short_name.to_owned())
                 .unwrap_or_else(|| String::from("Unknown"))
         };
         Self {
