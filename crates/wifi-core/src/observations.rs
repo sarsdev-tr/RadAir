@@ -606,6 +606,7 @@ impl ObservationEngine {
                             b.meta.security,
                             SecurityLevel::Wpa2Personal
                                 | SecurityLevel::Wpa2Enterprise
+                                | SecurityLevel::Wpa2Wpa3Transition
                                 | SecurityLevel::Wpa3PersonalSae
                                 | SecurityLevel::Wpa3Enterprise
                                 | SecurityLevel::Owe

@@ -324,6 +324,7 @@ pub enum SecurityLevel {
     Wpa1Tkip,
     Wpa2Personal,
     Wpa2Enterprise,
+    Wpa2Wpa3Transition,
     Wpa3PersonalSae,
     Wpa3Enterprise,
 }
@@ -338,6 +339,7 @@ impl SecurityLevel {
             SecurityLevel::Wpa1Tkip => "WPA1-TKIP",
             SecurityLevel::Wpa2Personal => "WPA2-PSK",
             SecurityLevel::Wpa2Enterprise => "WPA2-ENT",
+            SecurityLevel::Wpa2Wpa3Transition => "WPA2/WPA3-Trans",
             SecurityLevel::Wpa3PersonalSae => "WPA3-SAE",
             SecurityLevel::Wpa3Enterprise => "WPA3-ENT",
         }
@@ -363,6 +365,9 @@ pub enum CipherSuite {
     Gcmp128,
     Gcmp256,
     Ccmp256,
+    BipGmac128,
+    BipGmac256,
+    BipCmac256,
     VendorSpecific([u8; 4]),
 }
 
