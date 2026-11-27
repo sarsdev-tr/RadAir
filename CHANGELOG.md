@@ -2,6 +2,31 @@
 
 All notable changes to RadAir are documented in this file.
 
+## [0.2.2] - 2026-11-28
+
+### Highlights
+- Made the desktop UI faster and smoother by debouncing filter edits, caching station/cluster and decryption work across frames, and backing the OUI vendor database with `Arc` slices for constant-time clones.
+- Added one-click clipboard copy buttons and context menu actions for BSSIDs, SSIDs, OUIs, and raw/decrypted frame hex dumps across the inspector, frame dissector, networks table, and Vendor-IE matrix.
+- Fixed enterprise multi-BSSID locally administered APs triggering false Evil Twin alerts, kept time-sliced measurement quality separate from full-trace packet loss, and aligned the WPA3 dissector cipher badge, `F_DATAPAD` hex bounds, What-If inspector, Spectrum panel, and diff `.dwell.csv` loading.
+- Fixed `radair-sensor --replay` so `--max-intervals` slices traces into `--interval` time windows and runs log retention pruning.
+
+### Added
+- One-click clipboard copy helpers (`copy_text_with_notice`, `compact_copy_button`, `kv_row_copyable`) with status footer feedback across `ui/{widgets.rs,inspector.rs,packets_view.rs,networks_view.rs,vendor_ie_view.rs}`.
+- Per-subcommand `--help` / `-h` usage output across `radair` and `radair-sensor` (`headless::subcommand_help`, `sensor::subcommand_help`).
+- Headless `egui::Context` UI smoke tests covering all five views, product states, inspector tabs, modals, and keyboard shortcuts (`crates/radair/src/ui/smoke_tests.rs`).
+- `radair-sensor` integration tests for `bench-gen`, `sensor --replay`, `trend`, and `--help` in `crates/radair/tests/golden_cli.rs`, plus regression tests for LAA multi-BSSID Evil Twin filtering, sliced quality summaries, filter debouncing, and replay window slicing.
+
+### Changed
+- Bumped workspace crates (`wifi-oui`, `wifi-core`, `wifi-capture`, `radair`) to `0.2.2` and refreshed golden CLI version strings (`crates/radair/tests/golden/`).
+- Backed `OuiDatabase` with `Arc<[([u8; 3], u16)]>` and `Arc<[(String, String)]>` (`crates/wifi-oui/src/oui_db.rs`), removed unused `serde` dependencies from `wifi-core` and `wifi-capture`, and consolidated duplicate Pcap/PcapNG, crypto, CLI parser, modal, and report-builder code paths.
+- Consolidated `/proc` process-tree sampling from `bench_kismet.py` into `scripts/bench_competitors.py --mode live`, removed `bench_kismet.py` and `bench_1m.sh`, consolidated per-release notes into `CHANGELOG.md`, trimmed duplicated tables in `docs/TEST_REPORT.md`, and removed duplicate macOS DMG sample capture and per-platform `SHA256SUMS.txt` steps from `.github/workflows/release.yml`.
+
+### Fixed
+- Prevented `has_laa_rogue_coexistence` (`crates/wifi-core/src/observations.rs`) from flagging legitimate enterprise multi-BSSID LAA APs with matching security and MFP capabilities as `EvilTwinSuspect`.
+- Added `MeasurementQualitySummary::build_for_slice` (`crates/wifi-core/src/loss.rs`) so time-sliced snapshots do not mix full-capture loss totals with sliced packet counts.
+- Updated `crates/radair/src/ui/packets_view.rs` to display the actual cipher label (`GCMP-128` / `GCMP-256` / `CCMP`) instead of a hardcoded WPA2 badge and to account for Radiotap `F_DATAPAD` padding in `compute_mac_header_len`.
+- Updated `ui/inspector.rs` to read `what_if_cache` when What-If simulation is active, `ui/spectrum_view.rs` to honor `SelectedEntity::Channel` and time-range slicing in `show_rssi_sparkline`, `state/mod.rs::compare_against_file` to load `.dwell.csv` sidecars, and `sensor.rs::execute_sensor` to slice `--replay` intervals and call `prune_old_sensor_logs`.
+
 ## [0.2.1] - 2026-11-27
 
 ### Highlights
