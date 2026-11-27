@@ -4,6 +4,11 @@ All notable changes to RadAir are documented in this file.
 
 ## [0.2.1] - 2026-11-27
 
+### Highlights
+- Fixed Linux live capture failing before opening the `pkexec` password prompt on systems where `/etc/sudoers.d` grants `NOPASSWD` to an unrelated utility, and deferred capture duration timers until the first packet or channel switch arrives.
+- Fixed `radair-sensor` exiting with status `0` when a live adapter disconnects after capture has started, allowing `systemd` (`Restart=on-failure`) to restart the daemon.
+- Fixed desktop UI post-capture WPA passphrase entry for captures with Radiotap `F_DATAPAD` padding and PTK-protected Group Key rotations, isolated A-MPDU airtime references per channel, and switched headless CLI file loading to a single PcapNG pass.
+
 ### Changed
 - Bumped workspace crates (`wifi-oui`, `wifi-core`, `wifi-capture`, `radair`) to `0.2.1` and refreshed golden CLI version strings (`crates/radair/tests/golden/`).
 - Decoded Radiotap headers once per frame via `parse_80211_frame_with_radiotap` and stopped falling back to `self.prev_ampdu_ref` across channels when `ch.1 > 0` (`crates/wifi-core/src/ieee80211.rs`, `crates/wifi-core/src/lib.rs`).
