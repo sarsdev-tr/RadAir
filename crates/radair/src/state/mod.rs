@@ -13,12 +13,12 @@ pub use reports::ReportExportOptions;
 #[cfg(test)]
 mod tests;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::Receiver;
 use wifi_capture::{
@@ -26,8 +26,9 @@ use wifi_capture::{
 };
 use wifi_core::{
     AnalysisSnapshot, BUCKET_DURATION_US, Band, CaptureAnalyzer, FcsFilterMode, FilterQuery,
-    MacAddr, Observation, ObservationEngine, PhysicalApKey, VendorIeKey, WhatIfConfig,
-    WhatIfResult, bootstrap_what_if_interval, simulate_what_if,
+    FingerprintCluster, MacAddr, Observation, ObservationEngine, ObservationSeverity,
+    PhysicalApKey, RfPolicyProfile, StationProfile, VendorIeKey, WhatIfConfig, WhatIfResult,
+    bootstrap_what_if_interval, simulate_what_if,
 };
 
 use crate::config::RadAirConfig;
@@ -151,6 +152,32 @@ impl PacketFilterMeta {
     }
 }
 
+pub(crate) const FILTER_DEBOUNCE_DURATION: Duration = Duration::from_millis(135);
+
+#[derive(Debug, Clone)]
+pub(crate) struct PacketDecryptCache {
+    pub trace_epoch: u64,
+    pub pkt_idx: usize,
+    pub key_revision: u64,
+    pub fcs_mode: FcsFilterMode,
+    pub result: Option<(Vec<u8>, String, &'static str)>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StationClusterCache {
+    pub snapshot_epoch: u64,
+    pub filter_text: String,
+    pub stations: Vec<StationProfile>,
+    pub clusters: Vec<FingerprintCluster>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AlertBucketCache {
+    pub snapshot_epoch: u64,
+    pub policy_profile: RfPolicyProfile,
+    pub buckets: BTreeMap<u64, ObservationSeverity>,
+}
+
 /// Cached output of `simulate_what_if` + re-evaluated observations so 60 FPS UI repaints
 /// avoid cloning `NodeTree` unless the snapshot or simulation parameters actually change.
 #[derive(Debug, Clone)]
@@ -221,8 +248,13 @@ pub struct RadAirState {
 
     pub filter_text: String,
     pub filter_dirty: bool,
+    pub filter_dirty_since: Option<Instant>,
     pub filter_invalid_tokens: Vec<String>,
     pub focus_filter_next_frame: bool,
+    pub wpa_key_revision: u64,
+    pub(crate) cached_station_clusters: Option<StationClusterCache>,
+    pub(crate) cached_alert_buckets: Option<AlertBucketCache>,
+    pub(crate) cached_packet_decrypt: Option<PacketDecryptCache>,
     pub time_range_start_us: Option<u64>,
     pub time_range_end_us: Option<u64>,
     pub raw_packets: VecDeque<(u64, Vec<u8>)>,
@@ -351,8 +383,13 @@ impl RadAirState {
             cached_packet_indices: Vec::new(),
             filter_text: String::new(),
             filter_dirty: false,
+            filter_dirty_since: None,
             filter_invalid_tokens: Vec::new(),
             focus_filter_next_frame: false,
+            wpa_key_revision: 0,
+            cached_station_clusters: None,
+            cached_alert_buckets: None,
+            cached_packet_decrypt: None,
             time_range_start_us: None,
             time_range_end_us: None,
             raw_packets: VecDeque::new(),
@@ -663,7 +700,10 @@ impl RadAirState {
         }
         self.snapshot_epoch = self.snapshot_epoch.saturating_add(1);
         self.what_if_cache = None;
+        self.cached_station_clusters = None;
+        self.cached_alert_buckets = None;
         self.filter_dirty = false;
+        self.filter_dirty_since = None;
         self.cached_packet_indices = self.matching_packet_indices();
         if let Some(sel) = self.selected_packet_idx {
             if !self.cached_packet_indices.contains(&sel) {
@@ -729,6 +769,103 @@ impl RadAirState {
             });
         }
         self.what_if_cache.as_ref()
+    }
+
+    /// Marks the filter input as edited and arms the debounce window before rescanning raw frames.
+    pub fn mark_filter_edited(&mut self) {
+        self.filter_dirty = true;
+        self.filter_dirty_since = Some(Instant::now());
+    }
+
+    /// Rebuilds the filtered snapshot once the debounce interval elapses; schedules a wakeup meanwhile.
+    pub fn flush_debounced_filter(&mut self, ctx: &egui::Context) {
+        let Some(since) = self.filter_dirty_since else {
+            return;
+        };
+        let elapsed = since.elapsed();
+        if elapsed >= FILTER_DEBOUNCE_DURATION {
+            self.rebuild_snapshot();
+        } else {
+            let remaining = FILTER_DEBOUNCE_DURATION
+                .saturating_sub(elapsed)
+                .max(Duration::from_millis(10));
+            ctx.request_repaint_after(remaining);
+        }
+    }
+
+    pub(crate) fn cached_matching_stations_and_clusters(
+        &mut self,
+    ) -> (&[StationProfile], &[FingerprintCluster]) {
+        let cache_hit = self.cached_station_clusters.as_ref().is_some_and(|c| {
+            c.snapshot_epoch == self.snapshot_epoch && c.filter_text == self.filter_text
+        });
+        if !cache_hit {
+            let stations = self.matching_stations();
+            let clusters = self.matching_fingerprint_clusters();
+            self.cached_station_clusters = Some(StationClusterCache {
+                snapshot_epoch: self.snapshot_epoch,
+                filter_text: self.filter_text.clone(),
+                stations,
+                clusters,
+            });
+        }
+        let cache = self
+            .cached_station_clusters
+            .as_ref()
+            .expect("station/cluster cache populated");
+        (&cache.stations, &cache.clusters)
+    }
+
+    pub(crate) fn cached_alert_buckets(&mut self) -> &BTreeMap<u64, ObservationSeverity> {
+        let policy_profile = self.analyzer.policy.profile;
+        let cache_hit = self.cached_alert_buckets.as_ref().is_some_and(|c| {
+            c.snapshot_epoch == self.snapshot_epoch && c.policy_profile == policy_profile
+        });
+        if !cache_hit {
+            let buckets = self
+                .analyzer
+                .store
+                .all_alert_buckets_with_policy(&self.analyzer.policy);
+            self.cached_alert_buckets = Some(AlertBucketCache {
+                snapshot_epoch: self.snapshot_epoch,
+                policy_profile,
+                buckets,
+            });
+        }
+        &self
+            .cached_alert_buckets
+            .as_ref()
+            .expect("alert bucket cache populated")
+            .buckets
+    }
+
+    pub(crate) fn cached_decrypted_packet(
+        &mut self,
+        pkt_idx: usize,
+        raw_bytes: &[u8],
+    ) -> Option<&(Vec<u8>, String, &'static str)> {
+        let cache_hit = self.cached_packet_decrypt.as_ref().is_some_and(|c| {
+            c.trace_epoch == self.trace_epoch
+                && c.pkt_idx == pkt_idx
+                && c.key_revision == self.wpa_key_revision
+                && c.fcs_mode == self.fcs_mode
+        });
+        if !cache_hit {
+            let result = self
+                .analyzer
+                .wpa_decryptor
+                .try_decrypt_frame_with_cipher(raw_bytes);
+            self.cached_packet_decrypt = Some(PacketDecryptCache {
+                trace_epoch: self.trace_epoch,
+                pkt_idx,
+                key_revision: self.wpa_key_revision,
+                fcs_mode: self.fcs_mode,
+                result,
+            });
+        }
+        self.cached_packet_decrypt
+            .as_ref()
+            .and_then(|c| c.result.as_ref())
     }
 
     pub fn select_entity(&mut self, entity: SelectedEntity, open_ie_tab: bool) {

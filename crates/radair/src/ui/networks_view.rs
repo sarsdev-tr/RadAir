@@ -2,7 +2,7 @@
 //! View Tab 2: 8-column Networks & Channels Table with 10-nibble Physical AP Grouping.
 
 use egui::{CornerRadius, Margin, RichText, Sense, Stroke, Ui};
-use wifi_core::{BssidNode, FingerprintCluster, ObservationEngine, StationProfile};
+use wifi_core::{BssidNode, ObservationEngine};
 
 use crate::state::{
     NetworkRow, NetworkSortColumn, NetworksSubView, RadAirState, SelectedEntity,
@@ -24,10 +24,18 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         .sum();
 
     let total_stations = state.analyzer.station_tracker.len();
-    let visible_stations = state.matching_stations();
-    let visible_station_count = visible_stations.len();
-    let clusters = state.matching_fingerprint_clusters();
-    let cluster_count = clusters.len();
+    let cached_counts = if state.networks_subview == NetworksSubView::StationsProbes {
+        let (stations, clusters) = state.cached_matching_stations_and_clusters();
+        Some((stations.len(), clusters.len()))
+    } else {
+        state
+            .cached_station_clusters
+            .as_ref()
+            .filter(|c| {
+                c.snapshot_epoch == state.snapshot_epoch && c.filter_text == state.filter_text
+            })
+            .map(|c| (c.stations.len(), c.clusters.len()))
+    };
 
     ui.horizontal(|ui| {
         if industrial_button(
@@ -51,9 +59,13 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         {
             state.networks_subview = NetworksSubView::FlatBssid;
         }
+        let sta_tab_lbl = match cached_counts {
+            Some((vis_cnt, _)) => format!("Stations & IE Clusters ({vis_cnt})"),
+            None => format!("Stations & IE Clusters ({total_stations})"),
+        };
         if industrial_button(
             ui,
-            &format!("Stations & IE Clusters ({visible_station_count})"),
+            &sta_tab_lbl,
             state.networks_subview == NetworksSubView::StationsProbes,
         )
         .on_hover_text(
@@ -64,29 +76,40 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             state.networks_subview = NetworksSubView::StationsProbes;
         }
         ui.separator();
-        let sta_summary = if visible_station_count != total_stations {
-            format!("{visible_station_count}/{total_stations} STAs")
-        } else {
-            format!("{visible_station_count} STAs")
-        };
-        ui.label(
-            RichText::new(format!(
-                "{} BSSID · {} Channels · {} · {} IE Clusters",
+        let summary_txt = match cached_counts {
+            Some((vis_cnt, cl_cnt)) => {
+                let sta_summary = if vis_cnt != total_stations {
+                    format!("{vis_cnt}/{total_stations} STAs")
+                } else {
+                    format!("{vis_cnt} STAs")
+                };
+                format!(
+                    "{} BSSID · {} Channels · {} · {} IE Clusters",
+                    total_bssids,
+                    state.snapshot.tree.channels.len(),
+                    sta_summary,
+                    cl_cnt,
+                )
+            }
+            None => format!(
+                "{} BSSID · {} Channels · {} STAs",
                 total_bssids,
                 state.snapshot.tree.channels.len(),
-                sta_summary,
-                cluster_count,
-            ))
-            .monospace()
-            .size(12.0)
-            .color(ThemeTokens::TEXT_SECONDARY),
+                total_stations,
+            ),
+        };
+        ui.label(
+            RichText::new(summary_txt)
+                .monospace()
+                .size(12.0)
+                .color(ThemeTokens::TEXT_SECONDARY),
         );
     });
 
     ui.add_space(6.0);
 
     if state.networks_subview == NetworksSubView::StationsProbes {
-        show_stations_and_clusters(ui, state, &clusters, &visible_stations);
+        show_stations_and_clusters(ui, state);
         return;
     }
 
@@ -453,16 +476,18 @@ fn draw_bssid_row(ui: &mut Ui, b: &BssidNode, is_selected: bool, has_critical_ob
     row_resp.clicked()
 }
 
-fn show_stations_and_clusters(
-    ui: &mut Ui,
-    state: &mut RadAirState,
-    clusters: &[FingerprintCluster],
-    stations: &[StationProfile],
-) {
+fn show_stations_and_clusters(ui: &mut Ui, state: &mut RadAirState) {
     let selected_mac = match state.selected {
         SelectedEntity::ProbeStation(m) | SelectedEntity::Client { client: m, .. } => Some(m),
         _ => None,
     };
+    let _ = state.cached_matching_stations_and_clusters();
+    let Some(cache) = state.cached_station_clusters.as_ref() else {
+        return;
+    };
+    let clusters = &cache.clusters;
+    let stations = &cache.stations;
+    let mut clicked_cluster_mac: Option<wifi_core::MacAddr> = None;
 
     if !clusters.is_empty() {
         egui::Frame::new()
@@ -515,7 +540,7 @@ fn show_stations_and_clusters(
                             if industrial_button(ui, &mac.to_string(), selected_mac == Some(mac))
                                 .clicked()
                             {
-                                state.select_entity(SelectedEntity::ProbeStation(mac), false);
+                                clicked_cluster_mac = Some(mac);
                             }
                         }
                     });
@@ -725,7 +750,7 @@ fn show_stations_and_clusters(
         })
         .inner;
 
-    if let Some(mac) = clicked_sta {
+    if let Some(mac) = clicked_sta.or(clicked_cluster_mac) {
         state.select_entity(SelectedEntity::ProbeStation(mac), false);
     }
 }

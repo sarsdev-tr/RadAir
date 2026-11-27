@@ -426,7 +426,12 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                                 state.focus_filter_next_frame = false;
                             }
                             if filter_resp.changed() {
-                                state.filter_dirty = true;
+                                state.mark_filter_edited();
+                            }
+                            if state.filter_dirty
+                                && filter_resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
                                 state.rebuild_snapshot();
                             }
                             if !state.filter_text.is_empty()
@@ -435,7 +440,6 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                                     .clicked()
                             {
                                 state.filter_text.clear();
-                                state.filter_dirty = true;
                                 state.rebuild_snapshot();
                             }
                             if !state.filter_invalid_tokens.is_empty() {

@@ -601,6 +601,8 @@ impl RadAirState {
         if raw_cfg.is_empty() {
             self.wpa_modal_error = None;
             self.analyzer.wpa_decryptor.clear_keys();
+            self.wpa_key_revision = self.wpa_key_revision.saturating_add(1);
+            self.cached_packet_decrypt = None;
             self.rebuild_snapshot();
             self.status_notice = Some("WPA2/WPA3 decryption keys cleared.".into());
             return;
@@ -620,6 +622,8 @@ impl RadAirState {
                     .observe_eapol_from_raw_frame(pkt_bytes, &frame);
             }
         }
+        self.wpa_key_revision = self.wpa_key_revision.saturating_add(1);
+        self.cached_packet_decrypt = None;
         self.rebuild_snapshot();
         self.status_notice = Some(format!(
             "Decryption keyring applied ({loaded_entries} entry/entries): {} handshake(s), {} TK(s), {} GTK(s).",
