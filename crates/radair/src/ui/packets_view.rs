@@ -399,15 +399,14 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
 
             ui.separator();
 
-            let decrypted_payload = parsed
+            let needs_decrypt = parsed
                 .as_ref()
-                .filter(|f| f.protected && f.kind == FrameKind::Data)
-                .and_then(|_| {
-                    state
-                        .analyzer
-                        .wpa_decryptor
-                        .try_decrypt_frame_with_cipher(&data)
-                });
+                .is_some_and(|f| f.protected && f.kind == FrameKind::Data);
+            let decrypted_payload = if needs_decrypt {
+                state.cached_decrypted_packet(raw_idx, &data).cloned()
+            } else {
+                None
+            };
 
             if let Some((ref pt_bytes, ref pt_summary, cipher_label)) = decrypted_payload {
                 ui.horizontal_wrapped(|ui| {

@@ -68,7 +68,8 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         state.treemap_color,
         &state.selected,
     );
-    let obs_chips: Vec<Observation> = active_observations.to_vec();
+    let has_obs_chips = !active_observations.is_empty();
+    let obs_chips_reserve = if has_obs_chips { 42.0 } else { 0.0 };
     let sim_summary_readout = state
         .what_if_enabled
         .then_some(state.what_if_cache.as_ref())
@@ -94,19 +95,6 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                 top_delta,
             )
         });
-
-    // Lookup for PhysicalAp click in active_tree without holding borrow across UI callbacks
-    let phys_ap_first_bssid: Vec<((Band, u8, PhysicalApKey), MacAddr)> = active_tree
-        .channels
-        .iter()
-        .flat_map(|ch| {
-            ch.physical_aps.iter().filter_map(move |ap| {
-                ap.bssids
-                    .first()
-                    .map(|b| ((ch.band, ch.channel, ap.key), b.meta.bssid))
-            })
-        })
-        .collect();
 
     // 2. Breadcrumb (left horizontal scroll) + Color/What-If buttons (pinned right)
     ui.horizontal(|ui| {
@@ -342,9 +330,8 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     ui.add_space(6.0);
 
     // 3. Interactive Squarified Treemap Canvas
-    let obs_chip_reserve = if obs_chips.is_empty() { 0.0 } else { 42.0 };
     let avail = ui.available_rect_before_wrap();
-    let map_h = (avail.height() - obs_chip_reserve - 6.0).max(120.0);
+    let map_h = (avail.height() - obs_chips_reserve - 6.0).max(120.0);
     let map_rect = Rect::from_min_size(avail.min, egui::vec2(avail.width().max(100.0), map_h));
 
     if items.is_empty() {
@@ -463,11 +450,8 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                 }
                 CellTarget::PhysicalAp(band, ch, key) => {
                     state.drill_level = TreemapDrillLevel::PhysicalAp(band, ch, key);
-                    if let Some((_, first_b)) = phys_ap_first_bssid
-                        .iter()
-                        .find(|((b, c, k), _)| *b == band && *c == ch && *k == key)
-                    {
-                        state.select_entity(SelectedEntity::Bssid(*first_b), false);
+                    if let Some(first_b) = first_physical_ap_bssid(state, band, ch, key) {
+                        state.select_entity(SelectedEntity::Bssid(first_b), false);
                     }
                 }
                 CellTarget::Bssid(bssid) => {
@@ -484,10 +468,9 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         } else if let Some(target) = clicked_target {
             let entity = match target {
                 CellTarget::Channel(band, ch) => Some(SelectedEntity::Channel(band, ch)),
-                CellTarget::PhysicalAp(band, ch, key) => phys_ap_first_bssid
-                    .iter()
-                    .find(|((b, c, k), _)| *b == band && *c == ch && *k == key)
-                    .map(|(_, first_b)| SelectedEntity::Bssid(*first_b)),
+                CellTarget::PhysicalAp(band, ch, key) => {
+                    first_physical_ap_bssid(state, band, ch, key).map(SelectedEntity::Bssid)
+                }
                 CellTarget::Bssid(bssid) | CellTarget::ApOverhead(bssid) => {
                     Some(SelectedEntity::Bssid(bssid))
                 }
@@ -528,46 +511,78 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     }
 
     // 4. Compact Interactive Observation Alert Strip (below Treemap)
-    if !obs_chips.is_empty() {
+    if has_obs_chips {
         ui.add_space(4.0);
-        egui::ScrollArea::horizontal()
-            .id_salt("obs_strip")
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("OBSERVATIONS:")
-                            .size(11.0)
-                            .strong()
-                            .color(ThemeTokens::TEXT_SECONDARY),
-                    );
-                    for obs in obs_chips {
-                        let col = ThemeTokens::severity_color(obs.severity);
-                        let lbl = format!("[{}] CH {}", obs.kind.code(), obs.channel);
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(lbl).monospace().size(11.0).color(col),
+        let mut clicked_chip: Option<SelectedEntity> = None;
+        {
+            let active_obs: &[Observation] = state
+                .what_if_enabled
+                .then_some(state.what_if_cache.as_ref())
+                .flatten()
+                .filter(|_| state.what_if_config.is_active())
+                .and_then(|entry| entry.observations.as_deref())
+                .unwrap_or(&state.snapshot.observations);
+            egui::ScrollArea::horizontal()
+                .id_salt("obs_strip")
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("OBSERVATIONS:")
+                                .size(11.0)
+                                .strong()
+                                .color(ThemeTokens::TEXT_SECONDARY),
+                        );
+                        for obs in active_obs {
+                            let col = ThemeTokens::severity_color(obs.severity);
+                            let lbl = format!("[{}] CH {}", obs.kind.code(), obs.channel);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(lbl).monospace().size(11.0).color(col),
+                                    )
+                                    .fill(col.gamma_multiply(0.14))
+                                    .stroke(Stroke::new(1.0_f32, col))
+                                    .corner_radius(CornerRadius::same(2)),
                                 )
-                                .fill(col.gamma_multiply(0.14))
-                                .stroke(Stroke::new(1.0_f32, col))
-                                .corner_radius(CornerRadius::same(2)),
-                            )
-                            .on_hover_text(format!("{}\n{}", obs.title, obs.recommendation))
-                            .clicked()
-                        {
-                            if let Some(bssid) = obs.bssid {
-                                state.select_entity(SelectedEntity::Bssid(bssid), false);
-                            } else {
-                                state.select_entity(
-                                    SelectedEntity::Channel(obs.band, obs.channel),
-                                    false,
-                                );
+                                .on_hover_text(format!("{}\n{}", obs.title, obs.recommendation))
+                                .clicked()
+                            {
+                                clicked_chip = Some(if let Some(bssid) = obs.bssid {
+                                    SelectedEntity::Bssid(bssid)
+                                } else {
+                                    SelectedEntity::Channel(obs.band, obs.channel)
+                                });
                             }
                         }
-                    }
+                    });
                 });
-            });
+        }
+        if let Some(sel) = clicked_chip {
+            state.select_entity(sel, false);
+        }
     }
+}
+
+fn first_physical_ap_bssid(
+    state: &RadAirState,
+    band: Band,
+    channel: u8,
+    key: PhysicalApKey,
+) -> Option<MacAddr> {
+    let active_ap_tree = state
+        .what_if_enabled
+        .then_some(state.what_if_cache.as_ref())
+        .flatten()
+        .filter(|_| state.what_if_config.is_active())
+        .map(|entry| &entry.result.simulated_tree)
+        .unwrap_or(&state.snapshot.tree);
+    active_ap_tree
+        .channels
+        .iter()
+        .find(|c| c.band == band && c.channel == channel)
+        .and_then(|c| c.physical_aps.iter().find(|ap| ap.key == key))
+        .and_then(|ap| ap.bssids.first())
+        .map(|b| b.meta.bssid)
 }
 
 fn show_kpi_strip(

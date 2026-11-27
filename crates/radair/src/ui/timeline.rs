@@ -13,10 +13,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     if bucket_count == 0 {
         return;
     }
-    let alert_buckets = state
-        .analyzer
-        .store
-        .all_alert_buckets_with_policy(&state.analyzer.policy);
+    let alert_buckets = state.cached_alert_buckets().clone();
 
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
@@ -97,16 +94,16 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             StrokeKind::Inside,
         );
 
-        let buckets: Vec<_> = state.analyzer.store.buckets().iter().collect();
+        let buckets = state.analyzer.store.buckets();
         let max_airtime = buckets
-            .iter()
-            .map(|(_, b)| b.totals.total_airtime_us)
+            .values()
+            .map(|b| b.totals.total_airtime_us)
             .max()
             .unwrap_or(1)
             .max(1) as f32;
 
-        let min_idx = buckets.first().map(|(i, _)| **i).unwrap_or(0);
-        let max_idx = buckets.last().map(|(i, _)| **i).unwrap_or(0);
+        let min_idx = buckets.first_key_value().map(|(i, _)| *i).unwrap_or(0);
+        let max_idx = buckets.last_key_value().map(|(i, _)| *i).unwrap_or(0);
         // Guard against mixed epoch-zero vs Unix-epoch traces collapsing the scrubber
         let raw_span = max_idx.saturating_sub(min_idx).saturating_add(1);
         let use_compressed = raw_span > 86_400;
@@ -117,7 +114,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         };
         let slot_w = (bar_rect.width() - 4.0) / span as f32;
 
-        for (slot_pos, &(&idx, b)) in buckets.iter().enumerate() {
+        for (slot_pos, (&idx, b)) in buckets.iter().enumerate() {
             let rel = if use_compressed {
                 slot_pos
             } else {
@@ -228,7 +225,11 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         };
         let slot_to_bucket = |slot_idx: usize| -> u64 {
             if use_compressed {
-                buckets.get(slot_idx).map(|(i, _)| **i).unwrap_or(min_idx)
+                buckets
+                    .keys()
+                    .nth(slot_idx)
+                    .copied()
+                    .unwrap_or(min_idx)
             } else {
                 min_idx + slot_idx as u64
             }
@@ -239,10 +240,10 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         let hover_tip = pointer_pos.filter(|p| bar_rect.contains(*p)).and_then(|pos| {
             let slot_idx = pos_to_slot(pos.x);
             let b_opt = if use_compressed {
-                buckets.get(slot_idx).map(|(i, b)| (**i, *b))
+                buckets.iter().nth(slot_idx).map(|(i, b)| (*i, b))
             } else {
                 let idx = min_idx + slot_idx as u64;
-                state.analyzer.store.buckets().get(&idx).map(|b| (idx, b))
+                buckets.get(&idx).map(|b| (idx, b))
             };
             b_opt.map(|(idx, b)| {
                 let alert_line = match alert_buckets.get(&idx) {

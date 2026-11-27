@@ -291,6 +291,7 @@ impl eframe::App for RadAirApp {
         }
 
         self.state.poll_worker(ctx);
+        self.state.flush_debounced_filter(ctx);
         self.state.handle_keyboard_shortcuts(ctx);
 
         // Support drag-and-drop opening of .pcap/.pcapng/.cap files across Windows/Linux/macOS.

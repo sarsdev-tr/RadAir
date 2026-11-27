@@ -261,13 +261,16 @@ fn show_channel_inspector(ui: &mut Ui, state: &mut RadAirState, band: wifi_core:
     }
 }
 
-fn show_bssid_inspector(ui: &mut Ui, state: &mut RadAirState, bssid: MacAddr) {
-    let Some(node) = active_tree(state)
-        .all_bssids()
-        .into_iter()
+fn find_bssid_node(tree: &wifi_core::NodeTree, bssid: MacAddr) -> Option<&wifi_core::BssidNode> {
+    tree.channels
+        .iter()
+        .flat_map(|ch| ch.physical_aps.iter())
+        .flat_map(|ap| ap.bssids.iter())
         .find(|b| b.meta.bssid == bssid)
-        .cloned()
-    else {
+}
+
+fn show_bssid_inspector(ui: &mut Ui, state: &mut RadAirState, bssid: MacAddr) {
+    let Some(node) = find_bssid_node(active_tree(state), bssid).cloned() else {
         ui.label("Selected BSSID has no frames in this time slice.");
         return;
     };
@@ -362,8 +365,10 @@ fn show_bssid_inspector(ui: &mut Ui, state: &mut RadAirState, bssid: MacAddr) {
 
             // Multi-BSSID siblings sharing the same 10-nibble PhysicalApKey in the active view
             let siblings: Vec<(MacAddr, String)> = active_tree(state)
-                .all_bssids()
-                .into_iter()
+                .channels
+                .iter()
+                .flat_map(|ch| ch.physical_aps.iter())
+                .flat_map(|ap| ap.bssids.iter())
                 .filter(|b| {
                     b.meta.physical_ap == node.meta.physical_ap
                         && b.meta.band == node.meta.band
@@ -485,21 +490,20 @@ fn show_client_inspector(
     bssid: MacAddr,
     client_mac: MacAddr,
 ) {
-    let b_node = active_tree(state)
-        .all_bssids()
-        .into_iter()
-        .find(|b| b.meta.bssid == bssid)
-        .cloned();
-    if let Some(ref ap) = b_node {
-        if industrial_button(ui, &format!("← Back to AP ({})", ap.meta.ssid), false).clicked() {
+    let (ap_ssid, cl) = match find_bssid_node(active_tree(state), bssid) {
+        Some(ap) => (
+            Some(ap.meta.ssid.clone()),
+            ap.clients.iter().find(|c| c.mac == client_mac).cloned(),
+        ),
+        None => (None, None),
+    };
+    if let Some(ref ssid) = ap_ssid {
+        if industrial_button(ui, &format!("← Back to AP ({ssid})"), false).clicked() {
             state.select_entity(SelectedEntity::Bssid(bssid), false);
         }
         ui.add_space(6.0);
     }
 
-    let cl = b_node
-        .as_ref()
-        .and_then(|ap| ap.clients.iter().find(|c| c.mac == client_mac).cloned());
     let Some(cl) = cl else {
         kv_row(ui, "Station MAC", &client_mac.to_string());
         ui.add_space(4.0);

@@ -1038,3 +1038,51 @@ fn json_reports_sanitize_non_finite_floats() {
     assert!(!json.contains(": -inf"));
     assert!(json.contains("\"utilization_pct\": 0.00"));
 }
+
+#[test]
+fn filter_debounce_and_ui_derivation_caches_reuse_results() {
+    let mut state = RadAirState::new_headless(wifi_core::RfPolicyProfile::Default);
+    state.load_sample_capture();
+    let base_epoch = state.snapshot_epoch;
+
+    state.filter_text = "band:5".into();
+    state.mark_filter_edited();
+    assert!(state.filter_dirty);
+    assert!(state.filter_dirty_since.is_some());
+    assert_eq!(state.snapshot_epoch, base_epoch);
+
+    let ctx = egui::Context::default();
+    state.flush_debounced_filter(&ctx);
+    assert!(state.filter_dirty, "debounce must not flush immediately");
+
+    // Backdating timestamp triggers flush on next frame
+    state.filter_dirty_since = Some(Instant::now() - std::time::Duration::from_millis(200));
+    state.flush_debounced_filter(&ctx);
+    assert!(!state.filter_dirty);
+    assert_eq!(state.snapshot_epoch, base_epoch + 1);
+
+    let (st_cnt, cl_cnt) = {
+        let (st, cl) = state.cached_matching_stations_and_clusters();
+        (st.len(), cl.len())
+    };
+    assert!(st_cnt > 0);
+    let _ = state.cached_alert_buckets();
+    assert!(state.cached_alert_buckets.is_some());
+    assert!(state.cached_station_clusters.is_some());
+    assert_eq!(
+        state
+            .cached_station_clusters
+            .as_ref()
+            .expect("cache populated")
+            .clusters
+            .len(),
+        cl_cnt
+    );
+
+    let rev0 = state.wpa_key_revision;
+    state.wpa_psk_input = "Corp-Voice:radair2026".into();
+    state.apply_wpa_psk();
+    assert!(state.wpa_key_revision > rev0);
+    assert!(state.cached_station_clusters.is_none());
+    assert!(state.cached_alert_buckets.is_none());
+}
