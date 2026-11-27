@@ -274,6 +274,7 @@ pub struct SecurityInfo {
     pub mfp_capable: bool,
     pub mfp_required: bool,
     pub group_cipher: Option<CipherSuite>,
+    pub group_mgmt_cipher: Option<CipherSuite>,
     pub pairwise_ciphers: Vec<CipherSuite>,
     pub akm_suites: Vec<AkmSuite>,
     pub level: Option<SecurityLevel>,
@@ -295,15 +296,25 @@ impl SecurityInfo {
             if self.akm_suites.contains(&AkmSuite::Owe) {
                 return SecurityLevel::Owe;
             }
-            if self.akm_suites.contains(&AkmSuite::Sae)
-                || self.akm_suites.contains(&AkmSuite::FtSae)
-                || self.akm_suites.contains(&AkmSuite::SaeExtKey)
-                || self.akm_suites.contains(&AkmSuite::FtSaeExtKey)
-            {
+            let has_sae = self.akm_suites.iter().any(|a| {
+                matches!(
+                    a,
+                    AkmSuite::Sae | AkmSuite::FtSae | AkmSuite::SaeExtKey | AkmSuite::FtSaeExtKey
+                )
+            });
+            let has_psk = self
+                .akm_suites
+                .iter()
+                .any(|a| matches!(a, AkmSuite::Psk | AkmSuite::FtPsk | AkmSuite::PskSha256));
+            if has_sae && has_psk {
+                return SecurityLevel::Wpa2Wpa3Transition;
+            }
+            if has_sae {
                 return SecurityLevel::Wpa3PersonalSae;
             }
             if self.akm_suites.contains(&AkmSuite::SuiteB192)
                 || self.akm_suites.contains(&AkmSuite::FtDot1XSha384)
+                || (self.akm_suites.contains(&AkmSuite::Dot1XSha256) && self.mfp_required)
             {
                 return SecurityLevel::Wpa3Enterprise;
             }
@@ -366,6 +377,9 @@ fn parse_cipher(suite: [u8; 4]) -> CipherSuite {
             8 => CipherSuite::Gcmp128,
             9 => CipherSuite::Gcmp256,
             10 => CipherSuite::Ccmp256,
+            11 => CipherSuite::BipGmac128,
+            12 => CipherSuite::BipGmac256,
+            13 => CipherSuite::BipCmac256,
             _ => CipherSuite::VendorSpecific(suite),
         }
     } else {
@@ -401,12 +415,11 @@ fn parse_akm(suite: [u8; 4]) -> AkmSuite {
     }
 }
 
-fn parse_rsn_body(payload: &[u8], sec: &mut SecurityInfo) -> String {
+fn parse_group_pairwise_akm(payload: &[u8], sec: &mut SecurityInfo) -> Option<usize> {
     if payload.len() < 2 {
-        return "Malformed RSN".into();
+        return None;
     }
-    sec.has_rsn = true;
-    let mut off = 2usize; // skip version
+    let mut off = 2usize; // skip 2B version
     if off + 4 <= payload.len() {
         let g = [
             payload[off],
@@ -451,10 +464,34 @@ fn parse_rsn_body(payload: &[u8], sec: &mut SecurityInfo) -> String {
             off += 4;
         }
     }
+    Some(off)
+}
+
+fn parse_rsn_body(payload: &[u8], sec: &mut SecurityInfo) -> String {
+    let Some(mut off) = parse_group_pairwise_akm(payload, sec) else {
+        return "Malformed RSN".into();
+    };
+    sec.has_rsn = true;
     if off + 2 <= payload.len() {
         let caps = u16::from_le_bytes([payload[off], payload[off + 1]]);
         sec.mfp_required = (caps & 0x0040) != 0;
         sec.mfp_capable = (caps & 0x0080) != 0;
+        off += 2;
+        if off + 2 <= payload.len() {
+            let pmkid_cnt = usize::from(u16::from_le_bytes([payload[off], payload[off + 1]]));
+            off = off
+                .saturating_add(2)
+                .saturating_add(pmkid_cnt.saturating_mul(16));
+            if off + 4 <= payload.len() {
+                let gmc = [
+                    payload[off],
+                    payload[off + 1],
+                    payload[off + 2],
+                    payload[off + 3],
+                ];
+                sec.group_mgmt_cipher = Some(parse_cipher(gmc));
+            }
+        }
     }
     format!(
         "{:?} (MFP={})",
@@ -767,6 +804,9 @@ pub fn parse_ies(ie_bytes: &[u8], privacy_bit: bool) -> ParsedIeList {
                 let decoded = decode_vendor_ie(payload);
                 if decoded.oui == [0x00, 0x50, 0xF2] && decoded.vendor_type == Some(0x01) {
                     out.security.has_wpa1 = true;
+                    if !out.security.has_rsn && payload.len() >= 6 {
+                        let _ = parse_group_pairwise_akm(&payload[4..], &mut out.security);
+                    }
                 }
                 if decoded.oui == [0x00, 0x50, 0xF2] && decoded.vendor_type == Some(0x02) {
                     out.amendments.dot11e = true;
@@ -1101,5 +1141,64 @@ mod tests {
         assert!(parsed.mld_emlsr_capable);
         assert_eq!(parsed.channel_width_mhz, 320);
         assert_eq!(parsed.eht_disabled_subchannel_bitmap, Some(0x000C));
+    }
+
+    #[test]
+    fn parses_wpa2_wpa3_transition_wpa3_ent_group_mgmt_cipher_and_wpa1_suites() {
+        // 1. WPA2/WPA3 Transition Mode (AKM PSK + SAE) + 1 PMKID + Group Mgmt BIP-GMAC-256
+        let mut rsn_trans = vec![
+            0x01, 0x00, // version 1
+            0x00, 0x0F, 0xAC, 0x04, // group CCMP-128
+            0x01, 0x00, 0x00, 0x0F, 0xAC, 0x04, // pairwise CCMP-128
+            0x02, 0x00, // 2 AKMs: PSK (2) + SAE (8)
+            0x00, 0x0F, 0xAC, 0x02, 0x00, 0x0F, 0xAC, 0x08, 0x80,
+            0x00, // RSN Caps: MFP-Capable
+            0x01, 0x00, // 1 PMKID
+        ];
+        rsn_trans.extend_from_slice(&[0xAA; 16]);
+        rsn_trans.extend_from_slice(&[0x00, 0x0F, 0xAC, 12]); // BIP-GMAC-256
+        let ies_trans = [&[0x30u8, rsn_trans.len() as u8][..], &rsn_trans].concat();
+        let parsed_trans = parse_ies(&ies_trans, true);
+        assert_eq!(
+            parsed_trans.security.level,
+            Some(SecurityLevel::Wpa2Wpa3Transition)
+        );
+        assert_eq!(
+            parsed_trans.security.group_mgmt_cipher,
+            Some(CipherSuite::BipGmac256)
+        );
+
+        // 2. Standard WPA3-Enterprise: Dot1X-SHA256 + MFP-Required
+        let rsn_ent = [
+            0x01, 0x00, // version
+            0x00, 0x0F, 0xAC, 0x04, // group CCMP-128
+            0x01, 0x00, 0x00, 0x0F, 0xAC, 0x04, // pairwise CCMP-128
+            0x01, 0x00, 0x00, 0x0F, 0xAC, 0x05, // AKM Dot1X-SHA256
+            0xC0, 0x00, // RSN Caps: MFP-Required + MFP-Capable
+        ];
+        let ies_ent = [&[0x30u8, rsn_ent.len() as u8][..], &rsn_ent].concat();
+        let parsed_ent = parse_ies(&ies_ent, true);
+        assert_eq!(
+            parsed_ent.security.level,
+            Some(SecurityLevel::Wpa3Enterprise)
+        );
+
+        // 3. WPA1 IE parses group, pairwise, and AKM suites
+        let wpa1_ent = [
+            0x00, 0x50, 0xF2, 0x01, // MS WPA OUI + type 1
+            0x01, 0x00, // version 1
+            0x00, 0x50, 0xF2, 0x02, // Group TKIP
+            0x01, 0x00, 0x00, 0x50, 0xF2, 0x04, // Unicast CCMP-128
+            0x01, 0x00, 0x00, 0x50, 0xF2, 0x01, // AKM 802.1X
+        ];
+        let ies_wpa1 = [&[0xDDu8, wpa1_ent.len() as u8][..], &wpa1_ent].concat();
+        let parsed_wpa1 = parse_ies(&ies_wpa1, true);
+        assert!(parsed_wpa1.security.has_wpa1);
+        assert_eq!(parsed_wpa1.security.group_cipher, Some(CipherSuite::Tkip));
+        assert_eq!(
+            parsed_wpa1.security.pairwise_ciphers,
+            vec![CipherSuite::Ccmp128]
+        );
+        assert_eq!(parsed_wpa1.security.akm_suites, vec![AkmSuite::Dot1X]);
     }
 }
