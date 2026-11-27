@@ -1,5 +1,5 @@
 {
-  "provenance": {"radair_version":"0.2.2","git_commit":"untracked","cli_args":"validate --scenario /tmp/radair_golden_whatif_scenario.json --before --sample --after --sample","filter_dsl":null,"policy_profile":"default","input_source":"Sample RF Capture (3156 frames)","input_bytes":4476228,"input_sha256":"ad131ab3c87abeda48c3b6d54896a18d91259e9d303c4c54a595c32b4594352c","adapter_model":null,"driver_name":null,"kernel_release":null,"pcapng_shb_hardware":null,"pcapng_shb_os":null,"pcapng_if_name":null,"anonymized_macs":false,"keep_oui":false,"deterministic":true,"generated_unix_s":null},
+  "provenance": {"radair_version":"0.3.0","git_commit":"untracked","cli_args":"validate --scenario /tmp/radair_golden_whatif_scenario.json --before --sample --after --sample","filter_dsl":null,"policy_profile":"default","input_source":"Sample RF Capture (3156 frames)","input_bytes":4476228,"input_sha256":"ad131ab3c87abeda48c3b6d54896a18d91259e9d303c4c54a595c32b4594352c","adapter_model":null,"driver_name":null,"kernel_release":null,"pcapng_shb_hardware":null,"pcapng_shb_os":null,"pcapng_if_name":null,"anonymized_macs":false,"keep_oui":false,"deterministic":true,"generated_unix_s":null},
   "mean_channel_abs_error_pp": 2.70,
   "ci_low_pct": 17.75,
   "ci_high_pct": 20.14,
