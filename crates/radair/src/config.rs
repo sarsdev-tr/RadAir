@@ -301,8 +301,16 @@ mod tests {
         let (fallback, warning) = RadAirConfig::load_from_path_with_warning(&tmp);
         assert_eq!(fallback.rf_profile(), RfPolicyProfile::Default);
         assert!(fallback.loaded_from_corrupt);
-        assert!(warning.as_deref().is_some_and(|w| w.contains("Invalid TOML")));
-        assert!(!fallback.save_to_path_if_safe(&tmp).expect("skip corrupt save"));
+        assert!(
+            warning
+                .as_deref()
+                .is_some_and(|w| w.contains("Invalid TOML"))
+        );
+        assert!(
+            !fallback
+                .save_to_path_if_safe(&tmp)
+                .expect("skip corrupt save")
+        );
         assert_eq!(std::fs::read_to_string(&tmp).unwrap(), broken_toml);
 
         let _ = std::fs::remove_file(&tmp);
