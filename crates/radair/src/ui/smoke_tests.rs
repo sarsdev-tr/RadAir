@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Headless `egui::Context` UI smoke tests covering views, product states, inspector,
+//! modals, What-If overlays, and keyboard shortcuts.
+
+use egui::{Event, Key, Modifiers, RawInput, Rect};
+use wifi_capture::{ActionableCaptureError, CaptureProgress};
+
+use crate::state::{
+    InspectorTab, NetworksSubView, ProductState, RadAirState, SelectedEntity, TreemapDrillLevel,
+    ViewMode,
+};
+use crate::theme::apply_industrial_theme;
+use crate::ui;
+
+fn make_raw_input(events: Vec<Event>, modifiers: Modifiers) -> RawInput {
+    RawInput {
+        screen_rect: Some(Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1440.0, 860.0),
+        )),
+        modifiers,
+        events,
+        ..Default::default()
+    }
+}
+
+fn run_single_frame_with_mods(
+    ctx: &egui::Context,
+    state: &mut RadAirState,
+    events: Vec<Event>,
+    modifiers: Modifiers,
+) {
+    let input = make_raw_input(events, modifiers);
+    let output = ctx.run(input, |ctx| {
+        state.flush_debounced_filter(ctx);
+        state.handle_keyboard_shortcuts(ctx);
+
+        egui::TopBottomPanel::top("top_command_bar")
+            .exact_height(40.0)
+            .show(ctx, |ui| {
+                ui::top_bar::show(ui, state);
+            });
+        egui::TopBottomPanel::bottom("status_footer")
+            .exact_height(26.0)
+            .show(ctx, |ui| {
+                ui::status_footer::show(ui, state);
+            });
+        if state.analyzer.store.bucket_count() > 0 {
+            egui::TopBottomPanel::top("timeline_scrubber")
+                .exact_height(56.0)
+                .show(ctx, |ui| {
+                    ui::timeline::show(ui, state);
+                });
+        }
+        if state.selected != SelectedEntity::None {
+            egui::SidePanel::right("context_inspector")
+                .default_width(360.0)
+                .show(ctx, |ui| {
+                    ui::inspector::show(ui, state);
+                });
+        }
+        egui::CentralPanel::default().show(ctx, |ui| match &state.product_state {
+            ProductState::Loading(prog) => {
+                let p = *prog;
+                let lbl = state.source_label.clone();
+                ui::widgets::loading_progress_panel(ui, &p, &lbl);
+            }
+            ProductState::Empty => {
+                ui::empty_state::show(ui, state);
+            }
+            ProductState::Error(err) => {
+                let err = err.clone();
+                let _ = ui::widgets::actionable_error_banner(ui, &err);
+                if state.analyzer.store.total_seen_packets == 0 {
+                    ui::empty_state::show(ui, state);
+                } else {
+                    match state.view_mode {
+                        ViewMode::Treemap => ui::treemap_view::show(ui, state),
+                        ViewMode::Networks => ui::networks_view::show(ui, state),
+                        ViewMode::VendorIeDetective => ui::vendor_ie_view::show(ui, state),
+                        ViewMode::Packets => ui::packets_view::show(ui, state),
+                        ViewMode::Spectrum => ui::spectrum_view::show(ui, state),
+                    }
+                }
+            }
+            ProductState::Active => match state.view_mode {
+                ViewMode::Treemap => ui::treemap_view::show(ui, state),
+                ViewMode::Networks => ui::networks_view::show(ui, state),
+                ViewMode::VendorIeDetective => ui::vendor_ie_view::show(ui, state),
+                ViewMode::Packets => ui::packets_view::show(ui, state),
+                ViewMode::Spectrum => ui::spectrum_view::show(ui, state),
+            },
+        });
+    });
+    assert!(!output.shapes.is_empty(), "egui frame should emit shapes");
+}
+
+fn run_single_frame(ctx: &egui::Context, state: &mut RadAirState, events: Vec<Event>) {
+    run_single_frame_with_mods(ctx, state, events, Modifiers::NONE);
+}
+
+fn press_key(key: Key, ctrl: bool) -> (Vec<Event>, Modifiers) {
+    let modifiers = Modifiers {
+        ctrl,
+        command: ctrl,
+        ..Default::default()
+    };
+    (
+        vec![Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }],
+        modifiers,
+    )
+}
+
+#[test]
+fn headless_egui_renders_all_views_states_inspector_and_modals_without_panic() {
+    let ctx = egui::Context::default();
+    apply_industrial_theme(&ctx);
+
+    let mut state = RadAirState::new_headless(wifi_core::RfPolicyProfile::Default);
+    state.config.explain_mode = true;
+
+    // 1. Empty state
+    state.product_state = ProductState::Empty;
+    run_single_frame(&ctx, &mut state, Vec::new());
+
+    // 2. Loading state
+    state.product_state = ProductState::Loading(CaptureProgress {
+        bytes_read: 512,
+        total_bytes: 1024,
+        packets_read: 42,
+    });
+    run_single_frame(&ctx, &mut state, Vec::new());
+
+    // 3. Error state (empty capture)
+    state.product_state = ProductState::Error(ActionableCaptureError {
+        what_happened: "Smoke test capture error".into(),
+        why_it_happened: "Synthetic headless test condition".into(),
+        what_to_do_next: "Dismiss or load sample trace".into(),
+        can_fallback_to_offline: true,
+        requires_elevation: false,
+    });
+    run_single_frame(&ctx, &mut state, Vec::new());
+
+    // 4. Active sample trace across all 5 ViewModes + subviews + What-If overlay
+    state.load_sample_capture();
+    assert!(matches!(state.product_state, ProductState::Active));
+
+    state.what_if_enabled = true;
+    state.what_if_config.disable_11b_rates = true;
+    state.what_if_config.retry_cap_pct = Some(10.0);
+
+    for view in [
+        ViewMode::Treemap,
+        ViewMode::Networks,
+        ViewMode::VendorIeDetective,
+        ViewMode::Packets,
+        ViewMode::Spectrum,
+    ] {
+        state.view_mode = view;
+        if view == ViewMode::Networks {
+            for sub in [
+                NetworksSubView::GroupedAp,
+                NetworksSubView::FlatBssid,
+                NetworksSubView::StationsProbes,
+            ] {
+                state.networks_subview = sub;
+                run_single_frame(&ctx, &mut state, Vec::new());
+            }
+        } else {
+            run_single_frame(&ctx, &mut state, Vec::new());
+        }
+    }
+
+    // 5. All Inspector entities x all 3 Inspector tabs
+    let ch_entity = state
+        .snapshot
+        .tree
+        .channels
+        .first()
+        .map(|c| SelectedEntity::Channel(c.band, c.channel))
+        .expect("sample has channels");
+    let bssid_node = state
+        .snapshot
+        .tree
+        .all_bssids()
+        .into_iter()
+        .find(|b| !b.clients.is_empty())
+        .or_else(|| state.snapshot.tree.all_bssids().into_iter().next())
+        .expect("sample has bssids")
+        .clone();
+    let bssid_entity = SelectedEntity::Bssid(bssid_node.meta.bssid);
+    let client_entity = bssid_node
+        .clients
+        .first()
+        .map(|c| SelectedEntity::Client {
+            bssid: bssid_node.meta.bssid,
+            client: c.mac,
+        })
+        .unwrap_or_else(|| SelectedEntity::ProbeStation(bssid_node.meta.bssid));
+    let probe_entity = state
+        .matching_stations()
+        .first()
+        .map(|s| SelectedEntity::ProbeStation(s.mac))
+        .unwrap_or(client_entity.clone());
+    let vendor_entity = state
+        .matching_vendor_ie_records()
+        .first()
+        .map(|r| SelectedEntity::VendorIe(r.key))
+        .unwrap_or(bssid_entity.clone());
+
+    state.view_mode = ViewMode::Treemap;
+    state.drill_level = TreemapDrillLevel::Bssid(bssid_node.meta.bssid);
+    for entity in [
+        ch_entity,
+        bssid_entity,
+        client_entity,
+        probe_entity,
+        vendor_entity,
+    ] {
+        state.selected = entity;
+        for tab in [
+            InspectorTab::OverviewHealth,
+            InspectorTab::AirtimePhy,
+            InspectorTab::IeHex,
+        ] {
+            state.inspector_tab = tab;
+            run_single_frame(&ctx, &mut state, Vec::new());
+        }
+    }
+
+    // 6. All 5 modals (including populated Diff report)
+    state.compare_against_sample();
+    state.show_about_modal = true;
+    state.show_filter_help = true;
+    state.show_wpa_modal = true;
+    state.show_remote_modal = true;
+    state.show_diff_modal = true;
+    run_single_frame(&ctx, &mut state, Vec::new());
+
+    // 7. Escape closes modals first, then clears Inspector selection; keys 1..5, arrows, Backspace, Ctrl+F
+    let (ev, md) = press_key(Key::Escape, false);
+    run_single_frame_with_mods(&ctx, &mut state, ev, md);
+    assert!(!state.show_about_modal && !state.show_diff_modal);
+
+    let (ev, md) = press_key(Key::Escape, false);
+    run_single_frame_with_mods(&ctx, &mut state, ev, md);
+    assert_eq!(state.selected, SelectedEntity::None);
+
+    let (ev, md) = press_key(Key::Num2, false);
+    run_single_frame_with_mods(&ctx, &mut state, ev, md);
+    assert_eq!(state.view_mode, ViewMode::Networks);
+    let (ev, md) = press_key(Key::Num3, false);
+    run_single_frame_with_mods(&ctx, &mut state, ev, md);
+    assert_eq!(state.view_mode, ViewMode::VendorIeDetective);
+    let (ev, md) = press_key(Key::Num4, false);
+    run_single_frame_with_mods(&ctx, &mut state, ev, md);
+    assert_eq!(state.view_mode, ViewMode::Packets);
+    let (ev, md) = press_key(Key::Num5, false);
+    run_single_frame_with_mods(&ctx, &mut state, ev, md);
+    assert_eq!(state.view_mode, ViewMode::Spectrum);
+    let (ev, md) = press_key(Key::Num1, false);
+    run_single_frame_with_mods(&ctx, &mut state, ev, md);
+    assert_eq!(state.view_mode, ViewMode::Treemap);
+
+    state.drill_level = TreemapDrillLevel::Bssid(bssid_node.meta.bssid);
+    let (ev, md) = press_key(Key::Backspace, false);
+    run_single_frame_with_mods(&ctx, &mut state, ev, md);
+    assert!(matches!(
+        state.drill_level,
+        TreemapDrillLevel::PhysicalAp(_, _, _) | TreemapDrillLevel::AllChannels
+    ));
+
+    let (ev, md) = press_key(Key::ArrowDown, false);
+    run_single_frame_with_mods(&ctx, &mut state, ev, md);
+    let (ev, md) = press_key(Key::ArrowUp, false);
+    run_single_frame_with_mods(&ctx, &mut state, ev, md);
+    let (ev, md) = press_key(Key::F, true);
+    run_single_frame_with_mods(&ctx, &mut state, ev, md);
+    run_single_frame(&ctx, &mut state, Vec::new());
+    assert!(
+        ctx.memory(|m| m.focused().is_some()),
+        "Ctrl+F must focus filter TextEdit"
+    );
+}
