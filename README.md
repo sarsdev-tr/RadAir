@@ -36,7 +36,7 @@ Live Monitor Mode capture is verified on Linux for 2.4 GHz and 5 GHz (+DFS) usin
 
 ### Download Latest Release
 
-Pre-built binaries with `SHA256SUMS.txt` and GitHub SLSA build provenance attestations are published on the [**Releases**](https://github.com/sarsdev-tr/RadAir/releases/latest) page:
+Pre-built binaries with `SHA256SUMS.txt` and GitHub SLSA build provenance attestations are published on the [**Releases**](https://github.com/sarsdev-tr/RadAir/releases/latest) page (see [CHANGELOG.md](CHANGELOG.md) for per-version release notes):
 
 - **Windows (`x86_64`):** `RadAir.exe` / `radair-windows-x86_64.zip`
 - **Linux (`x86_64`):** `radair_*.deb` / `radair-linux-x86_64.tar.gz` (includes GUI-free `radair-sensor`)
@@ -162,14 +162,14 @@ Confidence badges (`High`, `Medium`, `Low`) use fixed thresholds in `crates/wifi
 
 Validation, security, and release documentation:
 
-- [v0.2.1 Release Notes](docs/RELEASE_NOTES_v0.2.1.md) ([v0.2.0](docs/RELEASE_NOTES_v0.2.0.md) / [v0.1.2](docs/RELEASE_NOTES_v0.1.2.md) / [v0.1.1](docs/RELEASE_NOTES_v0.1.1.md) / [v0.1.0-beta.1](docs/RELEASE_NOTES_v0.1.0-beta.1.md))
+- [Changelog](CHANGELOG.md) and [GitHub Releases](https://github.com/sarsdev-tr/RadAir/releases)
 - [Consolidated Cross-Platform Test Report](docs/TEST_REPORT.md)
 - [Release Signing & Verification](docs/RELEASE_SIGNING.md)
 - [Security Policy](SECURITY.md) & [Fuzzing Harness](fuzz/README.md)
 - [Accuracy & Wireshark/What-If Validation](docs/ACCURACY.md)
 - [Supported Hardware & RPi Sensor Matrix](docs/HARDWARE_MATRIX.md)
 - [1M-Frame Performance Benchmark](docs/PERFORMANCE.md)
-- Reference tooling in [scripts/](scripts/) (`compare_wireshark.py`, `ap_survey_logger.sh`, `compare_reference.py`, `vendor_ie_fp_rate.py`, `bench_1m.sh`, `scripts/scenarios/`).
+- Reference tooling in [scripts/](scripts/) (`compare_wireshark.py`, `ap_survey_logger.sh`, `compare_reference.py`, `vendor_ie_fp_rate.py`, `bench_competitors.py`, `scripts/scenarios/`).
 
 ## Build and checks
 

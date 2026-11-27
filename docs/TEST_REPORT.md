@@ -46,7 +46,7 @@ Linux and macOS passed **`11 / 11` checks** (`tshark 4.2.2` / `4.6.10`). Windows
 
 | Test Case | Linux Wall | Windows 11 Wall | macOS M2 Wall | Verified Output |
 | :--- | ---: | ---: | ---: | :--- |
-| `radair --version` | `0.001 s` | `0.085 s` | `0.003 s` | `RadAir 0.1.0`, `rc=0` |
+| `radair --version` | `0.001 s` | `0.085 s` | `0.003 s` | `RadAir 0.2.1`, `rc=0` |
 | `analyze --sample --psk Corp-Voice:radair2026 --fail-on-wids` | `0.066 s` | `0.152 s` | `0.080-0.088 s` | `rc=2`, `eapol_handshakes=1` |
 | `diff --sample --sample` | `0.099 s` | `0.177 s` | `0.123-0.124 s` | `0` delta, `rc=0` |
 | `frames --sample CSV` | `0.079 s` | `0.154 s` | `0.106 s` | `3,156` frames + headers, `rc=0` |
@@ -59,146 +59,43 @@ Linux and macOS passed **`11 / 11` checks** (`tshark 4.2.2` / `4.6.10`). Windows
 | `tshark sample PHY MAE cross-check` | `0.257 s` | -- | `0.163-0.166 s` | **`0.00 us` MAE** (`11a`, `11b`, `11n`) |
 
 ### B. Synthetic Multi-PHY, What-If & Vendor-IE Accuracy Summary ([ACCURACY.md](ACCURACY.md))
-- **`sample_capture.pcapng` (`3,156` frames):** `11a` (`2,834`), `11b` (`242`), and `11n` (`80`) achieved **`0.00 us` MAE** (`0.00%` error) on both payload and total duration vs. `tshark 4.2.2` and `4.6.10`.
-- **`6`-PHY synthetic calibration (`72` frames):** `11a` (`0.00 us`), `11b` (`0.00 us`), `11g` (`+6.00 us` documented IEEE 802.11 Clause 19 Signal Extension), `11n HT` (`0.00 us` payload and non-A-MPDU MAE; RadAir charges preamble once per A-MPDU), `11ac VHT` (`2.00 us` payload MAE), and `11ax HE` (verified via unit tests against IEEE 802.11ax Sections 27.3.11 / 27.4.3 hand-calculated vectors while `tshark 4.2.2` left `16/16` HE durations blank).
-- **What-If Before/After validation (`760`-frame pair):** Predicted `+17.32 pp` vs. measured `+17.33 pp` -> **`0.01 pp` mean channel error** across `4/4` entities (`<= 0.01 pp` max error).
-- **Vendor-IE (`0xDD`) FP/TP baseline:** **`0.00%` FPR (`0/5`)** on static beacons (`mean 2.74 b/B`, `max 4.26 b/B`) and **`2/2` true positives** caught on mutating elements while leaving background WMM `00:50:F2:02` unflagged.
+
+- Synthetic sample capture (`3,156` frames) matches `tshark 4.2.2` and `4.6.10` with `0.00 us` MAE across `11a`, `11b`, and `11n`, and the `6`-PHY trace (`72` frames) aligns on `11a`/`11b` (`0.00 us`), `11g` (`+6.00 us` Clause 19 signal extension), `11n` (`0.00 us` payload and non-A-MPDU MAE), `11ac` (`2.00 us` payload MAE), and `11ax` (`16` HE frames vs. blank durations in `tshark 4.2.2`).
+- What-If Before/After validation (`760`-frame pair) achieves `0.01 pp` mean channel error across `4/4` entities (`+17.32 pp` predicted vs. `+17.33 pp` measured), and the Vendor-IE `0xDD` baseline records `0/5` static false positives and `2/2` mutating detections.
+- Full per-PHY calibration tables and methodology live in [ACCURACY.md](ACCURACY.md).
 
 ---
 
-## 4. Cross-Platform Offline CLI Performance (`100k`, `300k`, `1M` Frames)
+## 4. Cross-Platform Offline CLI & GUI Performance ([PERFORMANCE.md](PERFORMANCE.md))
 
-Mixed-PHY `.pcapng` workloads generated via `radair bench-gen` (`1M` file = **`1,020.4 MiB`**):
+Full `100k`, `300k`, and `1M` mixed-PHY `.pcapng` CLI benchmarks and desktop GUI (`Idle`, `100k`, `300k`) measurements across Linux, Windows 11, and macOS Apple M2 live in [PERFORMANCE.md](PERFORMANCE.md):
 
-| Workload | Tool / Role | Linux (`Ryzen 5`) | Windows 11 (`Ryzen 5`) | macOS (`Apple M2`) |
-| :--- | :--- | ---: | ---: | ---: |
-| `100k` (`102.0 MiB`) | `radair analyze` (JSON RF/WIDS/Quality) | **0.59 s** / `22.7 MiB` | **0.77 s** / `24.8 MiB` | **0.65-0.66 s** / `22.2-22.3 MiB` |
-| `100k` (`102.0 MiB`) | `radair frames` (streaming CSV) | **0.77 s** / `22.6 MiB` | **0.96 s** / `24.3 MiB` | **0.73 s** / `21.6-21.9 MiB` |
-| `100k` (`102.0 MiB`) | `tshark -T fields` (CSV) | 4.09 s / `163.7 MiB` | -- | 1.47-1.52 s / `114.3-114.5 MiB` |
-| `100k` (`102.0 MiB`) | `tcpdump -n -r` *(raw read only)* | 0.36 s / `5.6 MiB` | -- | 0.24 s / `2.0-2.3 MiB` |
-| `300k` (`306.1 MiB`) | `radair analyze` (JSON RF/WIDS/Quality) | **1.75 s** / `26.5 MiB` | **2.00 s** / `31.7 MiB` | **1.93-1.94 s** / `26.5-26.7 MiB` |
-| `300k` (`306.1 MiB`) | `radair frames` (streaming CSV) | **2.30 s** / `29.6 MiB` | **2.70 s** / `31.0 MiB` | **2.21-2.22 s** / `25.7-26.4 MiB` |
-| `300k` (`306.1 MiB`) | `tshark -T fields` (CSV) | 11.93 s / `203.6 MiB` | -- | 3.99-4.09 s / `153.8-154.3 MiB` |
-| `300k` (`306.1 MiB`) | `tcpdump -n -r` *(raw read only)* | 1.07 s / `5.7 MiB` | -- | 0.66-0.67 s / `1.9 MiB` |
-| **`1M` (`1,020.4 MiB`)** | **`radair analyze`** (JSON RF/WIDS/Quality) | **5.75 s** / **`42.7 MiB`** | **6.46 s** (`154,727 fps`) / **`42.1 MiB`** | **6.39-6.41 s** / **`34.2-34.8 MiB`** |
-| **`1M` (`1,020.4 MiB`)** | **`radair frames`** (streaming CSV) | **7.58 s** / **`42.4 MiB`** | **8.86 s** (`112,892 fps`) / **`41.4 MiB`** | **7.41-7.69 s** / **`40.1-48.0 MiB`** |
-| `1M` (`1,020.4 MiB`) | `tshark -T fields` (CSV) | 39.79 s / `342.0 MiB` | -- | 13.44-13.52 s / `239.9-293.0 MiB` |
-| `1M` (`1,020.4 MiB`) | `tcpdump -n -r` *(raw read only)* | 3.53 s / `5.9 MiB` | -- | 2.22-2.23 s / `2.1-2.2 MiB` |
-
-- **vs. `tshark 4.2.2` on Linux (`1M` CSV):** **`5.2x` faster**, **`8.1x` less peak RSS**.
-- **vs. `tshark 4.6.10` on Apple M2 (`1M` CSV):** **`~1.8x` faster**, **`5.0-6.1x` less peak RSS**.
+- On `1,000,000` frames (`1,020.4 MiB`), `radair analyze` finishes in `5.75 s` / `42.7 MiB` RSS on Linux, `6.46 s` (`154,727` fps) / `42.1 MiB` PeakWS on Windows 11, and `6.39-6.41 s` / `34.2-34.8 MiB` RSS on Apple M2.
+- On `1,000,000`-frame CSV export (`radair frames`), RadAir is `5.2x` faster with `8.1x` less peak RSS than `tshark 4.2.2` on Linux (`7.58 s` / `42.4 MiB`), and `~1.8x` faster with `5.0-6.1x` less peak memory than `tshark 4.6.10` on Apple M2 (`7.41-7.69 s` / `40.1-48.0 MiB`).
+- Desktop GUI idle overhead stays at `0.0%` CPU on all three operating systems (`152.2 MiB` RSS / `48.4 MiB` Private on Linux, `102.1 MiB` WS on Windows 11, `94.0-95.1 MiB` RSS on Apple M2).
 
 ---
 
-## 5. Cross-Platform Desktop GUI Benchmark (`Idle`, `100k`, `300k`)
+## 5. Live Monitor Capture & Kismet Benchmarks ([PERFORMANCE.md](PERFORMANCE.md))
 
-| Scenario | App | Linux RSS (`Priv`) / CPU / Idle | Windows 11 WS (`Priv`) / CPU / Idle | macOS M2 RSS / CPU / Idle |
-| :--- | :--- | ---: | ---: | ---: |
-| **Idle (empty window)** | **RadAir GUI** | `152.2 MiB` (`48.4`) / **0.09 s** / **0.0%** | `102.1 MiB` (`121.8`) / **0.27 s** / **0%** | **`94.0-95.1 MiB`** / **0.25-0.28 s** / **0.0%** |
-| **Idle (empty window)** | Wireshark GUI | `341.9 MiB` (`115.0`) / `0.87 s` / `1.3%` | -- | `228.3-228.6 MiB` / `0.63 s` / `0.7%` |
-| **`100k` (`102.0 MiB`)** | **RadAir GUI** | `281.4 MiB` (`176.9`) / **0.95 s** / `0.0%` | `220.5 MiB` (`238.9`) / **1.47 s** / `0%` | `210.8-217.0 MiB` / **1.58-1.60 s** / `0.0%` |
-| **`100k` (`102.0 MiB`)** | Wireshark GUI | `419.1 MiB` (`195.8`) / `2.15 s` / `0.0%` | -- | `300.6-301.0 MiB` / `1.79-1.85 s` / `0.3%` |
-| **`300k` (`306.1 MiB`)** | **RadAir GUI** | `458.6 MiB` (`354.1`) / **2.60 s** / `0.0%` | `397.6 MiB` (`418.5`) / **4.67 s** / `0%` | `391.5-416.4 MiB` / `4.74-4.75 s` / `0.0%` |
-| **`300k` (`306.1 MiB`)** | Wireshark GUI | `559.1 MiB` (`324.7`) / `4.78 s` / `0.0%` | -- | `421.3-421.9 MiB` / `4.22-4.23 s` / `0.0-0.3%` |
+Full per-channel (`CH 6`, `CH 36`, `All-Band Hopper`) process-tree measurements for `radair capture`, `radair-sensor`, `Kismet 2026.10.R1`, `tshark`, `tcpdump`, and `airodump-ng` on Linux `MT7612U` (`wlx90de80b6a540`) live in [PERFORMANCE.md](PERFORMANCE.md):
+
+- Across `20 s` full process-tree runs, `radair-sensor` uses `9.9-11.9 MiB` Peak RSS (`1.0-1.1 MiB` Private Dirty, `0.04-0.09 s` CPU, `2` procs, `3.09 MiB` installed) compared to `Kismet 2026.10.R1` at `62.9-63.4 MiB` Peak RSS (`26.9-27.5 MiB` Private Dirty, `0.71-0.76 s` CPU, `31-32` procs, `43.60 MiB` installed).
+- Platform live-capture status for Windows 11 + `MT7612U` (`Error 50` passive capture of `4,420` frames in `15.18 s` at `10.7 MiB` WS, `Experimental`) and macOS Apple M2 `en0` (`0` raw frames in Sequoia `rfmon`, `Experimental`) is tracked alongside [HARDWARE_MATRIX.md](HARDWARE_MATRIX.md).
 
 ---
 
-## 6. Live Monitor Capture & Competitor Benchmarks
+## 6. Real Residential Field Captures & QBSS Validation ([ACCURACY.md](ACCURACY.md))
 
-### A. Linux MT7612U `15 s` Sequential Benchmark (`wlx90de80b6a540`)
+Anonymized over-the-air residential captures on Linux `MT7612U` (`86,591` frames total across `45 s` `5 GHz CH 64/80` idle/load and a `60 s` 16-channel `2.4/5 GHz` survey; `0` parse errors, `0.0%` rate-estimated frames) are tabulated in [ACCURACY.md](ACCURACY.md):
 
-| Channel | Tool | Max RSS (MiB) | CPU Total (s) | Frames | Output | Notes |
-| :--- | :--- | ---: | ---: | ---: | :--- | :--- |
-| `2.4 GHz CH 6` | **`radair capture`** | **12.0** | **0.08** | 816 | `280.4 KB` `.pcapng` | Monitor entry + `.dwell.csv` + auto `managed` restore |
-| `2.4 GHz CH 6` | **`radair-sensor`** | **11.8** | **0.11** | 1,037 | `371 B` JSONL | Live capture + full RF/WIDS analysis |
-| `2.4 GHz CH 6` | `tshark` (monitor) | 143.7 | 0.24 | 1,015 | `343.3 KB` `.pcapng` | `~12x` more RAM (`dumpcap` child) |
-| `2.4 GHz CH 6` | `tcpdump` (raw) | 9.1 | 0.00 | 949 | `321.5 KB` `.pcap` | Zero analytics (raw packet dump) |
-| `2.4 GHz CH 6` | `airodump-ng` | 8.2 | 15.16 | 288 | `74.7 KB` `.cap` | Terminal UI loop (`~190x` more CPU) |
-| `5 GHz CH 36` | **`radair capture`** | **11.9** | **0.15** | 2,676 | `558.8 KB` `.pcapng` | Monitor entry + `.dwell.csv` |
-| `5 GHz CH 36` | **`radair-sensor`** | **11.6** | **0.18** | 3,337 | `367 B` JSONL | Live capture + full RF/WIDS analysis |
-| `5 GHz CH 36` | `tshark` (monitor) | 143.5 | 0.24 | 3,194 | `529.6 KB` `.pcapng` | `~12x` more RAM |
-| `5 GHz CH 36` | `tcpdump` (raw) | 9.1 | 0.00 | 3,458 | `507.2 KB` `.pcap` | Zero analytics |
-| `5 GHz CH 36` | `airodump-ng` | 8.2 | 15.28 | 2,272 | `117.1 KB` `.cap` | `~102x` more CPU |
-
-### B. Linux Full Process-Tree Race: RadAir vs. `Kismet 2026.10.R1` (`20 s`, `wlx90de80b6a540`)
-Installed package disk size: `radair-sensor` **`3.09 MiB`** vs. `kismet*` **`43.60 MiB`** (`44,651 KB`).
-
-| Scenario | Tool | Tree Peak RSS | Tree Peak PSS | Tree Peak Priv | Tree CPU | Procs | Frames / Pkts | Output |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| `CH 6` (`2.4G`) | **`radair capture`** | **12.1 MiB** | **8.8 MiB** | **1.3 MiB** | **0.05 s** | 2 | 1,392 | `340.0 KB` `.pcapng` |
-| `CH 6` (`2.4G`) | **`radair-sensor`** | **9.9 MiB** | **6.7 MiB** | **1.1 MiB** | **0.06 s** | 2 | 1,447 | `0.4 KB` JSONL |
-| `CH 6` (`2.4G`) | `kismet` (`2026.10.R1`) | 63.0 MiB | 38.8 MiB | 26.9 MiB | 0.71 s | 32 | 257 | `680.0 KB` SQLite (`40` dev) |
-| `CH 6` (`2.4G`) | `tshark` (tree) | 151.4 MiB | 137.3 MiB | 55.4 MiB | 0.14 s | 2 | 1,658 | `395.3 KB` `.pcapng` |
-| `CH 6` (`2.4G`) | `tcpdump` (raw) | 9.3 MiB | 4.5 MiB | 1.3 MiB | 0.00 s | 1 | 1,668 | `343.9 KB` `.pcap` |
-| `CH 36` (`5G`) | **`radair capture`** | **11.8 MiB** | **8.5 MiB** | **1.3 MiB** | **0.10 s** | 2 | 2,557 | `602.6 KB` `.pcapng` |
-| `CH 36` (`5G`) | **`radair-sensor`** | **9.9 MiB** | **6.6 MiB** | **1.0 MiB** | **0.09 s** | 2 | 2,330 | `0.4 KB` JSONL |
-| `CH 36` (`5G`) | `kismet` (`2026.10.R1`) | 62.9 MiB | 38.7 MiB | 27.4 MiB | 0.72 s | 32 | 135 | `760.0 KB` SQLite (`46` dev) |
-| `CH 36` (`5G`) | `tshark` (tree) | 151.7 MiB | 137.3 MiB | 55.5 MiB | 0.13 s | 2 | 2,090 | `573.3 KB` `.pcapng` |
-| `CH 36` (`5G`) | `tcpdump` (raw) | 9.2 MiB | 4.4 MiB | 1.3 MiB | 0.00 s | 1 | 2,678 | `616.3 KB` `.pcap` |
-| `All-Band Hopper` | **`radair capture`** | **13.9 MiB** | **9.2 MiB** | **1.4 MiB** | **0.03 s** | 2 | 240 | `75.8 KB` `.pcapng` |
-| `All-Band Hopper` | **`radair-sensor`** | **11.9 MiB** | **7.2 MiB** | **1.1 MiB** | **0.04 s** | 2 | 368 | `1.7 KB` JSONL |
-| `All-Band Hopper` | `kismet` (`2026.10.R1`) | 63.4 MiB | 39.0 MiB | 27.5 MiB | 0.76 s | 31 | 234 | `844.0 KB` SQLite (`51` dev) |
-
-- **`radair-sensor` vs. `Kismet 2026.10.R1`:** **`~5.3-6.4x` lower Peak RSS**, **`~24-27x` lower Private Dirty RAM**, **`~8-19x` lower CPU**, and **`14.1x` smaller installed footprint**.
-
-### C. Windows 11 (`DESKTOP-DKLQGFT`) & macOS M2 (`en0`) Hardware Findings
-
-| Host & Adapter | Channel / Wall | Peak RAM | CPU | Frames / Output | Outcome & Status |
-| :--- | :--- | ---: | ---: | ---: | :--- |
-| **Windows 11 + MT7612U** (`{0F6E0925-...}`) | Req CH `5` (`15.18 s`) | `10.7 MiB` | `0.38 s` | **`4,420` frames** (`894.6 KB`) | Driver rejected channel tuning (`ERROR_NOT_SUPPORTED / 50`); `live.rs` passive current-channel fallback emitted non-fatal warning and captured `4,420` live frames (`Experimental`) |
-| **macOS M2 + `en0`** (`Darwin 24.0.0`) | CH `6` (`15 s`, `2` runs) | `6.0-6.4 MiB` | `0.0 s` | `0` frames (`0.1 KB`) | Ran without crashes; Apple Silicon Sequoia suppresses raw `rfmon` frames on managed `en0` (`Experimental`) |
+- Repeated deterministic `--anonymize-macs` runs on the `79,926`-frame load trace produce byte-identical SHA-256 JSON reports (`f47fd31adafb2f97d0d7bcb0924f75828f7837e9a8a1c5efa25ca9416ad07e56`).
+- Over-the-air `tshark 4.2.2` calibration yields `1.76-3.36 us` (`1.44-3.47%`) `11a` MAE after restoring the `4 B` hardware FCS stripped by `mt76x2u`, and `48` QBSS BSSIDs confirm expected occupancy gaps (`36.27 pp` on `2.4 GHz CH 11` down to `0.86 pp` on `5 GHz CH 56`).
+- Real-air `diff` (`CH 64` Idle vs. Load) captures `+10.7 pp` utilization and `-54.7 pp` beacon overhead (`[HIGH_MGMT_>25%]` resolved), `216` Vendor-IE streams produce `0.00%` high-entropy alerts, and DS/HT channel attribution cuts hopper Evil-Twin false positives from `12` to `0`.
 
 ---
 
-## 7. Real Residential Field Captures (Linux MT7612U, `86,591` Frames, Anonymized)
-
-### A. Trace Summary, Confidence Dynamics & Determinism
-
-| Trace Scenario | Capture Mode | Frames (`Parse Err`) | Dwell Coverage | Est. Seq Loss | Confidence | Key Findings |
-| :--- | :--- | ---: | ---: | ---: | :---: | :--- |
-| `real_ch64_idle` | Fixed `5 GHz CH 64/80` (`45 s` idle) | `5,914` (`0`) | `99.81%` (`43.91 s`) | `4.75%` (`49/1,031`) | **High** | `1.69%` utilization; `63.3%` mgmt overhead (`[HIGH_MGMT_>25%]`) |
-| `real_ch64_load` | Fixed `5 GHz CH 64/80` (`45 s` load) | `79,926` (`0`) | `99.77%` (`43.90 s`) | `10.56%` (`134/1,269`) | **Medium** | Auto `High -> Medium` downgrade; `12.43%` utilization |
-| `real_survey_all` | `--hop all` `2.4+5 GHz` (`60 s`, `56` dwells) | `751` (`0`) | `99.48%` total (`3.81-8.60%`/CH) | `7.44%` (`39/524`) | **Low** (CH) / **Medium** (trace) | `67` BSSIDs, `20` reported channels (`16` scanned + DS bleed separation) |
-
-- **Determinism:** Two consecutive `radair analyze --format json --deterministic --anonymize-macs radair-field-2026 --keep-oui` runs on `real_ch64_load` (`79,926` frames) produced identical SHA-256 hashes (`f47fd31adafb2f97d0d7bcb0924f75828f7837e9a8a1c5efa25ca9416ad07e56`) with zero raw MAC leakage. `0.0%` frames required rate estimation across all `86,591` real frames.
-
-### B. Over-the-Air `tshark 4.2.2` Calibration (`86,591` Frames)
-
-| Scenario | PHY | Frames | `tshark` No-Dur | Total MAE (us) | Total MAE (%) | Median (us) | Max Err (us) | Payload MAE (us) |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `real_ch64_idle` | `11a` | `5,898` | `0` | **1.76** | **1.44%** | `0.00` | `8.0` | `1.76` |
-| `real_ch64_idle` | `11ac (VHT)` | `16` (`16` A-MPDU) | `0` | **6.00** | 14.29% | `6.00` | `6.0` | **2.00** |
-| `real_ch64_load` | `11a` | `79,925` | `0` | **2.39** | **3.47%** | `4.00` | `8.0` | `2.39` |
-| `real_ch64_load` | `11ac (VHT)` | `1` (`1` A-MPDU) | `0` | **6.00** | 14.29% | `6.00` | `6.0` | **2.00** |
-| `real_survey_all` | `11a` | `364` | `0` | **3.36** | **2.15%** | `4.00` | `8.0` | `3.36` |
-| `real_survey_all` | `11b` | `360` | `0` | **31.27** | **3.33%** | `32.00` | `32.0` | `31.27` |
-| `real_survey_all` | `11g` | `27` | `0` | **8.37** | 17.38% | `10.00` | `14.0` | `8.37` |
-
-- **Verified Root Cause (`RADIOTAP_F_FCS = 0`):** Linux `mt76x2u` strips the hardware `4 B` FCS before userspace delivery and clears the Radiotap FCS flag; RadAir restores `+4 B` into physical `on_air_bytes` (`11b` `1 Mbps` ACK: `304 us` vs `272 us` = exact `32 us` FCS time).
-
-### C. Live QBSS Load IE `0x0B` & Unexplained Occupancy Demonstration (`48` Unique QBSS BSSIDs, `346` Samples, `92.16%` Peak)
-
-| Channel | Coverage | QBSS Samples | Computed PHY | AP QBSS Median (Max) | **Unexplained Gap** | Est. Loss | Confidence / Diagnostic |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| Survey `2.4 GHz CH 11` | `8.56%` | `8` | `2.94%` | **39.22%** (`50.59%`) | **36.27 pp** | `15.09%` | `Low` -- High unexplained (`>15 pp`) |
-| Survey `2.4 GHz CH 2` | `5.80%` | `2` | `1.52%` | **23.33%** (`25.88%`) | **21.82 pp** | `0.00%` | `Low` -- High unexplained (`>15 pp`) |
-| Survey `2.4 GHz CH 3` | `5.81%` | `8` | `3.07%` | **18.82%** (`19.22%`) | **15.76 pp** | `10.81%` | `Low` -- High unexplained (`>15 pp`) |
-| Survey `2.4 GHz CH 6` | `7.69%` | `32` | `3.29%` | **17.84%** (`59.22%`) | **14.55 pp** | `8.62%` | `Low` -- Moderate (`5-15 pp`) |
-| Survey `2.4 GHz CH 7` | `5.76%` | `6` | `4.26%` | **11.76%** (`32.94%`) | **7.51 pp** | `12.00%` | `Low` -- Moderate (`5-15 pp`) |
-| Survey `5 GHz CH 36` | `8.60%` | `82` | `0.86%` | **3.92%** (`22.75%`) | **3.06 pp** | `0.00%` | `Low` -- Aligned (`<5 pp` gap) |
-| Survey `5 GHz CH 56` | `3.81%` | `14` | `0.70%` | **1.57%** (`1.96%`) | **0.86 pp** | `0.00%` | `Low` -- Aligned (`<5 pp` gap) |
-| Fixed `5 GHz CH 64` Load | `99.77%` | `849` | `12.46%` | `0.00%` (`0.00%`*) | `0.00 pp`* | `10.56%` | `Medium` -- CPE reports `station_count=7`, `util=0` |
-
-*\*DS/HT primary-channel resolution cleanly separates adjacent-channel beacons from untuned channels (`CH 4`: `23.73%`, `CH 8`: `0.00%`, `CH 10`: `59.22%` in survey; neighboring `160 MHz` AP `11.76%` on `CH 56` during `CH 64` load).*
-
-### D. Real-Air `diff`, What-If CI & Vendor-IE / WIDS Summary
-- **`radair diff` (`CH 64` Idle -> Load):** Channel utilization `+10.7 pp` (`1.7% -> 12.4%`); mgmt/beacon share `-54.7 pp` (`63.3% -> 8.6%`), resolving `[HIGH_MGMT_>25%]` (`1 -> 0`).
-- **Real-Air Bootstrap CI What-If:** `real_ch64_idle` (`--beacon-mult 3`) -> **`39.89%`** (`CI: 34.49%..46.35%`, `-0.68 pp`, `High`); `real_ch64_load` (`--beacon-mult 3`) -> **`5.38%`** (`CI: 4.01%..6.99%`, `-0.67 pp`, `Medium`); `real_survey_all` (`--disable-11b`) -> **`69.12%`** (`CI: 68.56%..78.10%`, `CH 9` `-4.23 pp`) and **`86.59%`** (`CI: 85.64%..90.71%`, `CH 9` `-4.79 pp`) combined with `300 TU` beacons.
-- **Vendor-IE (`0xDD`) & WIDS on `real_survey_all` (`216` streams):** **`0 / 216` (`0.00%`)** high-entropy alerts (`mean 2.45`, `max 4.32 b/B`), `12 / 216` (`5.56%`) expected WPS/MediaTek/Qualcomm TLV mutations; DS/HT channel attribution reduced hopper Evil-Twin false positives **`12 -> 0`**.
-
----
-
-## 8. Pre-Release Bug Fixes & Unverified Hardware Scope
+## 7. Pre-release fixes and unverified hardware scope
 
 ### Seven Concrete Pre-Release Fixes Verified Before Release Freeze
 1. **`--anonymize-macs` Observation & Diff Text Leakage:** Fixed via `anonymize_macs_in_text` (`provenance.rs`, `reports.rs`, `diff.rs`).
