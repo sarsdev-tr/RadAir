@@ -24,6 +24,10 @@ pub struct RadAirConfig {
     pub oui_override_path: Option<String>,
     /// Enable inline English metric explanations and banners in the GUI.
     pub explain_mode: bool,
+    /// Set when an existing `config.toml` failed to read or parse so toggling UI options does
+    /// not overwrite the user's broken file.
+    #[serde(skip)]
+    pub loaded_from_corrupt: bool,
 }
 
 impl Default for RadAirConfig {
@@ -35,6 +39,7 @@ impl Default for RadAirConfig {
             authorized_aps: BTreeMap::new(),
             oui_override_path: None,
             explain_mode: false,
+            loaded_from_corrupt: false,
         }
     }
 }
@@ -93,22 +98,50 @@ impl RadAirConfig {
         }
     }
 
-    /// Loads config from `path`, falling back cleanly to `Default` if missing or corrupt.
-    pub fn load_from_path(path: &Path) -> Self {
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return Self::default();
+    /// Loads config from `path`, returning an optional user-facing warning if an existing file
+    /// could not be read or parsed.
+    pub fn load_from_path_with_warning(path: &Path) -> (Self, Option<String>) {
+        if !path.exists() {
+            return (Self::default(), None);
+        }
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) => {
+                let cfg = Self {
+                    loaded_from_corrupt: true,
+                    ..Self::default()
+                };
+                let msg = format!(
+                    "Could not read config {} ({err}); using defaults without overwriting existing file.",
+                    path.display()
+                );
+                return (cfg, Some(msg));
+            }
         };
-        toml::from_str::<Self>(&raw).unwrap_or_default()
+        match toml::from_str::<Self>(&raw) {
+            Ok(cfg) => (cfg, None),
+            Err(err) => {
+                let cfg = Self {
+                    loaded_from_corrupt: true,
+                    ..Self::default()
+                };
+                let msg = format!(
+                    "Invalid TOML in {} ({err}); using defaults without overwriting existing file.",
+                    path.display()
+                );
+                (cfg, Some(msg))
+            }
+        }
     }
 
     /// Loads config from the OS default path (`config.toml`), isolated during unit tests.
-    pub fn load_default() -> Self {
+    pub fn load_default_with_warning() -> (Self, Option<String>) {
         if cfg!(test) {
-            return Self::default();
+            return (Self::default(), None);
         }
         Self::default_config_path()
             .as_deref()
-            .map(Self::load_from_path)
+            .map(Self::load_from_path_with_warning)
             .unwrap_or_default()
     }
 
@@ -160,13 +193,22 @@ impl RadAirConfig {
         Ok(())
     }
 
-    /// Best-effort save to the OS default config path (ignores filesystem permission errors).
+    /// Saves config to `path` unless the loaded file was unreadable or corrupt (`Ok(false)`).
+    pub fn save_to_path_if_safe(&self, path: &Path) -> std::io::Result<bool> {
+        if self.loaded_from_corrupt {
+            return Ok(false);
+        }
+        self.save_to_path(path).map(|()| true)
+    }
+
+    /// Best-effort save to the OS default config path (ignores filesystem permission errors and
+    /// skips writing when an existing file failed to parse).
     pub fn save_default_best_effort(&self) {
         if cfg!(test) {
             return;
         }
         if let Some(path) = Self::default_config_path() {
-            let _ = self.save_to_path(&path);
+            let _ = self.save_to_path_if_safe(&path);
         }
     }
 
@@ -216,7 +258,8 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
 
         // Missing file -> default
-        let def = RadAirConfig::load_from_path(&tmp);
+        let (def, def_warn) = RadAirConfig::load_from_path_with_warning(&tmp);
+        assert!(def_warn.is_none());
         assert_eq!(def.rf_profile(), RfPolicyProfile::Default);
 
         // Save + load roundtrip
@@ -228,7 +271,8 @@ mod tests {
             .insert("Corp-WiFi".into(), vec!["00:40:96".into()]);
         cfg.save_to_path(&tmp).expect("write config.toml");
 
-        let loaded = RadAirConfig::load_from_path(&tmp);
+        let (loaded, load_warn) = RadAirConfig::load_from_path_with_warning(&tmp);
+        assert!(load_warn.is_none());
         assert_eq!(loaded.rf_profile(), RfPolicyProfile::EnterpriseHighDensity);
         assert_eq!(loaded.recent_files, vec!["/tmp/trace1.pcapng"]);
         assert_eq!(
@@ -251,10 +295,15 @@ mod tests {
             Some(false)
         );
 
-        // Corrupt TOML -> graceful default fallback without panic
-        std::fs::write(&tmp, "[[not valid toml = = =").unwrap();
-        let fallback = RadAirConfig::load_from_path(&tmp);
+        // Corrupt TOML -> graceful default fallback with warning and overwrite protection
+        let broken_toml = "[[not valid toml = = =";
+        std::fs::write(&tmp, broken_toml).unwrap();
+        let (fallback, warning) = RadAirConfig::load_from_path_with_warning(&tmp);
         assert_eq!(fallback.rf_profile(), RfPolicyProfile::Default);
+        assert!(fallback.loaded_from_corrupt);
+        assert!(warning.as_deref().is_some_and(|w| w.contains("Invalid TOML")));
+        assert!(!fallback.save_to_path_if_safe(&tmp).expect("skip corrupt save"));
+        assert_eq!(std::fs::read_to_string(&tmp).unwrap(), broken_toml);
 
         let _ = std::fs::remove_file(&tmp);
     }

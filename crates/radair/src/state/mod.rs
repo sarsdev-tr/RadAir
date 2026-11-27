@@ -270,7 +270,12 @@ impl Default for RadAirState {
 
 impl RadAirState {
     pub fn new() -> Self {
-        Self::init_with_config(RadAirConfig::load_default(), true)
+        let (cfg, warning) = RadAirConfig::load_default_with_warning();
+        let mut state = Self::init_with_config(cfg, true);
+        if warning.is_some() {
+            state.status_notice = warning;
+        }
+        state
     }
 
     /// Creates an isolated headless CLI state without reading user `config.toml` or spawning
