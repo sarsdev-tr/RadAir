@@ -15,7 +15,6 @@ PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=strict
 UMask=0077
-ReadWritePaths=/var/lib/radair-sensor
 StateDirectory=radair-sensor
 
 [Install]
