@@ -303,34 +303,18 @@ fn builds_json_and_csv_audit_reports_with_rfc4180_and_json_escaping() {
 }
 
 #[test]
-fn spills_evicted_raw_packets_above_cap_to_pcapng_and_roundtrips() {
-    let spill_path = std::env::temp_dir().join(format!(
-        "radair_state_spill_test_{}.pcapng",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&spill_path);
-
-    let mut state = RadAirState::new();
-    state.spill_file_path = Some(spill_path.clone());
-
+fn evicts_oldest_raw_packets_above_cap_in_memory() {
+    let mut state = RadAirState::new_headless(wifi_core::RfPolicyProfile::Default);
     let mut rt_ack = vec![0u8, 0, 8, 0, 0, 0, 0, 0];
     rt_ack.extend_from_slice(&[0xD4, 0x00, 0x00, 0x00, 1, 2, 3, 4, 5, 6]);
     for i in 0..5u64 {
-        state.push_raw_packet_with_spill_at(i * 1000, rt_ack.clone(), None, 2);
+        state.push_raw_packet_capped(i * 1000, rt_ack.clone(), None, 2);
     }
-    state.shutdown_worker();
 
     assert_eq!(state.raw_packets.len(), 2);
     assert_eq!(state.dropped_raw_packets, 3);
-    assert_eq!(state.spilled_raw_packets, 3);
-    assert!(spill_path.exists());
-
-    let mut reload = CaptureAnalyzer::new(FcsFilterMode::AcceptEverything);
-    let n =
-        wifi_capture::offline::load_capture_file_into_analyzer(&spill_path, &mut reload, |_| {})
-            .expect("reload spilled pcapng");
-    let _ = std::fs::remove_file(&spill_path);
-    assert_eq!(n, 3);
+    assert_eq!(state.raw_packets[0].0, 3_000);
+    assert_eq!(state.raw_packets[1].0, 4_000);
 }
 
 #[test]
@@ -890,14 +874,14 @@ fn filter_dsl_kleene_negation_consistent_across_all_views() {
 fn selected_packet_idx_adjusts_on_eviction_and_oui_override_applies() {
     let mut state = RadAirState::new_headless(wifi_core::RfPolicyProfile::Default);
     for ts in [1_000u64, 2_000, 3_000] {
-        state.push_raw_packet_with_spill_at(ts, vec![0u8; 32], None, 3);
+        state.push_raw_packet_capped(ts, vec![0u8; 32], None, 3);
     }
     state.selected_packet_idx = Some(2);
-    state.push_raw_packet_with_spill_at(4_000, vec![0u8; 32], None, 3);
+    state.push_raw_packet_capped(4_000, vec![0u8; 32], None, 3);
     assert_eq!(state.selected_packet_idx, Some(1));
 
     state.selected_packet_idx = Some(0);
-    state.push_raw_packet_with_spill_at(5_000, vec![0u8; 32], None, 3);
+    state.push_raw_packet_capped(5_000, vec![0u8; 32], None, 3);
     assert_eq!(state.selected_packet_idx, None);
     drop(state);
 
