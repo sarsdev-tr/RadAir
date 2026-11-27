@@ -547,6 +547,41 @@ fn show_client_inspector(
     }
 }
 
+fn render_station_mac_badge(ui: &mut Ui, is_randomized_mac: bool) {
+    if is_randomized_mac {
+        status_badge(ui, "RANDOMIZED (LAA)", ThemeTokens::STATUS_WARNING);
+    } else {
+        status_badge(ui, "BURNED-IN OUI", ThemeTokens::STATUS_HEALTHY);
+    }
+}
+
+fn render_station_identity_rows(ui: &mut Ui, profile: &wifi_core::StationProfile) {
+    kv_row(ui, "OUI / Identity", &profile.vendor_short);
+    kv_row(
+        ui,
+        "Probe Requests",
+        &format!(
+            "{} directed/wildcard ({} total pkts)",
+            profile.probe_req_count, profile.total_frames
+        ),
+    );
+}
+
+fn render_station_ie_details(
+    ui: &mut Ui,
+    state: &mut RadAirState,
+    profile: &wifi_core::StationProfile,
+    peers: &[MacAddr],
+) {
+    if let Some(ref fp) = profile.ie_fingerprint {
+        kv_row(ui, "IE Fingerprint", fp);
+    }
+    if let Some(ref sig) = profile.ie_signature_summary {
+        kv_row(ui, "IE Signature", sig);
+    }
+    render_station_ie_peers(ui, state, peers);
+}
+
 fn show_probe_station_inspector(ui: &mut Ui, state: &mut RadAirState, client_mac: MacAddr) {
     kv_row(ui, "Station MAC", &client_mac.to_string());
     let Some(profile) = state.analyzer.station_tracker.get(&client_mac).cloned() else {
@@ -565,22 +600,10 @@ fn show_probe_station_inspector(ui: &mut Ui, state: &mut RadAirState, client_mac
     match state.inspector_tab {
         InspectorTab::OverviewHealth => {
             ui.horizontal(|ui| {
-                if profile.is_randomized_mac {
-                    status_badge(ui, "RANDOMIZED (LAA)", ThemeTokens::STATUS_WARNING);
-                } else {
-                    status_badge(ui, "BURNED-IN OUI", ThemeTokens::STATUS_HEALTHY);
-                }
+                render_station_mac_badge(ui, profile.is_randomized_mac);
             });
             ui.add_space(4.0);
-            kv_row(ui, "OUI / Identity", &profile.vendor_short);
-            kv_row(
-                ui,
-                "Probe Requests",
-                &format!(
-                    "{} directed/wildcard ({} total pkts)",
-                    profile.probe_req_count, profile.total_frames
-                ),
-            );
+            render_station_identity_rows(ui, &profile);
             render_station_probed_ssids(ui, &profile);
             ui.add_space(8.0);
             show_matching_observations(ui, state, None, None, Some(client_mac));
@@ -630,13 +653,7 @@ fn show_probe_station_inspector(ui: &mut Ui, state: &mut RadAirState, client_mac
                 );
                 return;
             }
-            if let Some(ref fp) = profile.ie_fingerprint {
-                kv_row(ui, "IE Fingerprint", fp);
-            }
-            if let Some(ref sig) = profile.ie_signature_summary {
-                kv_row(ui, "IE Signature", sig);
-            }
-            render_station_ie_peers(ui, state, &peers);
+            render_station_ie_details(ui, state, &profile, &peers);
         }
     }
 }
@@ -658,29 +675,10 @@ fn show_station_forensics_block(ui: &mut Ui, state: &mut RadAirState, client_mac
                 .strong()
                 .color(ThemeTokens::TEXT_SECONDARY),
         );
-        if profile.is_randomized_mac {
-            status_badge(ui, "RANDOMIZED (LAA)", ThemeTokens::STATUS_WARNING);
-        } else {
-            status_badge(ui, "BURNED-IN OUI", ThemeTokens::STATUS_HEALTHY);
-        }
+        render_station_mac_badge(ui, profile.is_randomized_mac);
     });
-    kv_row(ui, "OUI / Identity", &profile.vendor_short);
-    kv_row(
-        ui,
-        "Probe Requests",
-        &format!(
-            "{} directed/wildcard ({} total pkts)",
-            profile.probe_req_count, profile.total_frames
-        ),
-    );
-    if let Some(ref fp) = profile.ie_fingerprint {
-        kv_row(ui, "IE Fingerprint", fp);
-    }
-    if let Some(ref sig) = profile.ie_signature_summary {
-        kv_row(ui, "IE Signature", sig);
-    }
-
-    render_station_ie_peers(ui, state, &peers);
+    render_station_identity_rows(ui, &profile);
+    render_station_ie_details(ui, state, &profile, &peers);
     render_station_probed_ssids(ui, &profile);
     render_station_associated_bssids(ui, state, &profile, false);
     render_roaming_log(ui, state, client_mac);

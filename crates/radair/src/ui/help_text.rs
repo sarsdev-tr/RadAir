@@ -75,8 +75,3 @@ pub fn help_text(key: MetricHelpKey) -> &'static str {
         }
     }
 }
-
-/// Returns concise inline view guidance text for Explain Mode banners.
-pub fn view_banner(key: MetricHelpKey) -> &'static str {
-    help_text(key)
-}

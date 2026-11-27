@@ -21,8 +21,75 @@ use wifi_core::{
     CaptureAnalyzer, FcsFilterMode, FilterQuery, ObservationPolicy, confidence_for_channel,
     confidence_for_trace, escape_json_string,
     json_min::{JsonVal, finite_f32, finite_f64, parse_json},
-    synth_pcap,
 };
+
+/// Formats all capture/sensor/merge CLI usage lines for `--help` across `radair` and `radair-sensor`.
+pub fn usage_lines(bin: &str) -> String {
+    format!(
+        "  {bin} capture --iface IFACE [--channel N[/WIDTH] | --hop all|2.4g|5g|6g] [--duration SECS] --out PATH\n\
+         \x20 {bin} capture-multi --spec IFACE:PLAN [--spec IFACE2:PLAN2 ...] [--duration SECS] --out PATH [--dedup-window-us US] [--format md|json]\n\
+         \x20 {bin} merge <IN1> <IN2> [...] --out PATH [--dedup-window-us US] [--format md|json]\n\
+         \x20 {bin} bench-gen [--frames N --out PATH] [--sample-out PATH] [--multi-phy-out PATH] [--vendor-ie-pair STATIC MUTATING] [--whatif-pair BEFORE AFTER]\n\
+         \x20 {bin} sensor --iface IFACE [--channel N[/WIDTH] | --hop all|2.4g|5g|6g] [--interval SECS] [--max-intervals N] [--max-days DAYS] --out DIR [--deterministic]\n\
+         \x20 {bin} sensor --replay <TRACE|--sample> [--interval SECS] [--max-intervals N] [--max-days DAYS] --out DIR [--deterministic]\n\
+         \x20 {bin} trend <DIR> [--period daily|weekly] [--format md|csv|json] [--out PATH] [--deterministic]\n"
+    )
+}
+
+/// Returns per-subcommand `--help` text when `cmd` is handled by the sensor module.
+pub fn subcommand_help(bin: &str, cmd: &str) -> Option<String> {
+    let usage = match cmd {
+        "capture" => format!(
+            "USAGE:\n  {bin} capture --iface IFACE [--channel N[/WIDTH] | --hop all|2.4g|5g|6g] [--duration SECS] --out PATH\n"
+        ),
+        "capture-multi" => format!(
+            "USAGE:\n  {bin} capture-multi --spec IFACE:PLAN [--spec IFACE2:PLAN2 ...] [--duration SECS] --out PATH [--dedup-window-us US] [--format md|json]\n"
+        ),
+        "merge" => format!(
+            "USAGE:\n  {bin} merge <IN1> <IN2> [...] --out PATH [--dedup-window-us US] [--format md|json]\n"
+        ),
+        "bench-gen" => format!(
+            "USAGE:\n  {bin} bench-gen [--frames N --out PATH] [--sample-out PATH] [--multi-phy-out PATH] [--vendor-ie-pair STATIC MUTATING] [--whatif-pair BEFORE AFTER]\n"
+        ),
+        "sensor" => format!(
+            "USAGE:\n  {bin} sensor --iface IFACE [--channel N[/WIDTH] | --hop all|2.4g|5g|6g] [--interval SECS] [--max-intervals N] [--max-days DAYS] --out DIR [--deterministic]\n  {bin} sensor --replay <TRACE|--sample> [--interval SECS] [--max-intervals N] [--max-days DAYS] --out DIR [--deterministic]\n"
+        ),
+        "trend" => format!(
+            "USAGE:\n  {bin} trend <DIR> [--period daily|weekly] [--format md|csv|json] [--out PATH] [--deterministic]\n"
+        ),
+        _ => return None,
+    };
+    Some(format!(
+        "{usage}\nOPTIONS:\n  -h, --help      Print help information\n"
+    ))
+}
+
+fn next_arg<'a>(args: &'a [String], i: &mut usize, err: &str) -> Result<&'a str, String> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| err.to_owned())
+}
+
+fn parse_md_or_json(val: &str, cmd: &str) -> Result<bool, String> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "md" | "markdown" => Ok(false),
+        "json" => Ok(true),
+        other => Err(format!(
+            "Unsupported --format '{other}' for '{cmd}'. Expected md or json."
+        )),
+    }
+}
+
+fn write_text_output_file(path: &Path, label: &str, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Failed creating output dir: {e}"))?;
+    }
+    std::fs::write(path, content)
+        .map_err(|e| format!("Failed writing {label} '{}': {e}", path.display()))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SensorCliArgs {
@@ -108,29 +175,23 @@ pub fn parse_sensor_args(args: &[String]) -> Result<SensorCliArgs, String> {
     while i < args.len() {
         match args[i].as_str() {
             "--iface" | "-i" => {
-                i += 1;
                 iface = Some(
-                    args.get(i)
-                        .ok_or("--iface requires a network interface")?
-                        .clone(),
+                    next_arg(args, &mut i, "--iface requires a network interface")?.to_owned(),
                 );
             }
             "--channel" | "-c" | "--hop" => {
-                i += 1;
-                let val = args.get(i).ok_or("channel/hop option requires a value")?;
+                let val = next_arg(args, &mut i, "channel/hop option requires a value")?;
                 plan = LiveChannelPlan::parse_user_arg(val)?;
             }
             "--interval" => {
-                i += 1;
-                let val = args.get(i).ok_or("--interval requires seconds")?;
+                let val = next_arg(args, &mut i, "--interval requires seconds")?;
                 interval_s = val
                     .parse::<u64>()
                     .map_err(|_| format!("Invalid --interval '{val}'"))?
                     .max(1);
             }
             "--max-intervals" => {
-                i += 1;
-                let val = args.get(i).ok_or("--max-intervals requires integer >= 1")?;
+                let val = next_arg(args, &mut i, "--max-intervals requires integer >= 1")?;
                 let n = val
                     .parse::<u64>()
                     .map_err(|_| format!("Invalid --max-intervals '{val}'"))?;
@@ -140,26 +201,26 @@ pub fn parse_sensor_args(args: &[String]) -> Result<SensorCliArgs, String> {
                 max_intervals = Some(n);
             }
             "--max-days" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or("--max-days requires integer >= 0 (0 disables pruning)")?;
+                let val = next_arg(
+                    args,
+                    &mut i,
+                    "--max-days requires integer >= 0 (0 disables pruning)",
+                )?;
                 max_days = val
                     .parse::<u64>()
                     .map_err(|_| format!("Invalid --max-days '{val}'"))?;
             }
             "--out" | "-o" => {
-                i += 1;
-                out_dir = Some(PathBuf::from(
-                    args.get(i).ok_or("--out requires output directory path")?,
-                ));
+                out_dir = Some(PathBuf::from(next_arg(
+                    args,
+                    &mut i,
+                    "--out requires output directory path",
+                )?));
             }
             "--replay" => {
-                i += 1;
                 replay_trace = Some(
-                    args.get(i)
-                        .ok_or("--replay requires a trace path or '--sample'")?
-                        .clone(),
+                    next_arg(args, &mut i, "--replay requires a trace path or '--sample'")?
+                        .to_owned(),
                 );
             }
             "--deterministic" => deterministic = true,
@@ -484,8 +545,7 @@ pub fn parse_trend_args(args: &[String]) -> Result<TrendCliArgs, String> {
     while i < args.len() {
         match args[i].as_str() {
             "--period" => {
-                i += 1;
-                let v = args.get(i).ok_or("--period requires daily or weekly")?;
+                let v = next_arg(args, &mut i, "--period requires daily or weekly")?;
                 period = match v.trim().to_ascii_lowercase().as_str() {
                     "daily" => TrendPeriod::Daily,
                     "weekly" => TrendPeriod::Weekly,
@@ -497,8 +557,7 @@ pub fn parse_trend_args(args: &[String]) -> Result<TrendCliArgs, String> {
                 };
             }
             "--format" | "-f" => {
-                i += 1;
-                let v = args.get(i).ok_or("--format requires md, csv, or json")?;
+                let v = next_arg(args, &mut i, "--format requires md, csv, or json")?;
                 format = match v.trim().to_ascii_lowercase().as_str() {
                     "md" | "markdown" => TrendFormat::Markdown,
                     "csv" => TrendFormat::Csv,
@@ -511,8 +570,11 @@ pub fn parse_trend_args(args: &[String]) -> Result<TrendCliArgs, String> {
                 };
             }
             "--out" | "-o" => {
-                i += 1;
-                out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires path")?));
+                out_path = Some(PathBuf::from(next_arg(
+                    args,
+                    &mut i,
+                    "--out requires path",
+                )?));
             }
             "--deterministic" => deterministic = true,
             other if other.starts_with('-') => {
@@ -705,14 +767,7 @@ pub fn execute_trend(args: &TrendCliArgs) -> Result<String, String> {
     };
 
     if let Some(ref p) = args.out_path {
-        if let Some(parent) = p.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed creating output dir: {e}"))?;
-        }
-        std::fs::write(p, &out_text)
-            .map_err(|e| format!("Failed writing trend report '{}': {e}", p.display()))?;
+        write_text_output_file(p, "trend report", &out_text)?;
     }
     Ok(out_text)
 }
@@ -728,25 +783,27 @@ pub fn parse_capture_args(args: &[String]) -> Result<CaptureCliArgs, String> {
     while i < args.len() {
         match args[i].as_str() {
             "--iface" | "-i" => {
-                i += 1;
-                iface = Some(args.get(i).ok_or("--iface requires value")?.clone());
+                iface = Some(next_arg(args, &mut i, "--iface requires value")?.to_owned());
             }
             "--channel" | "-c" | "--hop" => {
-                i += 1;
-                plan = LiveChannelPlan::parse_user_arg(
-                    args.get(i).ok_or("channel/hop requires value")?,
-                )?;
+                plan = LiveChannelPlan::parse_user_arg(next_arg(
+                    args,
+                    &mut i,
+                    "channel/hop requires value",
+                )?)?;
             }
             "--duration" | "-d" => {
-                i += 1;
-                let v = args.get(i).ok_or("--duration requires seconds")?;
+                let v = next_arg(args, &mut i, "--duration requires seconds")?;
                 duration_s = v
                     .parse::<u64>()
                     .map_err(|_| format!("Invalid --duration '{v}'"))?;
             }
             "--out" | "-o" => {
-                i += 1;
-                out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires path")?));
+                out_path = Some(PathBuf::from(next_arg(
+                    args,
+                    &mut i,
+                    "--out requires path",
+                )?));
             }
             other => return Err(format!("Unknown option for 'capture': {other}")),
         }
@@ -786,41 +843,30 @@ pub fn parse_capture_multi_args(args: &[String]) -> Result<CaptureMultiCliArgs, 
     while i < args.len() {
         match args[i].as_str() {
             "--spec" | "-s" => {
-                i += 1;
-                specs.push(args.get(i).ok_or("--spec requires IFACE:PLAN")?.clone());
+                specs.push(next_arg(args, &mut i, "--spec requires IFACE:PLAN")?.to_owned());
             }
             "--duration" | "-d" => {
-                i += 1;
-                let v = args.get(i).ok_or("--duration requires seconds")?;
+                let v = next_arg(args, &mut i, "--duration requires seconds")?;
                 duration_s = v
                     .parse::<u64>()
                     .map_err(|_| format!("Invalid --duration '{v}'"))?;
             }
             "--dedup-window-us" => {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or("--dedup-window-us requires microseconds")?;
+                let v = next_arg(args, &mut i, "--dedup-window-us requires microseconds")?;
                 dedup_window_us = v
                     .parse::<u64>()
                     .map_err(|_| format!("Invalid window '{v}'"))?;
             }
             "--format" | "-f" => {
-                i += 1;
-                let v = args.get(i).ok_or("--format requires md or json")?;
-                format_json = match v.trim().to_ascii_lowercase().as_str() {
-                    "md" | "markdown" => false,
-                    "json" => true,
-                    other => {
-                        return Err(format!(
-                            "Unsupported --format '{other}' for 'capture-multi'. Expected md or json."
-                        ));
-                    }
-                };
+                let v = next_arg(args, &mut i, "--format requires md or json")?;
+                format_json = parse_md_or_json(v, "capture-multi")?;
             }
             "--out" | "-o" => {
-                i += 1;
-                out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires path")?));
+                out_path = Some(PathBuf::from(next_arg(
+                    args,
+                    &mut i,
+                    "--out requires path",
+                )?));
             }
             other => return Err(format!("Unknown option for 'capture-multi': {other}")),
         }
@@ -870,30 +916,21 @@ pub fn parse_merge_args(args: &[String]) -> Result<MergeCliArgs, String> {
     while i < args.len() {
         match args[i].as_str() {
             "--out" | "-o" => {
-                i += 1;
-                out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires path")?));
+                out_path = Some(PathBuf::from(next_arg(
+                    args,
+                    &mut i,
+                    "--out requires path",
+                )?));
             }
             "--dedup-window-us" => {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or("--dedup-window-us requires microseconds")?;
+                let v = next_arg(args, &mut i, "--dedup-window-us requires microseconds")?;
                 dedup_window_us = v
                     .parse::<u64>()
                     .map_err(|_| format!("Invalid window '{v}'"))?;
             }
             "--format" | "-f" => {
-                i += 1;
-                let v = args.get(i).ok_or("--format requires md or json")?;
-                format_json = match v.trim().to_ascii_lowercase().as_str() {
-                    "md" | "markdown" => false,
-                    "json" => true,
-                    other => {
-                        return Err(format!(
-                            "Unsupported --format '{other}' for 'merge'. Expected md or json."
-                        ));
-                    }
-                };
+                let v = next_arg(args, &mut i, "--format requires md or json")?;
+                format_json = parse_md_or_json(v, "merge")?;
             }
             other if other.starts_with('-') => {
                 return Err(format!("Unknown option for 'merge': {other}"));
@@ -951,46 +988,52 @@ pub fn parse_bench_gen_args(args: &[String]) -> Result<BenchGenCliArgs, String> 
     while i < args.len() {
         match args[i].as_str() {
             "--frames" | "-n" => {
-                i += 1;
-                let v = args.get(i).ok_or("--frames requires integer count")?;
+                let v = next_arg(args, &mut i, "--frames requires integer count")?;
                 frames = v
                     .parse::<usize>()
                     .map_err(|_| format!("Invalid --frames '{v}'"))?;
             }
             "--out" | "-o" => {
-                i += 1;
-                out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires path")?));
+                out_path = Some(PathBuf::from(next_arg(
+                    args,
+                    &mut i,
+                    "--out requires path",
+                )?));
             }
             "--sample-out" => {
-                i += 1;
-                sample_out = Some(PathBuf::from(
-                    args.get(i).ok_or("--sample-out requires path")?,
-                ));
+                sample_out = Some(PathBuf::from(next_arg(
+                    args,
+                    &mut i,
+                    "--sample-out requires path",
+                )?));
             }
             "--multi-phy-out" => {
-                i += 1;
-                multi_phy_out = Some(PathBuf::from(
-                    args.get(i).ok_or("--multi-phy-out requires path")?,
-                ));
+                multi_phy_out = Some(PathBuf::from(next_arg(
+                    args,
+                    &mut i,
+                    "--multi-phy-out requires path",
+                )?));
             }
             "--vendor-ie-pair" => {
-                i += 1;
-                let s = PathBuf::from(
-                    args.get(i)
-                        .ok_or("--vendor-ie-pair requires STATIC MUTATING")?,
-                );
-                i += 1;
-                let m = PathBuf::from(
-                    args.get(i)
-                        .ok_or("--vendor-ie-pair requires MUTATING path")?,
-                );
+                let s = PathBuf::from(next_arg(
+                    args,
+                    &mut i,
+                    "--vendor-ie-pair requires STATIC MUTATING",
+                )?);
+                let m = PathBuf::from(next_arg(
+                    args,
+                    &mut i,
+                    "--vendor-ie-pair requires MUTATING path",
+                )?);
                 vendor_ie_pair = Some((s, m));
             }
             "--whatif-pair" => {
-                i += 1;
-                let b = PathBuf::from(args.get(i).ok_or("--whatif-pair requires BEFORE AFTER")?);
-                i += 1;
-                let a = PathBuf::from(args.get(i).ok_or("--whatif-pair requires AFTER path")?);
+                let b = PathBuf::from(next_arg(
+                    args,
+                    &mut i,
+                    "--whatif-pair requires BEFORE AFTER",
+                )?);
+                let a = PathBuf::from(next_arg(args, &mut i, "--whatif-pair requires AFTER path")?);
                 whatif_pair = Some((b, a));
             }
             other => return Err(format!("Unknown option for 'bench-gen': {other}")),
@@ -1070,7 +1113,6 @@ pub fn execute_bench_gen(args: &BenchGenCliArgs) -> Result<String, String> {
             a.display()
         );
     }
-    let _ = synth_pcap::SAMPLE_PACKET_COUNT;
     Ok(summary)
 }
 

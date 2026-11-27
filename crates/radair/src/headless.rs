@@ -8,12 +8,63 @@ use std::path::{Path, PathBuf};
 use wifi_core::filter::FilterPredicate;
 use wifi_core::{
     CaptureAnalyzer, FRAME_EXPORT_CSV_HEADER, FcsFilterMode, FilterQuery, FrameExportRow,
-    MacPseudonymizer, ObservationSeverity, ProvenanceMetadata, RfPolicyProfile, WhatIfConfig,
-    WhatIfScenarioReport, compute_unexplained_occupancy, diff_snapshots, synth_pcap,
-    validate_what_if_before_after, write_frame_csv_row, write_frame_jsonl_row,
+    MacPseudonymizer, ObservationSeverity, ProvenanceMetadata, RfPolicyProfile,
+    UnexplainedOccupancyReport, WhatIfConfig, WhatIfScenarioReport, compute_unexplained_occupancy,
+    diff_snapshots, synth_pcap, validate_what_if_before_after, write_frame_csv_row,
+    write_frame_jsonl_row,
 };
 
 use crate::state::{RadAirState, ReportExportOptions};
+
+/// Formats all headless analysis CLI usage lines for `--help`.
+pub fn usage_lines() -> &'static str {
+    "  radair analyze <TRACE|--sample> [--format json|md|html|csv|prescription-md|prescription-html|prescription-json] [--out PATH] [--filter DSL] [--policy default|enterprise|campus|wids_strict] [--psk SSID:PASS] [--anonymize-macs KEY] [--keep-oui] [--deterministic] [--no-header-comments] [--fail-on-wids] [--fail-on-critical]\n\
+     \x20 radair diff <BEFORE|--sample> <AFTER|--sample> [--format md|json] [--out PATH] [--filter DSL] [--anonymize-macs KEY] [--keep-oui] [--deterministic]\n\
+     \x20 radair frames <TRACE|--sample> [--format csv|jsonl] [--out PATH] [--filter DSL] [--psk KEY] [--anonymize-macs KEY] [--keep-oui] [--deterministic] [--no-header-comments]\n\
+     \x20 radair qbss <TRACE|--sample> [--format csv|jsonl] [--out PATH] [--anonymize-macs KEY] [--keep-oui] [--deterministic] [--no-header-comments]\n\
+     \x20 radair timeline <TRACE|--sample> [--per-second] [--format csv|jsonl] [--out PATH] [--filter DSL] [--deterministic] [--no-header-comments]\n\
+     \x20 radair unexplained <TRACE|--sample> [--format csv|json|md] [--out PATH] [--filter DSL] [--deterministic] [--no-header-comments]\n\
+     \x20 radair whatif <TRACE|--sample> [--disable-11b] [--retry-cap PCT] [--beacon-mult N] [--filter DSL] [--anonymize-macs KEY] [--keep-oui] [--deterministic] [--out PATH]\n\
+     \x20 radair validate --scenario SCENARIO.json --before A --after B [--format md|json|csv] [--out PATH] [--anonymize-macs KEY] [--keep-oui] [--deterministic] [--no-header-comments]\n\
+     \x20 radair vendor-ie <TRACE|--sample> [--format csv|jsonl] [--out PATH] [--filter DSL] [--anonymize-macs KEY] [--keep-oui] [--deterministic] [--no-header-comments]\n"
+}
+
+/// Returns per-subcommand `--help` text when `cmd` is a headless analysis subcommand.
+pub fn subcommand_help(cmd: &str) -> Option<String> {
+    let usage = match cmd {
+        "analyze" => {
+            "USAGE:\n  radair analyze <TRACE|--sample> [--format json|md|html|csv|prescription-md|prescription-html|prescription-json] [--out PATH] [--filter DSL] [--policy default|enterprise|campus|wids_strict] [--psk SSID:PASS] [--anonymize-macs KEY] [--keep-oui] [--deterministic] [--no-header-comments] [--fail-on-wids] [--fail-on-critical]\n"
+        }
+        "diff" => {
+            "USAGE:\n  radair diff <BEFORE|--sample> <AFTER|--sample> [--format md|json] [--out PATH] [--filter DSL] [--anonymize-macs KEY] [--keep-oui] [--deterministic]\n"
+        }
+        "frames" => {
+            "USAGE:\n  radair frames <TRACE|--sample> [--format csv|jsonl] [--out PATH] [--filter DSL] [--psk KEY] [--anonymize-macs KEY] [--keep-oui] [--deterministic] [--no-header-comments]\n"
+        }
+        "qbss" => {
+            "USAGE:\n  radair qbss <TRACE|--sample> [--format csv|jsonl] [--out PATH] [--anonymize-macs KEY] [--keep-oui] [--deterministic] [--no-header-comments]\n"
+        }
+        "timeline" => {
+            "USAGE:\n  radair timeline <TRACE|--sample> [--per-second] [--format csv|jsonl] [--out PATH] [--filter DSL] [--deterministic] [--no-header-comments]\n\nNOTES:\n  Timeline rows are always exported at 1-second bucket granularity; --per-second is accepted as an explicit clarity flag.\n"
+        }
+        "unexplained" => {
+            "USAGE:\n  radair unexplained <TRACE|--sample> [--format csv|json|md] [--out PATH] [--filter DSL] [--deterministic] [--no-header-comments]\n"
+        }
+        "whatif" => {
+            "USAGE:\n  radair whatif <TRACE|--sample> [--disable-11b] [--retry-cap PCT] [--beacon-mult N] [--filter DSL] [--anonymize-macs KEY] [--keep-oui] [--deterministic] [--out PATH]\n"
+        }
+        "validate" => {
+            "USAGE:\n  radair validate --scenario SCENARIO.json --before A --after B [--format md|json|csv] [--out PATH] [--anonymize-macs KEY] [--keep-oui] [--deterministic] [--no-header-comments]\n"
+        }
+        "vendor-ie" => {
+            "USAGE:\n  radair vendor-ie <TRACE|--sample> [--format csv|jsonl] [--out PATH] [--filter DSL] [--anonymize-macs KEY] [--keep-oui] [--deterministic] [--no-header-comments]\n"
+        }
+        _ => return None,
+    };
+    Some(format!(
+        "{usage}\nOPTIONS:\n  -h, --help      Print help information\n"
+    ))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeadlessFormat {
@@ -459,6 +510,7 @@ pub fn parse_timeline_args(args: &[String]) -> Result<TimelineCliArgs, String> {
         if !common.try_consume(args, &mut i, true, false, true)? {
             match args[i].as_str() {
                 "--sample" => input = Some("--sample".to_owned()),
+                // Timeline exports always emit 1-second buckets; --per-second is an explicit clarity alias.
                 "--per-second" => {}
                 "--format" | "-f" => {
                     jsonl = parse_csv_or_jsonl_format(
@@ -749,9 +801,9 @@ pub fn execute_analyze(args: &AnalyzeCliArgs) -> Result<(i32, String), String> {
         HeadlessFormat::Markdown => state.build_audit_report_markdown_with_opts(&opts),
         HeadlessFormat::Html => state.build_audit_report_html_with_opts(&opts),
         HeadlessFormat::Csv => state.build_audit_report_csv_with_opts(&opts),
-        HeadlessFormat::PrescriptionMd => state.build_prescription_report_markdown(&opts),
-        HeadlessFormat::PrescriptionHtml => state.build_prescription_report_html(&opts),
-        HeadlessFormat::PrescriptionJson => state.build_prescription_report_json(&opts),
+        HeadlessFormat::PrescriptionMd => state.build_prescription_report(&opts).to_markdown(),
+        HeadlessFormat::PrescriptionHtml => state.build_prescription_report(&opts).to_html(),
+        HeadlessFormat::PrescriptionJson => state.build_prescription_report(&opts).to_json(),
     };
     if let Some(ref out_path) = args.out_path {
         write_output_file(out_path, &report)?;
@@ -1109,7 +1161,36 @@ pub fn execute_qbss(args: &QbssCliArgs) -> Result<String, String> {
     Ok(out_str)
 }
 
-/// Runs headless `timeline --per-second` export.
+fn compute_filtered_unexplained(
+    state: &RadAirState,
+    has_filter: bool,
+) -> UnexplainedOccupancyReport {
+    let mut report = compute_unexplained_occupancy(
+        &state.snapshot,
+        &state.analyzer.store,
+        state.time_range_start_us,
+        state.time_range_end_us,
+        &state.analyzer.effective_dwell_segments(),
+    );
+    if has_filter {
+        let allowed_ch: std::collections::BTreeSet<(wifi_core::Band, u8)> = state
+            .snapshot
+            .tree
+            .channels
+            .iter()
+            .map(|c| (c.band, c.channel))
+            .collect();
+        report
+            .timeline_points
+            .retain(|p| allowed_ch.contains(&(p.band, p.channel)));
+        report
+            .channels
+            .retain(|c| allowed_ch.contains(&(c.band, c.channel)));
+    }
+    report
+}
+
+/// Runs headless per-second timeline export (`--per-second` is always active).
 pub fn execute_timeline(args: &TimelineCliArgs) -> Result<String, String> {
     let state = load_state_sync(
         &args.input,
@@ -1125,28 +1206,7 @@ pub fn execute_timeline(args: &TimelineCliArgs) -> Result<String, String> {
         include_csv_comments: !args.no_header_comments,
     };
     let prov = state.build_provenance(&opts);
-    let mut report = compute_unexplained_occupancy(
-        &state.snapshot,
-        &state.analyzer.store,
-        state.time_range_start_us,
-        state.time_range_end_us,
-        &state.analyzer.effective_dwell_segments(),
-    );
-    if args.filter.is_some() {
-        let allowed_ch: std::collections::BTreeSet<(wifi_core::Band, u8)> = state
-            .snapshot
-            .tree
-            .channels
-            .iter()
-            .map(|c| (c.band, c.channel))
-            .collect();
-        report
-            .timeline_points
-            .retain(|p| allowed_ch.contains(&(p.band, p.channel)));
-        report
-            .channels
-            .retain(|c| allowed_ch.contains(&(c.band, c.channel)));
-    }
+    let report = compute_filtered_unexplained(&state, args.filter.is_some());
     let mut buf = Vec::new();
     if args.jsonl {
         report
@@ -1181,28 +1241,7 @@ pub fn execute_unexplained(args: &UnexplainedCliArgs) -> Result<String, String> 
         include_csv_comments: !args.no_header_comments,
     };
     let prov = state.build_provenance(&opts);
-    let mut report = compute_unexplained_occupancy(
-        &state.snapshot,
-        &state.analyzer.store,
-        state.time_range_start_us,
-        state.time_range_end_us,
-        &state.analyzer.effective_dwell_segments(),
-    );
-    if args.filter.is_some() {
-        let allowed_ch: std::collections::BTreeSet<(wifi_core::Band, u8)> = state
-            .snapshot
-            .tree
-            .channels
-            .iter()
-            .map(|c| (c.band, c.channel))
-            .collect();
-        report
-            .timeline_points
-            .retain(|p| allowed_ch.contains(&(p.band, p.channel)));
-        report
-            .channels
-            .retain(|c| allowed_ch.contains(&(c.band, c.channel)));
-    }
+    let report = compute_filtered_unexplained(&state, args.filter.is_some());
     let out_str = match args.format {
         HeadlessFormat::Json => report.to_json(Some(&prov)),
         HeadlessFormat::Markdown | HeadlessFormat::PrescriptionMd => {
