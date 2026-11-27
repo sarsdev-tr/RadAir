@@ -155,13 +155,6 @@ jobs:
           Copy-Item assets/sample_capture.pcapng dist/windows/stage/assets/sample_capture.pcapng
           Compress-Archive -Path dist/windows/stage/* -DestinationPath dist/windows/radair-windows-x86_64.zip -Force
           Remove-Item -Recurse -Force dist/windows/stage
-          $sums = Get-FileHash dist/windows/RadAir.exe, dist/windows/radair-windows-x86_64.zip -Algorithm SHA256 |
-            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)" }
-          [System.IO.File]::WriteAllText(
-            (Join-Path (Resolve-Path "dist/windows").Path "SHA256SUMS.txt"),
-            ($sums -join "`n") + "`n",
-            [System.Text.UTF8Encoding]::new($false)
-          )
 
       - name: Build Linux .deb & portable tarball
         if: runner.os == 'Linux'
@@ -182,7 +175,6 @@ jobs:
           cp target/release/bundle/deb/*.deb dist/linux/
           tar -czf dist/linux/radair-linux-x86_64.tar.gz -C dist/linux/bundle .
           rm -rf dist/linux/bundle
-          (cd dist/linux && sha256sum *.deb radair-linux-x86_64.tar.gz > SHA256SUMS.txt)
 
       - name: Build macOS Universal .app, sign/notarize (if secrets set) & .dmg bundle
         if: runner.os == 'macOS'
@@ -214,7 +206,6 @@ jobs:
           cp -Rp "$APP_BUNDLE" dist/macos/dmg/
           cp LICENSE dist/macos/dmg/LICENSE
           cp THIRD_PARTY_NOTICES.md dist/macos/dmg/THIRD_PARTY_NOTICES.md
-          cp assets/sample_capture.pcapng dist/macos/dmg/sample_capture.pcapng
           find dist/macos/dmg/RadAir.app -name '.DS_Store' -delete
           NOTARIZE_ENABLED=0
           if [ -n "$MACOS_CERT_P12_B64" ]; then
@@ -258,7 +249,6 @@ jobs:
             xcrun notarytool submit dist/macos/RadAir-macos-universal.dmg --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
             xcrun stapler staple dist/macos/RadAir-macos-universal.dmg
           fi
-          (cd dist/macos && shasum -a 256 RadAir-macos-universal.dmg > SHA256SUMS.txt)
 
       - name: Upload release artifact
         uses: actions/upload-artifact@v4
