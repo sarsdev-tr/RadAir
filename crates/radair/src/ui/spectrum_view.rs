@@ -562,49 +562,99 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
 }
 
 fn show_rssi_sparkline(ui: &mut Ui, state: &RadAirState) {
-    let target_bssid = match state.selected {
-        SelectedEntity::Bssid(b) | SelectedEntity::Client { bssid: b, .. } => Some(b),
+    let bucket_dur_us = state.analyzer.store.bucket_duration_us.max(1);
+    let in_time_slice = |sec: u64| -> bool {
+        let rel_start = sec.saturating_mul(bucket_dur_us);
+        let rel_end = (sec + 1).saturating_mul(bucket_dur_us);
+        let after_start = state
+            .time_range_start_us
+            .is_none_or(|start| rel_end > start);
+        let before_end = state.time_range_end_us.is_none_or(|end| rel_start < end);
+        after_start && before_end
+    };
+
+    enum SeriesTarget {
+        Channel(Band, u8),
+        Bssid(MacAddr),
+    }
+
+    let target = match state.selected {
+        SelectedEntity::Channel(band, ch) => Some(SeriesTarget::Channel(band, ch)),
+        SelectedEntity::Bssid(b) | SelectedEntity::Client { bssid: b, .. } => {
+            Some(SeriesTarget::Bssid(b))
+        }
         _ => state
             .snapshot
             .tree
             .all_bssids()
             .into_iter()
             .find(|b| b.meta.band == state.spectrum_band)
-            .map(|b| b.meta.bssid),
+            .map(|b| SeriesTarget::Bssid(b.meta.bssid)),
     };
 
-    let Some(bssid) = target_bssid else {
+    let Some(target) = target else {
         ui.label(
-            RichText::new("Select a BSSID to view its per-second RSSI trend.")
+            RichText::new("Select a BSSID or Channel to view its per-second RSSI & airtime trend.")
                 .size(11.5)
                 .color(ThemeTokens::TEXT_MUTED),
         );
         return;
     };
 
-    let samples: Vec<(u64, i8, u64)> = state
-        .analyzer
-        .store
-        .buckets()
-        .iter()
-        .filter_map(|(&sec, bucket)| {
-            let cnt = bucket.by_bssid.get(&bssid)?;
-            let rssi = cnt.avg_rssi_dbm()?;
-            Some((sec, rssi, cnt.total_airtime_us))
-        })
-        .collect();
+    let (label, samples): (String, Vec<(u64, Option<i8>, u64)>) = match target {
+        SeriesTarget::Channel(band, ch) => {
+            let lbl = format!("CH {ch} ({})", band.label());
+            let pts = state
+                .analyzer
+                .store
+                .buckets()
+                .iter()
+                .filter(|&(&sec, _)| in_time_slice(sec))
+                .filter_map(|(&sec, bucket)| {
+                    let cnt = bucket.by_channel.get(&(band, ch))?;
+                    Some((sec, cnt.avg_rssi_dbm(), cnt.total_airtime_us))
+                })
+                .collect();
+            (lbl, pts)
+        }
+        SeriesTarget::Bssid(bssid) => {
+            let lbl = state
+                .analyzer
+                .catalog
+                .get(&bssid)
+                .map(|m| format!("{} ({bssid})", m.ssid))
+                .unwrap_or_else(|| bssid.to_string());
+            let pts = state
+                .analyzer
+                .store
+                .buckets()
+                .iter()
+                .filter(|&(&sec, _)| in_time_slice(sec))
+                .filter_map(|(&sec, bucket)| {
+                    let cnt = bucket.by_bssid.get(&bssid)?;
+                    Some((sec, cnt.avg_rssi_dbm(), cnt.total_airtime_us))
+                })
+                .collect();
+            (lbl, pts)
+        }
+    };
 
-    let label = state
-        .analyzer
-        .catalog
-        .get(&bssid)
-        .map(|m| format!("{} ({bssid})", m.ssid))
-        .unwrap_or_else(|| bssid.to_string());
+    let max_airtime_us = samples.iter().map(|s| s.2).max().unwrap_or(0);
+    let avg_airtime_ms = if samples.is_empty() {
+        0.0
+    } else {
+        samples.iter().map(|s| s.2 as f64).sum::<f64>() / samples.len() as f64 / 1000.0
+    };
     ui.label(
-        RichText::new(format!("{label} · {} 1s samples", samples.len()))
-            .monospace()
-            .size(11.0)
-            .color(ThemeTokens::ACCENT_PRIMARY),
+        RichText::new(format!(
+            "{label} · {} 1s samples · Avg {:.1} ms/s · Peak {:.1} ms/s",
+            samples.len(),
+            avg_airtime_ms,
+            max_airtime_us as f64 / 1000.0,
+        ))
+        .monospace()
+        .size(11.0)
+        .color(ThemeTokens::ACCENT_PRIMARY),
     );
 
     let spark_h = (ui.available_height() - 10.0).clamp(80.0, 180.0);
@@ -621,11 +671,11 @@ fn show_rssi_sparkline(ui: &mut Ui, state: &RadAirState) {
         StrokeKind::Inside,
     );
 
-    if samples.len() < 2 {
+    if samples.is_empty() {
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
-            "Waiting for >= 2 time-bucket RSSI samples",
+            "No time-bucket samples in active slice",
             FontId::monospace(11.0),
             ThemeTokens::TEXT_MUTED,
         );
@@ -634,29 +684,57 @@ fn show_rssi_sparkline(ui: &mut Ui, state: &RadAirState) {
 
     let pad = 8.0;
     let inner = rect.shrink(pad);
-    let n = (samples.len() - 1).max(1) as f32;
-    let points: Vec<Pos2> = samples
+    let bar_denom = (bucket_dur_us as f32).max(max_airtime_us as f32).max(1.0);
+    let slot_w = (inner.width() / samples.len().max(1) as f32).max(2.0);
+    for (i, &(_, _, airtime_us)) in samples.iter().enumerate() {
+        let frac = (airtime_us as f32 / bar_denom).clamp(0.0, 1.0);
+        let h = frac * inner.height();
+        let x0 = inner.min.x + i as f32 * slot_w;
+        let x1 = (x0 + (slot_w - 1.0).max(1.5)).min(inner.max.x);
+        if h > 0.5 && x1 > x0 {
+            let bar_rect =
+                Rect::from_min_max(Pos2::new(x0, inner.max.y - h), Pos2::new(x1, inner.max.y));
+            painter.rect_filled(
+                bar_rect,
+                CornerRadius::ZERO,
+                ThemeTokens::BAND_5GHZ.gamma_multiply(0.28),
+            );
+        }
+    }
+
+    let rssi_points: Vec<(Pos2, i8)> = samples
         .iter()
         .enumerate()
-        .map(|(i, &(_, rssi, _))| {
-            let x = inner.min.x + (i as f32 / n) * inner.width();
+        .filter_map(|(i, &(_, rssi_opt, _))| {
+            let rssi = rssi_opt?;
+            let denom = (samples.len().saturating_sub(1)).max(1) as f32;
+            let x = if samples.len() == 1 {
+                inner.center().x
+            } else {
+                inner.min.x + (i as f32 / denom) * inner.width()
+            };
             let t = ((f32::from(rssi) + 100.0) / 80.0).clamp(0.0, 1.0);
             let y = inner.max.y - t * inner.height();
-            Pos2::new(x, y)
+            Some((Pos2::new(x, y), rssi))
         })
         .collect();
 
-    for win in points.windows(2) {
-        painter.line_segment(
-            [win[0], win[1]],
-            Stroke::new(1.5_f32, ThemeTokens::ACCENT_PRIMARY),
-        );
+    if rssi_points.len() >= 2 {
+        for win in rssi_points.windows(2) {
+            painter.line_segment(
+                [win[0].0, win[1].0],
+                Stroke::new(1.5_f32, ThemeTokens::ACCENT_PRIMARY),
+            );
+        }
+    } else if rssi_points.len() == 1 {
+        painter.circle_filled(rssi_points[0].0, 3.0, ThemeTokens::ACCENT_PRIMARY);
     }
-    if let (Some(&(_, first_r, _)), Some(&(_, last_r, _))) = (samples.first(), samples.last()) {
+
+    if let (Some(&(_, first_r)), Some(&(_, last_r))) = (rssi_points.first(), rssi_points.last()) {
         painter.text(
             Pos2::new(inner.min.x + 2.0, inner.min.y + 2.0),
             Align2::LEFT_TOP,
-            format!("Start {first_r} dBm -> Latest {last_r} dBm"),
+            format!("RSSI {first_r} -> {last_r} dBm (bars = airtime)"),
             FontId::monospace(10.5),
             ThemeTokens::TEXT_SECONDARY,
         );

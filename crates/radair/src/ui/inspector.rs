@@ -9,10 +9,36 @@ use crate::theme::ThemeTokens;
 use crate::ui::help_text::{MetricHelpKey, help_text};
 use crate::ui::widgets::{confidence_badge, explain_banner, industrial_button, status_badge};
 
+fn active_tree(state: &RadAirState) -> &wifi_core::NodeTree {
+    if state.what_if_enabled
+        && state.what_if_config.is_active()
+        && let Some(ref cache) = state.what_if_cache
+    {
+        &cache.result.simulated_tree
+    } else {
+        &state.snapshot.tree
+    }
+}
+
+fn active_observations(state: &RadAirState) -> &[wifi_core::Observation] {
+    if state.what_if_enabled
+        && state.what_if_config.is_active()
+        && let Some(ref cache) = state.what_if_cache
+        && let Some(ref obs) = cache.observations
+    {
+        obs.as_slice()
+    } else {
+        &state.snapshot.observations
+    }
+}
+
 pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     let selected = state.selected.clone();
     if selected == SelectedEntity::None {
         return;
+    }
+    if state.what_if_enabled && state.what_if_config.is_active() {
+        let _ = state.ensure_what_if_cache();
     }
 
     // Top Header + Close Button (Esc)
@@ -86,6 +112,11 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
 
     ui.separator();
 
+    if state.what_if_enabled && state.what_if_config.is_active() {
+        status_badge(ui, "WHAT-IF SIMULATED", ThemeTokens::ACCENT_PRIMARY);
+        ui.add_space(4.0);
+    }
+
     explain_banner(
         ui,
         state.config.explain_mode,
@@ -110,9 +141,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
 }
 
 fn show_channel_inspector(ui: &mut Ui, state: &mut RadAirState, band: wifi_core::Band, ch_num: u8) {
-    let Some(ch) = state
-        .snapshot
-        .tree
+    let Some(ch) = active_tree(state)
         .channels
         .iter()
         .find(|c| c.band == band && c.channel == ch_num)
@@ -233,9 +262,7 @@ fn show_channel_inspector(ui: &mut Ui, state: &mut RadAirState, band: wifi_core:
 }
 
 fn show_bssid_inspector(ui: &mut Ui, state: &mut RadAirState, bssid: MacAddr) {
-    let Some(node) = state
-        .snapshot
-        .tree
+    let Some(node) = active_tree(state)
         .all_bssids()
         .into_iter()
         .find(|b| b.meta.bssid == bssid)
@@ -334,9 +361,7 @@ fn show_bssid_inspector(ui: &mut Ui, state: &mut RadAirState, bssid: MacAddr) {
             }
 
             // Multi-BSSID siblings sharing the same 10-nibble PhysicalApKey in the active view
-            let siblings: Vec<(MacAddr, String)> = state
-                .snapshot
-                .tree
+            let siblings: Vec<(MacAddr, String)> = active_tree(state)
                 .all_bssids()
                 .into_iter()
                 .filter(|b| {
@@ -460,9 +485,7 @@ fn show_client_inspector(
     bssid: MacAddr,
     client_mac: MacAddr,
 ) {
-    let b_node = state
-        .snapshot
-        .tree
+    let b_node = active_tree(state)
         .all_bssids()
         .into_iter()
         .find(|b| b.meta.bssid == bssid)
@@ -1074,9 +1097,7 @@ fn show_matching_observations(
     bssid: Option<MacAddr>,
     sta: Option<MacAddr>,
 ) {
-    let matches: Vec<_> = state
-        .snapshot
-        .observations
+    let matches: Vec<_> = active_observations(state)
         .iter()
         .filter(|o| {
             ch.is_some_and(|(b, c)| o.band == b && o.channel == c)

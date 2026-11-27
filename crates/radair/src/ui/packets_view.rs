@@ -402,11 +402,20 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
             let decrypted_payload = parsed
                 .as_ref()
                 .filter(|f| f.protected && f.kind == FrameKind::Data)
-                .and_then(|_| state.analyzer.wpa_decryptor.try_decrypt_frame(&data));
+                .and_then(|_| {
+                    state
+                        .analyzer
+                        .wpa_decryptor
+                        .try_decrypt_frame_with_cipher(&data)
+                });
 
-            if let Some((ref pt_bytes, ref pt_summary)) = decrypted_payload {
+            if let Some((ref pt_bytes, ref pt_summary, cipher_label)) = decrypted_payload {
                 ui.horizontal_wrapped(|ui| {
-                    status_badge(ui, "DECRYPTED WPA2-CCMP", ThemeTokens::STATUS_HEALTHY);
+                    status_badge(
+                        ui,
+                        &format!("DECRYPTED {cipher_label}"),
+                        ThemeTokens::STATUS_HEALTHY,
+                    );
                     ui.label(
                         RichText::new(pt_summary)
                             .monospace()
@@ -527,7 +536,7 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
 
 fn compute_mac_header_len(f: &ParsedFrame, mpdu: &[u8]) -> usize {
     let order_bit = mpdu.len() >= 2 && (u16::from_le_bytes([mpdu[0], mpdu[1]]) & 0x8000) != 0;
-    match f.kind {
+    let base_len = match f.kind {
         FrameKind::Control => match f.subtype {
             FrameSubtype::Ack | FrameSubtype::Cts => 10,
             _ => 16,
@@ -552,7 +561,17 @@ fn compute_mac_header_len(f: &ParsedFrame, mpdu: &[u8]) -> usize {
             }
             len
         }
+    };
+    if f.radiotap.has_datapad
+        && matches!(f.kind, FrameKind::Management | FrameKind::Data)
+        && !matches!(f.subtype, FrameSubtype::NullData | FrameSubtype::QosNull)
+    {
+        let pad = (4 - (base_len % 4)) % 4;
+        if mpdu.len() >= base_len + pad {
+            return base_len + pad;
+        }
     }
+    base_len
 }
 
 fn byte_region(
