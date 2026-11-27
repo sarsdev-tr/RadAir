@@ -69,16 +69,31 @@ fn record_shb_options(shb: &SectionHeaderBlock<'_>, meta: &mut CaptureFileMetada
     }
 }
 
+fn append_unique_idb_label(slot: &mut Option<String>, candidate: &str) {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    match slot {
+        None => *slot = Some(trimmed.to_owned()),
+        Some(existing) => {
+            if existing.split(", ").count() >= 4 || existing.split(", ").any(|p| p == trimmed) {
+                return;
+            }
+            existing.push_str(", ");
+            existing.push_str(trimmed);
+        }
+    }
+}
+
 fn record_idb_options(idb: &InterfaceDescriptionBlock<'_>, meta: &mut CaptureFileMetadata) {
     for opt in &idb.options {
         match opt {
-            InterfaceDescriptionOption::IfName(s) if !s.is_empty() && meta.if_name.is_none() => {
-                meta.if_name = Some(s.as_ref().to_owned());
+            InterfaceDescriptionOption::IfName(s) => {
+                append_unique_idb_label(&mut meta.if_name, s.as_ref());
             }
-            InterfaceDescriptionOption::IfDescription(s)
-                if !s.is_empty() && meta.if_description.is_none() =>
-            {
-                meta.if_description = Some(s.as_ref().to_owned());
+            InterfaceDescriptionOption::IfDescription(s) => {
+                append_unique_idb_label(&mut meta.if_description, s.as_ref());
             }
             _ => {}
         }
@@ -86,16 +101,16 @@ fn record_idb_options(idb: &InterfaceDescriptionBlock<'_>, meta: &mut CaptureFil
 }
 
 fn ensure_radiotap(link: DataLink, path: &Path) -> Result<(), ActionableCaptureError> {
-    if link == DataLink::IEEE802_11_RADIOTAP {
+    if wifi_core::is_supported_80211_datalink(link) {
         Ok(())
     } else {
         Err(ActionableCaptureError {
             what_happened: format!(
-                "'{}' is not in 802.11 Radiotap format ({link:?}).",
+                "'{}' is not in a supported 802.11 capture format ({link:?}).",
                 path.display()
             ),
-            why_it_happened: "This trace was captured in Ethernet (EN10MB) or raw IP mode; RF signal (RSSI), MCS rate, and 802.11 Management/IE headers are missing.".into(),
-            what_to_do_next: "Enable Monitor Mode on your adapter and re-capture, or open a .pcap/.pcapng trace with Radiotap (DLT 127).".into(),
+            why_it_happened: "This trace was captured in Ethernet (EN10MB) or non-802.11 mode; 802.11 Management/IE headers are missing.".into(),
+            what_to_do_next: "Enable Monitor Mode on your adapter and re-capture, or open a .pcap/.pcapng trace with Radiotap (DLT 127), raw 802.11 (DLT 105), or PPI (DLT 192).".into(),
             can_fallback_to_offline: true,
         requires_elevation: false,
         })

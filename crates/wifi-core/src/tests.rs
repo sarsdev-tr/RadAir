@@ -2727,3 +2727,174 @@ fn sliced_snapshot_quality_does_not_mix_full_capture_loss_or_frame_totals() {
     assert_eq!(ch36.total_frames, 5);
     assert_eq!(ch36.est_missed_frames, 0);
 }
+
+#[test]
+fn accepts_raw_80211_ppi_and_mixed_interface_pcapng_streams() {
+    use pcap_file::pcap::{PcapHeader, PcapPacket, PcapWriter};
+    use pcap_file::pcapng::blocks::enhanced_packet::EnhancedPacketBlock;
+    use pcap_file::pcapng::blocks::interface_description::{
+        InterfaceDescriptionBlock, InterfaceDescriptionOption,
+    };
+    use pcap_file::pcapng::{PcapNgBlock, PcapNgWriter};
+    use std::borrow::Cow;
+    use std::time::Duration;
+
+    // Raw 802.11 Beacon MPDU (24B header + 12B fixed fields + SSID "Raw80211" + DS Ch 36)
+    let bssid = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01];
+    let mut mpdu = vec![0x80, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+    mpdu.extend_from_slice(&bssid);
+    mpdu.extend_from_slice(&bssid);
+    mpdu.extend_from_slice(&[0u8; 10]); // Seq + TSFT
+    mpdu.extend_from_slice(&100u16.to_le_bytes()); // Beacon interval
+    mpdu.extend_from_slice(&0x0401u16.to_le_bytes()); // CapInfo
+    mpdu.extend_from_slice(&[0x00, 8]);
+    mpdu.extend_from_slice(b"Raw80211");
+    mpdu.extend_from_slice(&[0x03, 0x01, 36]);
+
+    // 1. Classic PCAP with DataLink::IEEE802_11 (DLT 105)
+    let mut pcap_raw = Vec::new();
+    {
+        let hdr = PcapHeader {
+            datalink: DataLink::IEEE802_11,
+            ..Default::default()
+        };
+        let mut pw = PcapWriter::with_header(&mut pcap_raw, hdr).unwrap();
+        let pkt = PcapPacket::new(Duration::from_micros(5_000), mpdu.len() as u32, &mpdu);
+        pw.write_packet(&pkt).unwrap();
+    }
+    let mut az_raw = CaptureAnalyzer::new(FcsFilterMode::AcceptValidOnly);
+    let ingested_raw = az_raw
+        .ingest_capture_bytes(&pcap_raw)
+        .expect("ingest DLT 105");
+    assert_eq!(ingested_raw, 1);
+    let snap_raw = az_raw.snapshot(None, None, &FilterQuery::default());
+    assert!(
+        snap_raw
+            .tree
+            .channels
+            .iter()
+            .flat_map(|c| &c.physical_aps)
+            .flat_map(|ap| &ap.bssids)
+            .any(|b| b.meta.bssid == MacAddr(bssid) && b.meta.ssid == "Raw80211"),
+        "raw 802.11 beacon should create BSSID node"
+    );
+
+    // 2. Classic PCAP with DataLink::PPI (DLT 192) carrying 802.11-Common TLV (pfh_type=2)
+    let mut ppi_frame = Vec::with_capacity(8 + 24 + mpdu.len());
+    let pph_len = 8u16 + 24u16; // 8B global header + 4B field hdr + 20B 802.11-Common body
+    ppi_frame.extend_from_slice(&[0x00, 0x00]); // pph_version=0, pph_flags=0
+    ppi_frame.extend_from_slice(&pph_len.to_le_bytes());
+    ppi_frame.extend_from_slice(&105u32.to_le_bytes()); // inner DLT_IEEE802_11
+    ppi_frame.extend_from_slice(&2u16.to_le_bytes()); // pfh_type = 802.11-Common
+    ppi_frame.extend_from_slice(&20u16.to_le_bytes()); // pfh_datalen = 20
+    ppi_frame.extend_from_slice(&0u64.to_le_bytes()); // TSF
+    ppi_frame.extend_from_slice(&0u16.to_le_bytes()); // Flags
+    ppi_frame.extend_from_slice(&12u16.to_le_bytes()); // Rate = 6 Mbps (12 * 500kbps)
+    ppi_frame.extend_from_slice(&5180u16.to_le_bytes()); // Channel freq = 5180 MHz
+    ppi_frame.extend_from_slice(&0x0140u16.to_le_bytes()); // 5 GHz OFDM flags
+    ppi_frame.push(0); // FHSS hopset
+    ppi_frame.push(0); // FHSS pattern
+    ppi_frame.push((-62i8) as u8); // dBm AntSignal
+    ppi_frame.push((-95i8) as u8); // dBm AntNoise
+    ppi_frame.extend_from_slice(&mpdu);
+
+    let mut pcap_ppi = Vec::new();
+    {
+        let hdr = PcapHeader {
+            datalink: DataLink::PPI,
+            ..Default::default()
+        };
+        let mut pw = PcapWriter::with_header(&mut pcap_ppi, hdr).unwrap();
+        let pkt = PcapPacket::new(
+            Duration::from_micros(9_000),
+            ppi_frame.len() as u32,
+            &ppi_frame,
+        );
+        pw.write_packet(&pkt).unwrap();
+    }
+    let mut normalized_frames = Vec::new();
+    let ppi_count = visit_capture_frames(&pcap_ppi, |_ts, rt| normalized_frames.push(rt.to_vec()))
+        .expect("visit PPI pcap");
+    assert_eq!(ppi_count, 1);
+    let rt_info = parse_radiotap(&normalized_frames[0]).expect("normalized Radiotap parses");
+    assert_eq!(rt_info.rate_500kbps, Some(12));
+    assert_eq!(rt_info.freq_mhz, Some(5180));
+    assert_eq!(rt_info.rssi_dbm, Some(-62));
+    assert_eq!(rt_info.band_and_channel(), (Band::Band5Ghz, 36));
+
+    // 3. Mixed-interface PCAPNG (IDB 0 = ETHERNET skipped, IDB 1 = IEEE802_11_RADIOTAP ingested)
+    let rt_beacon = build_radiotap_frame(
+        SynthRadio {
+            tsft_us: 1_000,
+            freq_mhz: 5180,
+            rssi_dbm: -50,
+            bad_fcs: false,
+            ampdu_ref: None,
+            phy: SynthPhy::Legacy { rate_500kbps: 12 },
+        },
+        &mpdu,
+    );
+    let mut mixed_ng = Vec::new();
+    {
+        let mut w = PcapNgWriter::new(&mut mixed_ng).unwrap();
+        let eth_idb = InterfaceDescriptionBlock {
+            linktype: DataLink::ETHERNET,
+            snaplen: 65535,
+            options: vec![],
+        };
+        let wifi_idb = InterfaceDescriptionBlock {
+            linktype: DataLink::IEEE802_11_RADIOTAP,
+            snaplen: 65535,
+            options: vec![InterfaceDescriptionOption::IfTsResol(9)],
+        };
+        w.write_block(&eth_idb.into_block()).unwrap();
+        w.write_block(&wifi_idb.into_block()).unwrap();
+        let eth_epb = EnhancedPacketBlock {
+            interface_id: 0,
+            timestamp: Duration::from_micros(1_000),
+            original_len: 14,
+            data: Cow::Borrowed(&[0u8; 14]),
+            options: vec![],
+        };
+        let wifi_epb = EnhancedPacketBlock {
+            interface_id: 1,
+            timestamp: Duration::from_micros(2_000),
+            original_len: rt_beacon.len() as u32,
+            data: Cow::Borrowed(&rt_beacon),
+            options: vec![],
+        };
+        w.write_block(&eth_epb.into_block()).unwrap();
+        w.write_block(&wifi_epb.into_block()).unwrap();
+    }
+    let mixed_count = visit_capture_frames(&mixed_ng, |ts, data| {
+        assert_eq!(ts, 2_000);
+        assert_eq!(data, rt_beacon.as_slice());
+    })
+    .expect("mixed PCAPNG skips non-802.11 interface");
+    assert_eq!(mixed_count, 1);
+
+    // 4. Pure-Ethernet PCAPNG fails clearly with UnsupportedDatalink(ETHERNET)
+    let mut pure_eth_ng = Vec::new();
+    {
+        let mut w = PcapNgWriter::new(&mut pure_eth_ng).unwrap();
+        let eth_idb = InterfaceDescriptionBlock {
+            linktype: DataLink::ETHERNET,
+            snaplen: 65535,
+            options: vec![],
+        };
+        w.write_block(&eth_idb.into_block()).unwrap();
+        let eth_epb = EnhancedPacketBlock {
+            interface_id: 0,
+            timestamp: Duration::from_micros(1_000),
+            original_len: 14,
+            data: Cow::Borrowed(&[0u8; 14]),
+            options: vec![],
+        };
+        w.write_block(&eth_epb.into_block()).unwrap();
+    }
+    let err = visit_capture_frames(&pure_eth_ng, |_, _| {}).unwrap_err();
+    assert!(matches!(
+        err,
+        CoreError::UnsupportedDatalink(DataLink::ETHERNET)
+    ));
+}
