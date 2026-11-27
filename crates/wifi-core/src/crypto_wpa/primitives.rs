@@ -258,7 +258,8 @@ impl<const N: usize> Drop for ZeroizeRk<N> {
     }
 }
 
-fn aes128_encrypt_with_rk(rk: &[[u8; 16]; 11], input: &[u8; 16]) -> [u8; 16] {
+fn aes_encrypt_with_rk(rk: &[[u8; 16]], input: &[u8; 16]) -> [u8; 16] {
+    let final_round = rk.len() - 1;
     let mut state = *input;
     for (s, k) in state.iter_mut().zip(rk[0].iter()) {
         *s ^= *k;
@@ -284,7 +285,7 @@ fn aes128_encrypt_with_rk(rk: &[[u8; 16]; 11], input: &[u8; 16]) -> [u8; 16] {
         state[7] = state[3];
         state[3] = s15;
 
-        if round < 10 {
+        if round < final_round {
             for col in 0..4 {
                 let idx = col * 4;
                 let a0 = state[idx];
@@ -308,9 +309,10 @@ fn aes128_encrypt_with_rk(rk: &[[u8; 16]; 11], input: &[u8; 16]) -> [u8; 16] {
 }
 
 /// Encrypts a single 16-byte block with AES-128 per FIPS 197.
+#[cfg(test)]
 pub fn aes128_encrypt_block(key: &[u8; 16], input: &[u8; 16]) -> [u8; 16] {
     let rk = ZeroizeRk(aes128_key_schedule(key));
-    aes128_encrypt_with_rk(&rk.0, input)
+    aes_encrypt_with_rk(&rk.0, input)
 }
 
 fn cmac_dbl(block: [u8; 16]) -> [u8; 16] {
@@ -329,7 +331,7 @@ fn cmac_dbl(block: [u8; 16]) -> [u8; 16] {
 /// Computes 128-bit AES-128-CMAC per RFC 4493 (used by IEEE 802.11 Key Descriptor Version 3).
 pub fn aes128_cmac(key: &[u8; 16], msg: &[u8]) -> [u8; 16] {
     let rk = ZeroizeRk(aes128_key_schedule(key));
-    let l = aes128_encrypt_with_rk(&rk.0, &[0u8; 16]);
+    let l = aes_encrypt_with_rk(&rk.0, &[0u8; 16]);
     let k1 = cmac_dbl(l);
     let k2 = cmac_dbl(k1);
 
@@ -345,7 +347,7 @@ pub fn aes128_cmac(key: &[u8; 16], msg: &[u8]) -> [u8; 16] {
         for (xi, &mi) in x.iter_mut().zip(chunk.iter()) {
             *xi ^= mi;
         }
-        x = aes128_encrypt_with_rk(&rk.0, &x);
+        x = aes_encrypt_with_rk(&rk.0, &x);
     }
 
     let tail = &msg[(n - 1) * 16..];
@@ -365,7 +367,7 @@ pub fn aes128_cmac(key: &[u8; 16], msg: &[u8]) -> [u8; 16] {
     for (xi, &mi) in x.iter_mut().zip(m_last.iter()) {
         *xi ^= mi;
     }
-    aes128_encrypt_with_rk(&rk.0, &x)
+    aes_encrypt_with_rk(&rk.0, &x)
 }
 
 #[rustfmt::skip]
@@ -455,6 +457,7 @@ fn aes128_decrypt_with_rk(rk: &[[u8; 16]; 11], input: &[u8; 16]) -> [u8; 16] {
 }
 
 /// Decrypts a single 16-byte block with AES-128 per FIPS 197.
+#[cfg(test)]
 pub fn aes128_decrypt_block(key: &[u8; 16], input: &[u8; 16]) -> [u8; 16] {
     let rk = ZeroizeRk(aes128_key_schedule(key));
     aes128_decrypt_with_rk(&rk.0, input)
@@ -475,7 +478,7 @@ pub fn aes_key_wrap(kek: &[u8; 16], plaintext: &[u8]) -> Option<Vec<u8>> {
             let mut block = [0u8; 16];
             block[0..8].copy_from_slice(&a);
             block[8..16].copy_from_slice(&r[i - 1]);
-            let b = aes128_encrypt_with_rk(&rk.0, &block);
+            let b = aes_encrypt_with_rk(&rk.0, &block);
             let t = (n as u64) * j + (i as u64);
             let msb = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) ^ t;
             a = msb.to_be_bytes();
@@ -533,34 +536,18 @@ pub fn aes_key_unwrap(kek: &[u8; 16], wrapped: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn ccmp_aad_and_nonce(mpdu: &[u8], iv: &[u8]) -> Option<(Vec<u8>, [u8; 13], usize)> {
-    if mpdu.len() < 24 || iv.len() < 8 {
+    if iv.len() < 8 {
         return None;
     }
+    let hdr_len = crate::ieee80211::mac_header_len(mpdu)?;
     let fc = u16::from_le_bytes([mpdu[0], mpdu[1]]);
-    let frame_type = (fc >> 2) & 0x03;
-    if frame_type != 2 {
+    if ((fc >> 2) & 0x03) != 2 || mpdu.len() < hdr_len {
         return None;
     }
     let to_ds = (fc & 0x0100) != 0;
     let from_ds = (fc & 0x0200) != 0;
-    let subtype = (fc >> 4) & 0x0F;
-    let is_qos = (subtype & 0x08) != 0;
-    let order = (fc & 0x8000) != 0;
-
-    let mut hdr_len = 24usize;
-    if to_ds && from_ds {
-        hdr_len += 6;
-    }
-    let qos_off = hdr_len;
-    if is_qos {
-        hdr_len += 2;
-    }
-    if is_qos && order {
-        hdr_len += 4;
-    }
-    if mpdu.len() < hdr_len {
-        return None;
-    }
+    let is_qos = ((fc >> 4) & 0x08) != 0;
+    let qos_off = 24 + if to_ds && from_ds { 6 } else { 0 };
 
     // IEEE 802.11i CCMP AAD rules: mask subtype/retry/pwrmgt/moredata (and Order/+HTC on QoS); force Protected=1.
     let fc1_mask = if is_qos { 0x47 } else { 0xC7 };
@@ -603,7 +590,7 @@ fn ccmp_cbc_mac_with_rk(rk: &[[u8; 16]; 11], nonce: &[u8; 13], aad: &[u8], pt: &
     let pt_len = pt.len() as u16;
     b0[14] = (pt_len >> 8) as u8;
     b0[15] = pt_len as u8;
-    let mut x = aes128_encrypt_with_rk(rk, &b0);
+    let mut x = aes_encrypt_with_rk(rk, &b0);
 
     // Encode 2-byte big-endian AAD length + AAD + zero padding to 16B boundary.
     let aad_len = aad.len() as u16;
@@ -624,7 +611,7 @@ fn ccmp_cbc_mac_with_rk(rk: &[[u8; 16]; 11], nonce: &[u8; 13], aad: &[u8], pt: &
         for (idx, (&xi, &bi)) in x.iter().zip(blk.iter()).enumerate() {
             inp[idx] = xi ^ bi;
         }
-        x = aes128_encrypt_with_rk(rk, &inp);
+        x = aes_encrypt_with_rk(rk, &inp);
     }
 
     let mut mic = [0u8; 8];
@@ -641,7 +628,7 @@ fn ccmp_ctr_crypt_with_rk(rk: &[[u8; 16]; 11], nonce: &[u8; 13], buf: &mut [u8])
         let ctr = (blk_idx + 1) as u16;
         a[14] = (ctr >> 8) as u8;
         a[15] = ctr as u8;
-        let keystream = aes128_encrypt_with_rk(rk, &a);
+        let keystream = aes_encrypt_with_rk(rk, &a);
         for (b, ks) in chunk.iter_mut().zip(keystream.iter()) {
             *b ^= *ks;
         }
@@ -683,7 +670,7 @@ pub fn decrypt_ccmp_mpdu(mpdu: &[u8], tk: &[u8; 16]) -> Option<Vec<u8>> {
     let mut a0 = [0u8; 16];
     a0[0] = 0x01;
     a0[1..14].copy_from_slice(&nonce);
-    let s0 = aes128_encrypt_with_rk(&rk.0, &a0);
+    let s0 = aes_encrypt_with_rk(&rk.0, &a0);
     let mut rx_mic = [0u8; 8];
     for (i, (&ct_m, &s0_i)) in enc_and_mic[payload_len..].iter().zip(s0.iter()).enumerate() {
         rx_mic[i] = ct_m ^ s0_i;
@@ -967,53 +954,11 @@ fn aes256_key_schedule(key: &[u8; 32]) -> [[u8; 16]; 15] {
     rk
 }
 
-fn aes256_encrypt_with_rk(rk: &[[u8; 16]; 15], input: &[u8; 16]) -> [u8; 16] {
-    let mut state = *input;
-    for (s, k) in state.iter_mut().zip(rk[0].iter()) {
-        *s ^= *k;
-    }
-    for (round, round_key) in rk.iter().enumerate().skip(1) {
-        for b in &mut state {
-            *b = AES_SBOX[usize::from(*b)];
-        }
-        let s1 = state[1];
-        state[1] = state[5];
-        state[5] = state[9];
-        state[9] = state[13];
-        state[13] = s1;
-        state.swap(2, 10);
-        state.swap(6, 14);
-        let s15 = state[15];
-        state[15] = state[11];
-        state[11] = state[7];
-        state[7] = state[3];
-        state[3] = s15;
-
-        if round < 14 {
-            for col in 0..4 {
-                let idx = col * 4;
-                let a0 = state[idx];
-                let a1 = state[idx + 1];
-                let a2 = state[idx + 2];
-                let a3 = state[idx + 3];
-                let t = a0 ^ a1 ^ a2 ^ a3;
-                state[idx] ^= t ^ xtime(a0 ^ a1);
-                state[idx + 1] ^= t ^ xtime(a1 ^ a2);
-                state[idx + 2] ^= t ^ xtime(a2 ^ a3);
-                state[idx + 3] ^= t ^ xtime(a3 ^ a0);
-            }
-        }
-        for (s, k) in state.iter_mut().zip(round_key.iter()) {
-            *s ^= *k;
-        }
-    }
-    state
-}
-
 /// Encrypts a single 16-byte block with AES-256 per FIPS 197.
+#[cfg(test)]
 pub fn aes256_encrypt_block(key: &[u8; 32], input: &[u8; 16]) -> [u8; 16] {
     let rk = ZeroizeRk(aes256_key_schedule(key));
-    aes256_encrypt_with_rk(&rk.0, input)
+    aes_encrypt_with_rk(&rk.0, input)
 }
 
 enum AesExpandedKey {
@@ -1053,8 +998,8 @@ impl AesExpandedKey {
 
     fn encrypt_block(&self, block: &[u8; 16]) -> [u8; 16] {
         match self {
-            Self::Aes128(rk) => aes128_encrypt_with_rk(rk, block),
-            Self::Aes256(rk) => aes256_encrypt_with_rk(rk, block),
+            Self::Aes128(rk) => aes_encrypt_with_rk(rk, block),
+            Self::Aes256(rk) => aes_encrypt_with_rk(rk, block),
         }
     }
 }
@@ -1128,6 +1073,7 @@ fn gcm_gctr_with_key(exp: &AesExpandedKey, j0: [u8; 16], data: &mut [u8]) {
 }
 
 /// Encrypts a plaintext payload into an IEEE 802.11 GCMP-128 (16B key) or GCMP-256 (32B key) Data MPDU.
+#[cfg(test)]
 pub fn encrypt_gcmp_mpdu(
     mac_header: &[u8],
     iv: [u8; 8],
@@ -1230,25 +1176,7 @@ pub fn parse_hex_bytes(raw: &str) -> Option<Vec<u8>> {
 }
 
 pub(super) fn mpdu_hdr_probe(mpdu: &[u8]) -> Option<std::ops::Range<usize>> {
-    if mpdu.len() < 24 {
-        return None;
-    }
-    let fc = u16::from_le_bytes([mpdu[0], mpdu[1]]);
-    let frame_type = (fc >> 2) & 0x03;
-    let to_ds = (fc & 0x0100) != 0;
-    let from_ds = (fc & 0x0200) != 0;
-    let is_qos = frame_type == 2 && ((fc >> 4) & 0x08) != 0;
-    let order = (fc & 0x8000) != 0;
-    let mut hdr_len = 24usize;
-    if to_ds && from_ds {
-        hdr_len += 6;
-    }
-    if is_qos {
-        hdr_len += 2;
-        if order {
-            hdr_len += 4;
-        }
-    }
+    let hdr_len = crate::ieee80211::mac_header_len(mpdu)?;
     if mpdu.len() < hdr_len + 8 {
         return None;
     }
@@ -1283,7 +1211,7 @@ pub fn encrypt_ccmp_mpdu(
     let mut a0 = [0u8; 16];
     a0[0] = 0x01;
     a0[1..14].copy_from_slice(&nonce);
-    let s0 = aes128_encrypt_with_rk(&rk.0, &a0);
+    let s0 = aes_encrypt_with_rk(&rk.0, &a0);
 
     synthetic.extend_from_slice(&ccmp_iv);
     synthetic.extend_from_slice(&ct);
