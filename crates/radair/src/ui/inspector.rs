@@ -334,6 +334,18 @@ fn show_bssid_inspector(ui: &mut Ui, state: &mut RadAirState, bssid: MacAddr) {
             if let Some(color) = node.meta.bss_color {
                 kv_row(ui, "Wi-Fi 6 BSS Color", &color.to_string());
             }
+            if let Some(mld) = node.meta.mld_mac {
+                let mld_label = match node.meta.mld_link_id {
+                    Some(link) => format!("{mld} (link {link})"),
+                    None => mld.to_string(),
+                };
+                kv_row_copyable(ui, &mut state.status_notice, "Wi-Fi 7 MLD MAC", &mld_label);
+            }
+            if let Some(bm) = node.meta.eht_disabled_subchannel_bitmap
+                && bm != 0
+            {
+                kv_row(ui, "EHT Punctured Subchannels", &format!("0x{bm:04X}"));
+            }
             if !node.meta.is_hidden_ssid
                 && !node.meta.ssid.trim().is_empty()
                 && node.meta.ssid != "<Unknown SSID>"

@@ -384,9 +384,11 @@ pub fn parse_radiotap(raw: &[u8]) -> Result<RadiotapInfo, CoreError> {
                             let data5 = u16::from_le_bytes([rt_slice[pos + 8], rt_slice[pos + 9]]);
                             let data6 =
                                 u16::from_le_bytes([rt_slice[pos + 10], rt_slice[pos + 11]]);
-                            let mcs_known = data1 == 0 || (data1 & 0x0020) != 0;
-                            let bw_known = data1 == 0 || (data1 & 0x4000) != 0;
-                            let gi_known = data1 == 0 || (data2 & 0x0002) != 0;
+                            let legacy_zero_mask =
+                                data1 == 0 && (data3 != 0 || data5 != 0 || data6 != 0);
+                            let mcs_known = legacy_zero_mask || (data1 & 0x0020) != 0;
+                            let bw_known = legacy_zero_mask || (data1 & 0x4000) != 0;
+                            let gi_known = legacy_zero_mask || (data2 & 0x0002) != 0;
                             let mcs_index = if mcs_known {
                                 ((data3 >> 8) & 0x0F) as u8
                             } else {
@@ -551,6 +553,7 @@ fn parse_radiotap_tlvs(rt_slice: &[u8], cursor: usize, info: &mut RadiotapInfo) 
     let mut eht_mcs: u8 = info.he.map_or(0, |h| h.mcs_index);
     let mut eht_nss: u8 = 1;
     let mut eht_gi_ns: u16 = 800;
+    let mut eht_ldpc = false;
 
     for _ in 0..64 {
         let Some(hdr_end) = tlv_cur.checked_add(4) else {
@@ -615,11 +618,15 @@ fn parse_radiotap_tlvs(rt_slice: &[u8], cursor: usize, info: &mut RadiotapInfo) 
                         // IEEE80211_RADIOTAP_EHT_USER_INFO_MCS (0x00f0_0000)
                         eht_mcs = ((selected >> 20) & 0x0F) as u8;
                     }
+                    if (selected & 0x0000_0004) != 0 {
+                        // IEEE80211_RADIOTAP_EHT_USER_INFO_CODING_KNOWN (0x0000_0004), CODING (0x0008_0000, 1=LDPC)
+                        eht_ldpc = (selected & 0x0008_0000) != 0;
+                    }
                     if (selected & 0x0000_0010) != 0 {
-                        // IEEE80211_RADIOTAP_EHT_USER_INFO_NSS_O (0x0f00_0000)
+                        // IEEE80211_RADIOTAP_EHT_USER_INFO_NSS_O (0x0f00_0000, 0..15 -> 1..16 SS)
                         eht_nss = (((selected >> 24) & 0x0F) as u8)
                             .saturating_add(1)
-                            .clamp(1, 8);
+                            .clamp(1, 16);
                     }
                 }
             }
@@ -636,6 +643,7 @@ fn parse_radiotap_tlvs(rt_slice: &[u8], cursor: usize, info: &mut RadiotapInfo) 
                 .or_else(|| info.he.map(|h| h.bw_mhz))
                 .unwrap_or(20),
             gi_ns: eht_gi_ns,
+            ldpc: eht_ldpc,
             ..Default::default()
         });
     } else if let (Some(bw), Some(he)) = (usig_bw_mhz, info.he.as_mut()) {

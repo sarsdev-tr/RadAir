@@ -62,7 +62,14 @@ fn he_eht_preamble_us(he: &HeInfo, is_eht: bool) -> u64 {
             2 => 2,
             3 | 4 => 4,
             5 | 6 => 6,
-            _ => 8,
+            7 | 8 => 8,
+            _ => {
+                if is_eht {
+                    16
+                } else {
+                    8
+                }
+            }
         }
     };
     let ltf_sym_ns = if he.ltf_sym_ns > 0 {
@@ -524,5 +531,21 @@ mod tests {
             calculate_frame_airtime(&rt_he_24g, 500, FrameKind::Data, true).payload_us,
             calculate_frame_airtime(&rt_he_5g, 500, FrameKind::Data, true).payload_us
         );
+
+        let rt_eht_16ss = RadiotapInfo {
+            freq_mhz: Some(6115),
+            eht: Some(HeInfo {
+                mcs_index: 13,
+                nss: 16,
+                bw_mhz: 320,
+                gi_ns: 800,
+                ldpc: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let eht16 = calculate_frame_airtime(&rt_eht_16ss, 1500, FrameKind::Data, false);
+        assert_eq!(eht16.nss, 16);
+        assert_eq!(eht16.preamble_us, 40 + (16 * 7_200u64).div_ceil(1_000));
     }
 }
