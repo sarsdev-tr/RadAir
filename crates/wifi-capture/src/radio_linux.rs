@@ -657,7 +657,7 @@ pub(crate) fn parse_iw_phy_supports_monitor(iw_phy_info: &str) -> bool {
     false
 }
 
-fn query_phy_supports_monitor(iface: &str) -> Option<bool> {
+fn run_iw_phy_info(iface: &str) -> Option<String> {
     if !is_safe_adapter_ident(iface) {
         return None;
     }
@@ -677,9 +677,12 @@ fn query_phy_supports_monitor(iface: &str) -> Option<bool> {
     if !out.status.success() {
         return None;
     }
-    Some(parse_iw_phy_supports_monitor(&String::from_utf8_lossy(
-        &out.stdout,
-    )))
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn query_phy_supports_monitor(iface: &str) -> Option<bool> {
+    let info = run_iw_phy_info(iface)?;
+    Some(parse_iw_phy_supports_monitor(&info))
 }
 
 /// Parses `iw phy <phy> info` text and returns supported, non-disabled channel numbers (2.4/5 GHz)
@@ -730,26 +733,8 @@ pub fn parse_iw_phy_supported_channels(iw_phy_info: &str) -> Vec<u32> {
 /// Queries the Linux kernel `phy` device backing `iface` via `/sys/class/net/<iface>/phy80211/name`
 /// and `iw phy <phy> info`, returning supported monitor-RX channels/frequencies.
 pub fn query_supported_channels(iface: &str) -> Option<Vec<u32>> {
-    if !is_safe_adapter_ident(iface) {
-        return None;
-    }
-    let phy_path = Path::new("/sys/class/net")
-        .join(iface)
-        .join("phy80211")
-        .join("name");
-    let phy_name = read_trimmed(&phy_path)?;
-    if !is_safe_adapter_ident(&phy_name) {
-        return None;
-    }
-    let out = Command::new(resolve_tool("iw"))
-        .args(["phy", &phy_name, "info"])
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let parsed = parse_iw_phy_supported_channels(&String::from_utf8_lossy(&out.stdout));
+    let info = run_iw_phy_info(iface)?;
+    let parsed = parse_iw_phy_supported_channels(&info);
     if parsed.is_empty() {
         None
     } else {

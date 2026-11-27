@@ -31,7 +31,7 @@ pub(crate) fn npcap_dll_present_in_sys32(sys32: &Path) -> bool {
 
 /// Verifies that both `wpcap.dll` and `Packet.dll` are paired in either
 /// `<system_root>\System32\Npcap` or `<system_root>\System32`.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn npcap_dll_present_in_root(system_root: &Path) -> bool {
     npcap_dll_present_in_sys32(&system_root.join("System32"))
 }

@@ -11,7 +11,7 @@ use std::io::{BufWriter, Read, Write};
 use std::ptr::null;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 #[cfg(not(windows))]
@@ -817,7 +817,7 @@ fn apply_initial_channel_plan(
         && let Some(sender) = tx
     {
         let _ = sender.send(CaptureEvent::ChannelSwitch {
-            ts_us: fallback_now_us(),
+            ts_us: crate::now_us(),
             channel: target_ch,
             width_mhz: width.map_or(20, ChannelWidth::mhz),
             ok: res.is_ok(),
@@ -891,7 +891,7 @@ fn spawn_channel_hopper(
                     any_succeeded = true;
                     dwell = true;
                     let _ = tx.send(CaptureEvent::ChannelSwitch {
-                        ts_us: fallback_now_us(),
+                        ts_us: crate::now_us(),
                         channel: ch,
                         width_mhz: 20,
                         ok: true,
@@ -914,7 +914,7 @@ fn spawn_channel_hopper(
                     }
                     consecutive_failures += 1;
                     let _ = tx.send(CaptureEvent::ChannelSwitch {
-                        ts_us: fallback_now_us(),
+                        ts_us: crate::now_us(),
                         channel: ch,
                         width_mhz: 20,
                         ok: false,
@@ -1818,18 +1818,7 @@ fn run_elevated_worker_linux(
     let stop_watcher =
         spawn_stop_watcher(child_stdin, Arc::clone(stop_flag), Arc::clone(&stop_done));
 
-    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
-        std::thread::spawn(move || {
-            const MAX_STDERR: usize = 65_536;
-            let mut buf = Vec::new();
-            let _ = err_pipe
-                .by_ref()
-                .take(MAX_STDERR as u64)
-                .read_to_end(&mut buf);
-            let _ = std::io::copy(&mut err_pipe, &mut std::io::sink());
-            String::from_utf8_lossy(&buf).into_owned()
-        })
-    });
+    let stderr_handle = crate::spawn_bounded_stderr_reader(child.stderr.take());
 
     let saw_terminal_flag = Arc::new(AtomicBool::new(false));
     let saw_terminal_reader = Arc::clone(&saw_terminal_flag);
@@ -2128,13 +2117,6 @@ pub(crate) fn read_capture_event<R: Read>(r: &mut R) -> std::io::Result<Option<C
             format!("unknown capture worker event tag: {other}"),
         )),
     }
-}
-
-fn fallback_now_us() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_micros() as u64)
-        .unwrap_or(0)
 }
 
 struct PcapHandleGuard<'a> {

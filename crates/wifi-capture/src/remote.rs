@@ -13,12 +13,10 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crossbeam_channel::Sender;
 use pcap_file::DataLink;
-use pcap_file::pcap::PcapReader;
-use pcap_file::pcapng::{Block, PcapNgReader};
 
 use crate::{ActionableCaptureError, CaptureEvent};
 
@@ -235,13 +233,6 @@ impl RemoteSensorSpec {
     }
 }
 
-fn fallback_now_us() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_micros() as u64)
-        .unwrap_or(0)
-}
-
 /// Wraps a timeout-enabled stream so `WouldBlock` / `TimedOut` returns cleanly when `stop_flag` turns true.
 struct StopAwareReader<R> {
     inner: R,
@@ -368,196 +359,58 @@ fn validate_radiotap_link(link: DataLink) -> Result<(), ActionableCaptureError> 
 
 /// Streams live Radiotap `.pcap` or `.pcapng` bytes from any [`Read`] source into `tx`.
 pub fn stream_live_pcap_reader<R: Read>(
-    mut reader: R,
+    reader: R,
     stop_flag: &AtomicBool,
     tx: &Sender<CaptureEvent>,
 ) -> Result<u64, ActionableCaptureError> {
-    let mut magic = [0u8; 4];
-    if let Err(e) = reader.read_exact(&mut magic) {
-        if stop_flag.load(Ordering::Relaxed) {
-            return Ok(0);
-        }
-        return Err(ActionableCaptureError {
-            what_happened: "Remote sensor stream ended before sending a PCAP/PCAPNG header.".into(),
-            why_it_happened: e.to_string(),
-            what_to_do_next:
-                "Verify the remote sensor command outputs uncompressed '-w -' PCAP/PCAPNG data."
-                    .into(),
-            can_fallback_to_offline: true,
-            requires_elevation: false,
-        });
+    struct RemoteVisitor<'a> {
+        stop_flag: &'a AtomicBool,
+        tx: &'a Sender<CaptureEvent>,
+        total: u64,
     }
-
-    let is_pcapng = magic == [0x0A, 0x0D, 0x0D, 0x0A];
-    let chained = BufReader::new(std::io::Cursor::new(magic).chain(reader));
-    let mut total = 0u64;
-
-    if is_pcapng {
-        let mut ng = match PcapNgReader::new(chained) {
-            Ok(r) => r,
-            Err(e) => {
-                if stop_flag.load(Ordering::Relaxed) {
-                    return Ok(0);
-                }
-                return Err(ActionableCaptureError {
-                    what_happened: "Failed to initialize remote PCAPNG stream.".into(),
-                    why_it_happened: e.to_string(),
-                    what_to_do_next: "Verify the remote sensor outputs valid PCAPNG blocks.".into(),
-                    can_fallback_to_offline: true,
-                    requires_elevation: false,
-                });
-            }
-        };
-        let mut interfaces: Vec<wifi_core::PcapNgIfaceMeta> = Vec::new();
-        while !stop_flag.load(Ordering::Relaxed) {
-            let Some(block_res) = ng.next_block() else {
-                break;
-            };
-            let block = match block_res {
-                Ok(b) => b,
-                Err(_) if stop_flag.load(Ordering::Relaxed) => break,
-                Err(e) => {
-                    return Err(ActionableCaptureError {
-                        what_happened: "Remote PCAPNG stream interrupted.".into(),
-                        why_it_happened: e.to_string(),
-                        what_to_do_next: "Check network connectivity and restart Remote Sensor."
-                            .into(),
-                        can_fallback_to_offline: true,
-                        requires_elevation: false,
-                    });
-                }
-            };
-            match block {
-                Block::SectionHeader(_) => {
-                    interfaces.clear();
-                }
-                Block::InterfaceDescription(idb) => {
-                    if interfaces.len() >= crate::offline::MAX_PCAPNG_INTERFACES {
-                        return Err(ActionableCaptureError {
-                            what_happened: format!(
-                                "Remote PCAPNG exceeds maximum supported interfaces ({}).",
-                                crate::offline::MAX_PCAPNG_INTERFACES
-                            ),
-                            why_it_happened:
-                                "Too many InterfaceDescriptionBlocks in a single PCAPNG section."
-                                    .into(),
-                            what_to_do_next: "Restart the remote tcpdump/sensor stream.".into(),
-                            can_fallback_to_offline: true,
-                            requires_elevation: false,
-                        });
-                    }
-                    interfaces.push(wifi_core::PcapNgIfaceMeta::from_idb(&idb));
-                }
-                Block::EnhancedPacket(epb) => {
-                    let iface = if interfaces.is_empty() {
-                        wifi_core::PcapNgIfaceMeta {
-                            linktype: DataLink::IEEE802_11_RADIOTAP,
-                            tsresol: None,
-                            tsoffset_s: 0,
-                        }
-                    } else {
-                        *interfaces.get(epb.interface_id as usize).ok_or_else(|| {
-                            ActionableCaptureError {
-                                what_happened: format!(
-                                    "Remote PCAPNG unknown interface_id {}.",
-                                    epb.interface_id
-                                ),
-                                why_it_happened:
-                                    "EnhancedPacketBlock interface_id exceeds declared interfaces."
-                                        .into(),
-                                what_to_do_next: "Restart the remote tcpdump/sensor stream.".into(),
-                                can_fallback_to_offline: true,
-                                requires_elevation: false,
-                            }
-                        })?
-                    };
-                    validate_radiotap_link(iface.linktype)?;
-                    let raw_ticks = epb.timestamp.as_nanos().min(u128::from(u64::MAX)) as u64;
-                    let ts_us = iface.epb_ts_us(raw_ticks);
-                    let ts_us = if ts_us > 0 { ts_us } else { fallback_now_us() };
-                    total += 1;
-                    if tx
-                        .send(CaptureEvent::Packet {
-                            ts_us,
-                            data: crate::offline::bounded_packet_vec(epb.data.as_ref()),
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                Block::SimplePacket(spb) => {
-                    let link = interfaces
-                        .first()
-                        .map(|m| m.linktype)
-                        .unwrap_or(DataLink::IEEE802_11_RADIOTAP);
-                    validate_radiotap_link(link)?;
-                    total += 1;
-                    if tx
-                        .send(CaptureEvent::Packet {
-                            ts_us: fallback_now_us(),
-                            data: crate::offline::bounded_packet_vec(spb.data.as_ref()),
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                _ => {}
-            }
+    impl wifi_core::CaptureVisitor for RemoteVisitor<'_> {
+        fn should_stop(&self) -> bool {
+            self.stop_flag.load(Ordering::Relaxed)
         }
-    } else {
-        let mut pcap = match PcapReader::new(chained) {
-            Ok(r) => r,
-            Err(e) => {
-                if stop_flag.load(Ordering::Relaxed) {
-                    return Ok(0);
-                }
-                return Err(ActionableCaptureError {
-                    what_happened: "Failed to initialize remote PCAP stream.".into(),
-                    why_it_happened: e.to_string(),
-                    what_to_do_next:
-                        "Verify the remote sensor outputs standard libpcap format ('-w -').".into(),
-                    can_fallback_to_offline: true,
-                    requires_elevation: false,
-                });
-            }
-        };
-        validate_radiotap_link(pcap.header().datalink)?;
-        while !stop_flag.load(Ordering::Relaxed) {
-            let Some(pkt_res) = pcap.next_packet() else {
-                break;
-            };
-            let pkt = match pkt_res {
-                Ok(p) => p,
-                Err(_) if stop_flag.load(Ordering::Relaxed) => break,
-                Err(e) => {
-                    return Err(ActionableCaptureError {
-                        what_happened: "Remote PCAP stream interrupted.".into(),
-                        why_it_happened: e.to_string(),
-                        what_to_do_next: "Check sensor connectivity and restart Remote Sensor."
-                            .into(),
-                        can_fallback_to_offline: true,
-                        requires_elevation: false,
-                    });
-                }
-            };
-            let ts_us = pkt.timestamp.as_micros().min((u64::MAX / 2) as u128) as u64;
-            let ts_us = if ts_us > 0 { ts_us } else { fallback_now_us() };
-            total += 1;
-            if tx
+
+        fn on_frame(&mut self, ts_us: u64, data: &[u8]) -> std::ops::ControlFlow<()> {
+            let ts_us = if ts_us > 0 { ts_us } else { crate::now_us() };
+            self.total += 1;
+            if self
+                .tx
                 .send(CaptureEvent::Packet {
                     ts_us,
-                    data: crate::offline::bounded_packet_vec(pkt.data.as_ref()),
+                    data: crate::offline::bounded_packet_vec(data),
                 })
                 .is_err()
             {
-                break;
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
             }
         }
     }
 
-    Ok(total)
+    let mut visitor = RemoteVisitor {
+        stop_flag,
+        tx,
+        total: 0,
+    };
+    match wifi_core::visit_capture_reader_controlled(BufReader::new(reader), &mut visitor) {
+        Ok(_) => Ok(visitor.total),
+        Err(wifi_core::CoreError::UnsupportedDatalink(link)) => {
+            Err(validate_radiotap_link(link).unwrap_err())
+        }
+        Err(err) => Err(ActionableCaptureError {
+            what_happened: "Remote PCAP/PCAPNG stream interrupted or malformed.".into(),
+            why_it_happened: err.to_string(),
+            what_to_do_next:
+                "Verify the remote sensor outputs uncompressed '-y IEEE802_11_RADIO -w -' PCAP/PCAPNG data."
+                    .into(),
+            can_fallback_to_offline: true,
+            requires_elevation: false,
+        }),
+    }
 }
 
 /// Runs a blocking remote sensor capture (`tcp://`, `ssh://`, or `fifo://`) until `stop_flag` or EOF.
@@ -754,15 +607,7 @@ pub fn run_remote_sensor_capture(
                 }
             });
 
-            let stderr_handle = stderr.map(|mut s| {
-                std::thread::spawn(move || {
-                    const MAX_STDERR: usize = 65_536;
-                    let mut buf = Vec::new();
-                    let _ = s.by_ref().take(MAX_STDERR as u64).read_to_end(&mut buf);
-                    let _ = std::io::copy(&mut s, &mut std::io::sink());
-                    String::from_utf8_lossy(&buf).into_owned()
-                })
-            });
+            let stderr_handle = crate::spawn_bounded_stderr_reader(stderr);
 
             let stream_res = if let Some(out) = stdout {
                 stream_live_pcap_reader(out, stop_flag, tx)
@@ -1076,7 +921,7 @@ mod tests {
         fifo_path.push(format!(
             "radair-fifo-test-{}-{}.pcap",
             std::process::id(),
-            fallback_now_us()
+            crate::now_us()
         ));
         let _ = std::fs::remove_file(&fifo_path);
         let mk = Command::new("mkfifo").arg(&fifo_path).status();
