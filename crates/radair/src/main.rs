@@ -42,6 +42,7 @@ enum CliCommand {
         dev: String,
         plan_arg: String,
     },
+    UnknownFlag(String),
     Gui(CliLaunchConfig),
 }
 
@@ -221,7 +222,10 @@ fn parse_cli_args(args: &[String]) -> CliCommand {
             continue;
         }
         if !after_double_dash && arg.starts_with('-') {
-            continue;
+            if arg.starts_with("-psn_") {
+                continue;
+            }
+            return CliCommand::UnknownFlag(arg.clone());
         }
         if first_file_arg.is_none() {
             first_file_arg = Some(arg.as_str());
@@ -469,26 +473,32 @@ fn run_text_cli<T>(
     }
 }
 
-fn main() -> eframe::Result<()> {
-    #[cfg(windows)]
-    if std::env::args_os().len() > 1 {
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn AttachConsole(dw_process_id: u32) -> i32;
-        }
-        const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
-        // SAFETY: AttachConsole(ATTACH_PARENT_PROCESS) is a side-effect-safe Win32 call that
-        // returns 0 if already attached or launched without a parent console.
-        unsafe {
-            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
-        }
+#[cfg(windows)]
+fn attach_parent_console_for_cli() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
     }
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+    // SAFETY: AttachConsole(ATTACH_PARENT_PROCESS) is a side-effect-safe Win32 call that
+    // returns 0 if already attached or launched without a parent console.
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let config = match parse_cli_args(&args) {
+    let parsed_cmd = parse_cli_args(&args);
+    #[cfg(windows)]
+    if !matches!(parsed_cmd, CliCommand::Gui(_)) {
+        attach_parent_console_for_cli();
+    }
+    let config = match parsed_cmd {
         CliCommand::Help => {
             let help_text = format!(
                 "RadAir {} -- 802.11 Airtime, Spectrum, Treemap & Vendor-IE Studio\n\n\
-                 USAGE:\n  radair [OPTIONS] [TRACE_FILE]\n  radair analyze <TRACE|--sample> [--format json|md|html|csv|prescription-md|prescription-html|prescription-json] [--out PATH] [--filter DSL] [--policy default|enterprise|campus|wids_strict] [--psk SSID:PASS] [--anonymize-macs KEY] [--keep-oui] [--deterministic] [--no-header-comments] [--fail-on-wids] [--fail-on-critical]\n  radair diff <BEFORE|--sample> <AFTER|--sample> [--format md|json] [--out PATH] [--filter DSL] [--anonymize-macs KEY] [--keep-oui] [--deterministic]\n  radair frames <TRACE|--sample> [--format csv|jsonl] [--out PATH] [--filter DSL] [--psk KEY] [--anonymize-macs KEY] [--keep-oui] [--deterministic] [--no-header-comments]\n  radair qbss <TRACE|--sample> [--format csv|jsonl] [--out PATH] [--anonymize-macs KEY] [--keep-oui] [--deterministic] [--no-header-comments]\n  radair timeline <TRACE|--sample> [--per-second] [--format csv|jsonl] [--out PATH] [--filter DSL] [--deterministic] [--no-header-comments]\n  radair unexplained <TRACE|--sample> [--format csv|json|md] [--out PATH] [--filter DSL] [--deterministic] [--no-header-comments]\n  radair whatif <TRACE|--sample> [--disable-11b] [--retry-cap PCT] [--beacon-mult N] [--filter DSL] [--anonymize-macs KEY] [--keep-oui] [--deterministic] [--out PATH]\n  radair validate --scenario SCENARIO.json --before A --after B [--format md|json|csv] [--out PATH] [--anonymize-macs KEY] [--keep-oui] [--deterministic] [--no-header-comments]\n  radair vendor-ie <TRACE|--sample> [--format csv|jsonl] [--out PATH] [--filter DSL] [--anonymize-macs KEY] [--keep-oui] [--deterministic] [--no-header-comments]\n  radair capture --iface IFACE [--channel N[/WIDTH] | --hop all|2.4g|5g|6g] [--duration SECS] --out PATH\n  radair capture-multi --spec IFACE:PLAN [--spec IFACE2:PLAN2 ...] [--duration SECS] --out PATH [--dedup-window-us US] [--format md|json]\n  radair merge <IN1> <IN2> [...] --out PATH [--dedup-window-us US] [--format md|json]\n  radair bench-gen [--frames N --out PATH] [--sample-out PATH] [--multi-phy-out PATH] [--vendor-ie-pair STATIC MUTATING] [--whatif-pair BEFORE AFTER]\n  radair sensor --iface IFACE [--channel N[/WIDTH] | --hop all|2.4g|5g|6g] [--interval SECS] [--max-intervals N] --out DIR [--deterministic]\n  radair trend <DIR> [--period daily|weekly] [--format md|csv|json] [--out PATH] [--deterministic]\n\n\
+                 USAGE:\n  radair [OPTIONS] [TRACE_FILE]\n  radair analyze <TRACE|--sample> [--format json|md|html|csv|prescription-md|prescription-html|prescription-json] [--out PATH] [--filter DSL] [--policy default|enterprise|campus|wids_strict] [--psk SSID:PASS] [--anonymize-macs KEY] [--keep-oui] [--deterministic] [--no-header-comments] [--fail-on-wids] [--fail-on-critical]\n  radair diff <BEFORE|--sample> <AFTER|--sample> [--format md|json] [--out PATH] [--filter DSL] [--anonymize-macs KEY] [--keep-oui] [--deterministic]\n  radair frames <TRACE|--sample> [--format csv|jsonl] [--out PATH] [--filter DSL] [--psk KEY] [--anonymize-macs KEY] [--keep-oui] [--deterministic] [--no-header-comments]\n  radair qbss <TRACE|--sample> [--format csv|jsonl] [--out PATH] [--anonymize-macs KEY] [--keep-oui] [--deterministic] [--no-header-comments]\n  radair timeline <TRACE|--sample> [--per-second] [--format csv|jsonl] [--out PATH] [--filter DSL] [--deterministic] [--no-header-comments]\n  radair unexplained <TRACE|--sample> [--format csv|json|md] [--out PATH] [--filter DSL] [--deterministic] [--no-header-comments]\n  radair whatif <TRACE|--sample> [--disable-11b] [--retry-cap PCT] [--beacon-mult N] [--filter DSL] [--anonymize-macs KEY] [--keep-oui] [--deterministic] [--out PATH]\n  radair validate --scenario SCENARIO.json --before A --after B [--format md|json|csv] [--out PATH] [--anonymize-macs KEY] [--keep-oui] [--deterministic] [--no-header-comments]\n  radair vendor-ie <TRACE|--sample> [--format csv|jsonl] [--out PATH] [--filter DSL] [--anonymize-macs KEY] [--keep-oui] [--deterministic] [--no-header-comments]\n  radair capture --iface IFACE [--channel N[/WIDTH] | --hop all|2.4g|5g|6g] [--duration SECS] --out PATH\n  radair capture-multi --spec IFACE:PLAN [--spec IFACE2:PLAN2 ...] [--duration SECS] --out PATH [--dedup-window-us US] [--format md|json]\n  radair merge <IN1> <IN2> [...] --out PATH [--dedup-window-us US] [--format md|json]\n  radair bench-gen [--frames N --out PATH] [--sample-out PATH] [--multi-phy-out PATH] [--vendor-ie-pair STATIC MUTATING] [--whatif-pair BEFORE AFTER]\n  radair sensor --iface IFACE [--channel N[/WIDTH] | --hop all|2.4g|5g|6g] [--interval SECS] [--max-intervals N] [--max-days DAYS] --out DIR [--deterministic]\n  radair trend <DIR> [--period daily|weekly] [--format md|csv|json] [--out PATH] [--deterministic]\n\n\
                  ARGS:\n  [TRACE_FILE]           Optional .pcap, .pcapng, or .cap capture to open in GUI\n\n\
                  OPTIONS:\n  --sample               Load built-in synthetic RF sample capture\n  -h, --help             Print help information\n  -V, --version          Print version information\n",
                 env!("CARGO_PKG_VERSION")
@@ -592,6 +602,10 @@ fn main() -> eframe::Result<()> {
             let plan = wifi_capture::LiveChannelPlan::from_cli_arg(&plan_arg);
             let code = wifi_capture::live::run_privileged_worker_stdio(&guid, &dev, plan);
             std::process::exit(code);
+        }
+        CliCommand::UnknownFlag(flag) => {
+            eprintln!("RadAir error: unknown flag '{flag}'. Run 'radair --help' for usage.");
+            std::process::exit(2);
         }
         CliCommand::Gui(cfg) => cfg,
     };
@@ -886,6 +900,10 @@ mod tests {
         assert_eq!(
             parse_cli_args(&args(&["radair", "--version"])),
             CliCommand::Version
+        );
+        assert_eq!(
+            parse_cli_args(&args(&["radair", "--unknown-flag"])),
+            CliCommand::UnknownFlag("--unknown-flag".into())
         );
     }
 }

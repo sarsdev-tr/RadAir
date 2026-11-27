@@ -316,7 +316,6 @@ impl RadAirState {
         {
             self.analyzer.set_dwell_segments(segs);
         }
-        self.last_file_metadata = offline::read_pcapng_capture_metadata(&path).ok();
         self.rebuild_snapshot();
 
         let file_name = path
@@ -379,7 +378,7 @@ impl RadAirState {
             return;
         }
 
-        self.shutdown_worker();
+        self.shutdown_worker_async();
         self.reset_capture_buffers();
         self.arm_ring_writer_if_enabled();
         self.rebuild_snapshot();
@@ -437,7 +436,7 @@ impl RadAirState {
 
         self.config.record_remote_sensor(&spec_str);
         self.config.save_default_best_effort();
-        self.shutdown_worker();
+        self.shutdown_worker_async();
         self.reset_capture_buffers();
         self.arm_ring_writer_if_enabled();
         self.show_remote_modal = false;
@@ -546,6 +545,7 @@ impl RadAirState {
         meta: Option<PacketFilterMeta>,
         cap: usize,
     ) {
+        const MAX_SPILL_BYTES: u64 = 512 * 1024 * 1024;
         let cap = cap.max(1);
         if data.len() > MAX_PACKET_BYTES {
             data.truncate(MAX_PACKET_BYTES);
@@ -557,6 +557,11 @@ impl RadAirState {
         {
             let Some((ev_ts, ev_data)) = self.raw_packets.pop_front() else {
                 break;
+            };
+            self.selected_packet_idx = match self.selected_packet_idx {
+                Some(0) => None,
+                Some(idx) => Some(idx - 1),
+                None => None,
             };
             self.raw_buffer_bytes = self.raw_buffer_bytes.saturating_sub(ev_data.len());
             self.raw_packet_meta.pop_front();
@@ -587,16 +592,26 @@ impl RadAirState {
             if !self.spill_failed
                 && let Some(ref mut writer) = self.spill_writer
             {
-                match writer.append_packet(ev_ts, &ev_data) {
-                    Ok(()) => {
-                        self.spilled_raw_packets = self.spilled_raw_packets.saturating_add(1);
-                    }
-                    Err(err) => {
-                        self.spill_writer = None;
-                        self.spill_failed = true;
-                        if self.status_notice.is_none() {
-                            self.status_notice =
-                                Some(format!("Spill write stopped: {}", err.what_happened));
+                if writer.bytes_written() >= MAX_SPILL_BYTES {
+                    let _ = writer.flush();
+                    self.spill_writer = None;
+                    self.spill_failed = true;
+                    self.status_notice = Some(
+                        "Spill file reached 512 MiB cap; further evicted packets remain in analytics only."
+                            .into(),
+                    );
+                } else {
+                    match writer.append_packet(ev_ts, &ev_data) {
+                        Ok(()) => {
+                            self.spilled_raw_packets = self.spilled_raw_packets.saturating_add(1);
+                        }
+                        Err(err) => {
+                            self.spill_writer = None;
+                            self.spill_failed = true;
+                            if self.status_notice.is_none() {
+                                self.status_notice =
+                                    Some(format!("Spill write stopped: {}", err.what_happened));
+                            }
                         }
                     }
                 }
@@ -784,6 +799,9 @@ impl RadAirState {
                         self.analyzer
                             .record_channel_switch(ts_us, channel, width_mhz, ok);
                     }
+                    Ok(CaptureEvent::FileMetadata(meta)) => {
+                        self.last_file_metadata = Some(meta);
+                    }
                     Ok(CaptureEvent::Completed { total_packets, .. }) => {
                         if w.is_live
                             && let Some(last_ts) = self.analyzer.store.last_ts_us
@@ -884,6 +902,7 @@ impl RadAirState {
             && let Some(ref mut ring) = self.ring_writer
         {
             if let Err(err) = ring.flush() {
+                self.ring_writer = None;
                 self.ring_record_failed = true;
                 self.status_notice = Some(format!(
                     "Ring recorder disabled after flush error: {}",

@@ -66,6 +66,15 @@ fn stdio_capture_event_framing_roundtrips_all_variants() {
             width_mhz: 80,
             ok: true,
         },
+        CaptureEvent::FileMetadata(crate::CaptureFileMetadata {
+            file_bytes: 4096,
+            file_sha256: "ab".repeat(32),
+            shb_hardware: Some("MT7612U".into()),
+            shb_os: Some("Linux".into()),
+            shb_userappl: Some("RadAir 0.2.0".into()),
+            if_name: Some("wlan1".into()),
+            if_description: None,
+        }),
     ];
 
     let mut buf = Vec::new();
@@ -86,6 +95,7 @@ fn stdio_capture_event_framing_roundtrips_all_variants() {
         &decoded[2],
         &decoded[3],
         &decoded[4],
+        &decoded[5],
     ) {
         (
             CaptureEvent::Progress(p),
@@ -101,6 +111,7 @@ fn stdio_capture_event_framing_roundtrips_all_variants() {
                 width_mhz,
                 ok,
             },
+            CaptureEvent::FileMetadata(meta),
         ) => {
             assert_eq!(p.bytes_read, 1024);
             assert_eq!(p.total_bytes, 4096);
@@ -116,9 +127,33 @@ fn stdio_capture_event_framing_roundtrips_all_variants() {
             assert_eq!(*channel, 36);
             assert_eq!(*width_mhz, 80);
             assert!(*ok);
+            assert_eq!(meta.file_bytes, 4096);
+            assert_eq!(meta.shb_hardware.as_deref(), Some("MT7612U"));
+            assert_eq!(meta.if_name.as_deref(), Some("wlan1"));
         }
         other => panic!("unexpected decoded variants: {other:?}"),
     }
+}
+
+#[test]
+fn signal_watcher_preserves_preexisting_signal_and_resets_cleanly() {
+    reset_signal_stop();
+    assert!(!signal_stop_requested());
+
+    #[cfg(any(unix, windows))]
+    {
+        WORKER_SIGNAL_STOP.store(true, Ordering::SeqCst);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let handle = install_signal_stop_watcher(&stop_flag);
+        assert!(stop_flag.load(Ordering::Relaxed));
+        assert!(signal_stop_requested());
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
+
+    reset_signal_stop();
+    assert!(!signal_stop_requested());
 }
 
 #[test]
@@ -254,7 +289,7 @@ fn elevated_kill_classification_handles_ok_eperm_and_other() {
 fn elevated_stop_timeout_error_messages_are_actionable() {
     let reap_err = elevated_stop_timeout_error(KillDisposition::ReapAndJoin, "", None);
     assert!(reap_err.what_happened.contains("timed out"));
-    assert!(reap_err.why_it_happened.contains("1.5s"));
+    assert!(reap_err.why_it_happened.contains("5s"));
     assert!(reap_err.can_fallback_to_offline);
 
     let eperm_err = elevated_stop_timeout_error(KillDisposition::NonBlockingEperm, "", None);

@@ -188,7 +188,8 @@ impl AirtimeCounters {
         if self.rssi_samples == 0 {
             None
         } else {
-            Some((self.rssi_sum / self.rssi_samples as i64) as i8)
+            let avg = self.rssi_sum / self.rssi_samples as i64;
+            Some(avg.clamp(i64::from(i8::MIN), i64::from(i8::MAX)) as i8)
         }
     }
 
@@ -208,7 +209,9 @@ pub struct PacketTimeBucket {
     pub totals: AirtimeCounters,
     pub by_channel: BTreeMap<(Band, u8), AirtimeCounters>,
     pub by_bssid: BTreeMap<MacAddr, AirtimeCounters>,
+    pub by_channel_bssid: BTreeMap<(Band, u8, MacAddr), AirtimeCounters>,
     pub by_station: BTreeMap<(MacAddr, MacAddr), AirtimeCounters>, // (bssid, client_mac)
+    pub by_channel_station: BTreeMap<(Band, u8, MacAddr, MacAddr), AirtimeCounters>,
     pub deauth_disassoc_count: u64,
     pub auth_frame_count: u64,
     pub probe_req_count: u64,
@@ -257,7 +260,9 @@ pub struct TimeSliceSummary {
     pub by_channel: BTreeMap<(Band, u8), AirtimeCounters>,
     pub channel_active_buckets: BTreeMap<(Band, u8), u64>,
     pub by_bssid: BTreeMap<MacAddr, AirtimeCounters>,
+    pub by_channel_bssid: BTreeMap<(Band, u8, MacAddr), AirtimeCounters>,
     pub by_station: BTreeMap<(MacAddr, MacAddr), AirtimeCounters>,
+    pub by_channel_station: BTreeMap<(Band, u8, MacAddr, MacAddr), AirtimeCounters>,
     pub deauth_disassoc_count: u64,
     pub peak_deauth_per_sec: u64,
     pub auth_frame_count: u64,
@@ -509,6 +514,18 @@ impl TimeSeriesStore {
             if bucket.by_bssid.contains_key(&bssid) || bucket.by_bssid.len() < 512 {
                 bucket.by_bssid.entry(bssid).or_default().record(frame);
             }
+            if frame.channel > 0 {
+                let cb_key = (frame.band, frame.channel, bssid);
+                if bucket.by_channel_bssid.contains_key(&cb_key)
+                    || bucket.by_channel_bssid.len() < 512
+                {
+                    bucket
+                        .by_channel_bssid
+                        .entry(cb_key)
+                        .or_default()
+                        .record(frame);
+                }
+            }
             if let Some(sta) = frame.station_mac
                 && sta != bssid
                 && (bucket.by_station.contains_key(&(bssid, sta)) || bucket.by_station.len() < 512)
@@ -518,6 +535,21 @@ impl TimeSeriesStore {
                     .entry((bssid, sta))
                     .or_default()
                     .record(frame);
+            }
+            if frame.channel > 0
+                && let Some(sta) = frame.station_mac
+                && sta != bssid
+            {
+                let cs_key = (frame.band, frame.channel, bssid, sta);
+                if bucket.by_channel_station.contains_key(&cs_key)
+                    || bucket.by_channel_station.len() < 512
+                {
+                    bucket
+                        .by_channel_station
+                        .entry(cs_key)
+                        .or_default()
+                        .record(frame);
+                }
             }
         }
         true
@@ -533,6 +565,11 @@ impl TimeSeriesStore {
 
     /// Aggregates all buckets overlapping the relative microsecond window `[start_us, end_us]`.
     pub fn slice(&self, start_rel_us: Option<u64>, end_rel_us: Option<u64>) -> TimeSliceSummary {
+        if let (Some(s), Some(e)) = (start_rel_us, end_rel_us)
+            && s > e
+        {
+            return TimeSliceSummary::default();
+        }
         let Some((&first_idx, &last_idx)) = self
             .buckets
             .keys()
@@ -544,10 +581,10 @@ impl TimeSeriesStore {
 
         let bucket_dur = self.bucket_duration_us.max(100_000);
         let lo_idx = start_rel_us.map(|u| u / bucket_dur).unwrap_or(first_idx);
-        let hi_idx = end_rel_us
-            .map(|u| u / bucket_dur)
-            .unwrap_or(last_idx)
-            .max(lo_idx);
+        let hi_idx = end_rel_us.map(|u| u / bucket_dur).unwrap_or(last_idx);
+        if lo_idx > hi_idx {
+            return TimeSliceSummary::default();
+        }
 
         let mut summary = TimeSliceSummary {
             start_us: lo_idx.saturating_mul(bucket_dur),
@@ -673,6 +710,17 @@ impl TimeSeriesStore {
                         .merge_from(counters);
                 }
             }
+            for (&cb_key, counters) in &bucket.by_channel_bssid {
+                if summary.by_channel_bssid.contains_key(&cb_key)
+                    || summary.by_channel_bssid.len() < MAX_SLICE_ENTITIES
+                {
+                    summary
+                        .by_channel_bssid
+                        .entry(cb_key)
+                        .or_default()
+                        .merge_from(counters);
+                }
+            }
             for (&sta_key, counters) in &bucket.by_station {
                 if summary.by_station.contains_key(&sta_key)
                     || summary.by_station.len() < MAX_SLICE_ENTITIES
@@ -680,6 +728,17 @@ impl TimeSeriesStore {
                     summary
                         .by_station
                         .entry(sta_key)
+                        .or_default()
+                        .merge_from(counters);
+                }
+            }
+            for (&cs_key, counters) in &bucket.by_channel_station {
+                if summary.by_channel_station.contains_key(&cs_key)
+                    || summary.by_channel_station.len() < MAX_SLICE_ENTITIES
+                {
+                    summary
+                        .by_channel_station
+                        .entry(cs_key)
                         .or_default()
                         .merge_from(counters);
                 }

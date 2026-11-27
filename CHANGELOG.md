@@ -2,6 +2,31 @@
 
 All notable changes to RadAir are documented in this file.
 
+## [0.2.0] - 2026-11-27
+
+### Added
+- Pure-Rust Windows resource script `crates/radair/build.rs` embedding `assets/radair.ico` on `windows` + `msvc` builds.
+- Continuous headless sensor capture via `offline::run_headless_sensor_stream` and `--max-days` log retention pruning (default `30` days) in `radair` and `radair-sensor`.
+- Inline `CaptureEvent::FileMetadata` delivery across offline readers, stdio capture framing (tag `6`), and GUI capture workers.
+- Regression tests across `wifi-core`, `wifi-capture`, and `radair` covering `F_DATAPAD` decryption, data-only unknown security, isolated channel What-If deltas, quoted filter tokens, `PcapTimeval` / signal / metadata framing, Linux capabilities / USB recovery chains, strict headless CLI validation, ring sequence recovery, and OUI overrides.
+
+### Changed
+- Bumped workspace crates (`wifi-oui`, `wifi-core`, `wifi-capture`, `radair`) to `0.2.0` and updated deterministic CLI golden outputs (`crates/radair/tests/golden/`).
+- Separated Radiotap A-MPDU preamble tracking (`prev_ampdu_ref_by_ch`) by `(Band, channel)` and included `Band` in multi-adapter `MergeDedupKey`.
+- Switched GUI capture transitions to non-blocking `shutdown_worker_async()` and updated `radair-sensor.service` to run with `DynamicUser=yes`.
+- Updated `SECURITY.md`, `docs/RELEASE_SIGNING.md` (`--ignore-missing` / `Test-Path` checks and optional GPG clarification), `docs/TEST_REPORT.md`, `start_radair.sh`, `start_radair.cmd`, and `.github/workflows/release.yml` (`generate_release_notes: false`).
+
+### Fixed
+- Stripped Radiotap `F_DATAPAD` padding before 802.11 parsing and Protected EAPOL inspection while preserving airtime accounting.
+- Kept data-only BSSIDs at `SecurityLevel::Unknown`, clamped What-If reduction percentages to `0.0..=100.0`, preserved literal quoted free-text tokens like `"Corp:5G"` in the Filter DSL, and kept inverted time slices empty.
+- Fixed Unix `poll` + `pcap_breakloop` shutdown races, Windows channel `> 255` and `ERROR_NOT_SUPPORTED` (`50`) hopper failures, macOS `/dev/bpf*` `EBUSY` skipping and deprecated `airport` rejection, STA COM initialization on Windows elevation, and Linux `CapEff`/`CapAmb` + sibling-safe USB recovery + monitor teardown rollback.
+- Fixed stacked 64 KiB buffer overflow risk in PcapNG scanning, capped `MAX_PCAPNG_INTERFACES` at `256`, handled `ENOSPC` staged spill rollback, recovered existing ring file sequence numbers, bounded SSH/worker stderr buffers, removed a panic path in `parse_multi_sensor_specs`, and adjusted `selected_packet_idx` during GUI packet ring eviction.
+- Enforced exit code `2` on unknown CLI flags, strict `--policy` and `--format` parsing across CLI and sensor subcommands, `--no-header-comments` CSV suppression, and Windows `AttachConsole` gating for GUI launches.
+
+### Security
+- Replaced `String` + `unsafe { as_bytes_mut() }` key storage in `MacPseudonymizer` (`crates/wifi-core/src/provenance.rs`) with `Vec<u8>` zeroized safely via `zeroize_slice`.
+- Required explicit `uid == 0` checks and port-scoped `usb-recover:vid:pid:port` identifiers for Linux USB adapter recovery, restricted multi-local capture files/dirs to `0o600` / `0o700`, and enforced forged zero-MIC rejection in EAPOL M3 tests.
+
 ## [0.1.2] - 2026-11-26
 
 ### Added

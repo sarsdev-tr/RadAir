@@ -166,6 +166,8 @@ pub fn npcap_dll_present() -> bool {
 pub fn relaunch_as_administrator() -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
 
+    type FnCoInitializeEx = unsafe extern "system" fn(*mut c_void, u32) -> i32;
+    type FnCoUninitialize = unsafe extern "system" fn();
     type FnShellExecuteW = unsafe extern "system" fn(
         isize,
         *const u16,
@@ -174,6 +176,65 @@ pub fn relaunch_as_administrator() -> Result<(), String> {
         *const u16,
         i32,
     ) -> isize;
+
+    struct ComAptGuard {
+        _lib: Option<Library>,
+        uninit: Option<FnCoUninitialize>,
+    }
+    impl Drop for ComAptGuard {
+        fn drop(&mut self) {
+            if let Some(co_uninit) = self.uninit {
+                // SAFETY: `CoInitializeEx` succeeded with S_OK/S_FALSE on this thread and `_lib` keeps ole32.dll mapped.
+                unsafe { co_uninit() };
+            }
+        }
+    }
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+    const S_OK: i32 = 0;
+    const S_FALSE: i32 = 1;
+
+    // SAFETY: Loads system ole32.dll strictly from System32 to initialize STA COM for `ShellExecuteW`.
+    let ole_lib = unsafe {
+        WinLibrary::load_with_flags("ole32.dll", LOAD_LIBRARY_SEARCH_SYSTEM32).map(Library::from)
+    }
+    .ok();
+    let _com_guard = if let Some(lib) = ole_lib {
+        // SAFETY: Signatures match Windows `objbase.h` / `combaseapi.h`.
+        let co_init = unsafe {
+            lib.get::<FnCoInitializeEx>(b"CoInitializeEx\0")
+                .ok()
+                .map(|s| *s)
+        };
+        // SAFETY: Signature matches Windows `combaseapi.h`.
+        let co_uninit = unsafe {
+            lib.get::<FnCoUninitialize>(b"CoUninitialize\0")
+                .ok()
+                .map(|s| *s)
+        };
+        let should_uninit = if let Some(init_fn) = co_init {
+            // SAFETY: Null reserved pointer and COINIT flags follow `CoInitializeEx` contract.
+            let hr = unsafe {
+                init_fn(
+                    null_mut(),
+                    COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+                )
+            };
+            hr == S_OK || hr == S_FALSE
+        } else {
+            false
+        };
+        ComAptGuard {
+            _lib: Some(lib),
+            uninit: should_uninit.then_some(co_uninit).flatten(),
+        }
+    } else {
+        ComAptGuard {
+            _lib: None,
+            uninit: None,
+        }
+    };
 
     let exe = std::env::current_exe().map_err(|e| format!("Failed to locate RadAir.exe: {e}"))?;
     // SAFETY: Loads system shell32.dll strictly from System32 using LOAD_LIBRARY_SEARCH_SYSTEM32.

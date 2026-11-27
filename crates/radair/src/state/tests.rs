@@ -453,7 +453,9 @@ fn streams_remote_tcp_sensor_into_active_state() {
                         state.is_live_capturing = false;
                         break;
                     }
-                    CaptureEvent::Progress(_) | CaptureEvent::ChannelSwitch { .. } => {}
+                    CaptureEvent::Progress(_)
+                    | CaptureEvent::ChannelSwitch { .. }
+                    | CaptureEvent::FileMetadata(_) => {}
                 }
             }
         } else {
@@ -882,4 +884,49 @@ fn filter_dsl_kleene_negation_consistent_across_all_views() {
             }),
         "!type:ctrl must exclude control frames from matching_packet_indices"
     );
+}
+
+#[test]
+fn selected_packet_idx_adjusts_on_eviction_and_oui_override_applies() {
+    let mut state = RadAirState::new_headless(wifi_core::RfPolicyProfile::Default);
+    for ts in [1_000u64, 2_000, 3_000] {
+        state.push_raw_packet_with_spill_at(ts, vec![0u8; 32], None, 3);
+    }
+    state.selected_packet_idx = Some(2);
+    state.push_raw_packet_with_spill_at(4_000, vec![0u8; 32], None, 3);
+    assert_eq!(state.selected_packet_idx, Some(1));
+
+    state.selected_packet_idx = Some(0);
+    state.push_raw_packet_with_spill_at(5_000, vec![0u8; 32], None, 3);
+    assert_eq!(state.selected_packet_idx, None);
+    drop(state);
+
+    let tsv_path =
+        std::env::temp_dir().join(format!("radair_oui_override_{}.tsv", std::process::id()));
+    std::fs::write(&tsv_path, "AA:BB:CC\tCustomOem\tCustom OEM Corp\n").unwrap();
+    let cfg = crate::config::RadAirConfig {
+        oui_override_path: Some(tsv_path.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let mut override_state = RadAirState::init_with_config(cfg, false);
+    assert_eq!(
+        override_state
+            .analyzer
+            .oui_db
+            .lookup([0xAA, 0xBB, 0xCC])
+            .expect("custom OUI lookup")
+            .short_name,
+        "CustomOem"
+    );
+    override_state.set_fcs_mode(wifi_core::FcsFilterMode::AcceptEverything);
+    assert_eq!(
+        override_state
+            .analyzer
+            .oui_db
+            .lookup([0xAA, 0xBB, 0xCC])
+            .expect("custom OUI survives FCS toggle")
+            .short_name,
+        "CustomOem"
+    );
+    let _ = std::fs::remove_file(&tsv_path);
 }

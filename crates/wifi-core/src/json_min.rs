@@ -190,6 +190,12 @@ impl<'a> Parser<'a> {
             .bytes
             .get(self.pos..self.pos + 4)
             .ok_or_else(|| "Truncated \\uXXXX escape".to_owned())?;
+        if !slice.iter().all(u8::is_ascii_hexdigit) {
+            return Err(format!(
+                "Invalid hex in \\uXXXX escape at byte {}",
+                self.pos
+            ));
+        }
         let s = std::str::from_utf8(slice).map_err(|_| "Invalid UTF-8 in \\uXXXX".to_owned())?;
         let code = u16::from_str_radix(s, 16)
             .map_err(|_| format!("Invalid hex in \\uXXXX escape at byte {}", self.pos))?;

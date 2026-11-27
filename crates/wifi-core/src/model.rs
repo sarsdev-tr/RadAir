@@ -319,6 +319,7 @@ pub enum FcsFilterMode {
 /// Overall BSS security posture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum SecurityLevel {
+    Unknown,
     Open,
     Owe,
     Wep,
@@ -332,6 +333,7 @@ pub enum SecurityLevel {
 impl SecurityLevel {
     pub fn label(self) -> &'static str {
         match self {
+            SecurityLevel::Unknown => "Unknown",
             SecurityLevel::Open => "Open",
             SecurityLevel::Owe => "OWE",
             SecurityLevel::Wep => "WEP",

@@ -58,6 +58,7 @@ pub struct RadiotapInfo {
     pub tsft_us: Option<u64>,
     pub short_preamble: bool,
     pub has_fcs_at_end: bool,
+    pub has_datapad: bool,
     pub bad_fcs: bool,
     pub rate_500kbps: Option<u8>,
     pub freq_mhz: Option<u16>,
@@ -203,6 +204,7 @@ pub fn parse_radiotap(raw: &[u8]) -> Result<RadiotapInfo, CoreError> {
                             let flags = rt_slice[pos];
                             info.short_preamble = (flags & 0x02) != 0;
                             info.has_fcs_at_end = (flags & 0x10) != 0;
+                            info.has_datapad = (flags & 0x20) != 0;
                             info.bad_fcs = (flags & 0x40) != 0;
                         }
                         2 => {
@@ -336,27 +338,32 @@ pub fn parse_radiotap(raw: &[u8]) -> Result<RadiotapInfo, CoreError> {
                             let known = u16::from_le_bytes([rt_slice[pos], rt_slice[pos + 1]]);
                             let flags = rt_slice[pos + 2];
                             let bw_code = rt_slice[pos + 3];
-                            let mcs_nss0 = rt_slice[pos + 4];
-                            let nss = (mcs_nss0 & 0x0F).max(1);
-                            let mcs = (mcs_nss0 >> 4) & 0x0F;
-                            let bw_mhz = if (known & 0x0040) != 0 {
-                                match bw_code {
-                                    0 | 2 | 3 | 7..=10 | 18..=25 => 20,
-                                    1 | 5 | 6 | 14..=17 => 40,
-                                    4 | 12 | 13 => 80,
-                                    11 => 160,
-                                    _ => 80,
-                                }
-                            } else {
-                                20
-                            };
-                            let short_gi = (known & 0x0004) != 0 && (flags & 0x04) != 0;
-                            info.vht = Some(VhtInfo {
-                                mcs_index: mcs,
-                                nss,
-                                bw_mhz,
-                                short_gi,
-                            });
+                            if let Some(mcs_nss) = rt_slice[pos + 4..pos + 8]
+                                .iter()
+                                .copied()
+                                .find(|&b| (b & 0x0F) > 0)
+                            {
+                                let nss = mcs_nss & 0x0F;
+                                let mcs = (mcs_nss >> 4) & 0x0F;
+                                let bw_mhz = if (known & 0x0040) != 0 {
+                                    match bw_code {
+                                        0 | 2 | 3 | 7..=10 | 18..=25 => 20,
+                                        1 | 5 | 6 | 14..=17 => 40,
+                                        4 | 12 | 13 => 80,
+                                        11 => 160,
+                                        _ => 80,
+                                    }
+                                } else {
+                                    20
+                                };
+                                let short_gi = (known & 0x0004) != 0 && (flags & 0x04) != 0;
+                                info.vht = Some(VhtInfo {
+                                    mcs_index: mcs,
+                                    nss,
+                                    bw_mhz,
+                                    short_gi,
+                                });
+                            }
                         }
                         22 => {
                             // Hardware Timestamp (align 8, 12B)
@@ -486,9 +493,10 @@ pub fn parse_radiotap(raw: &[u8]) -> Result<RadiotapInfo, CoreError> {
                     }
                 }
 
-                // Track Radiotap TLV extensions (Bit 28: EHT / U-SIG, etc.) until all namespaces advance cursor.
+                // Bit 28 (IEEE80211_RADIOTAP_TLVS) consumes the remainder of the Radiotap header as TLVs.
                 if (word & (1 << 28)) != 0 {
                     has_tlv = true;
+                    break;
                 }
             } else if (word & 0x1FFF_FFFF) != 0 {
                 // Unknown legacy fields at bit indices >= 32 without TLV: stop cleanly without mis-parsing.

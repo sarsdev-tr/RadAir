@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cd "$(dirname "$0")"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
-if [ -x "./target/release/radair" ]; then
-    exec "./target/release/radair" "$@"
-elif [ -x "./target/debug/radair" ]; then
-    exec "./target/debug/radair" "$@"
-elif [ -x "./radair" ]; then
-    exec "./radair" "$@"
-elif [ -x "./RadAir.app/Contents/MacOS/RadAir" ]; then
-    exec "./RadAir.app/Contents/MacOS/RadAir" "$@"
-elif [ -x "./RadAir.app/Contents/MacOS/radair" ]; then
-    exec "./RadAir.app/Contents/MacOS/radair" "$@"
+if [ -x "$SCRIPT_DIR/target/release/radair" ]; then
+    exec "$SCRIPT_DIR/target/release/radair" "$@"
+elif [ -x "$SCRIPT_DIR/target/debug/radair" ]; then
+    exec "$SCRIPT_DIR/target/debug/radair" "$@"
+elif [ -x "$SCRIPT_DIR/radair" ]; then
+    exec "$SCRIPT_DIR/radair" "$@"
+elif [ -x "$SCRIPT_DIR/RadAir.app/Contents/MacOS/RadAir" ]; then
+    exec "$SCRIPT_DIR/RadAir.app/Contents/MacOS/RadAir" "$@"
+elif [ -x "$SCRIPT_DIR/RadAir.app/Contents/MacOS/radair" ]; then
+    exec "$SCRIPT_DIR/RadAir.app/Contents/MacOS/radair" "$@"
 else
     echo "RadAir binary (radair) not found."
     echo "Build it first with: cargo build --release -p radair --bin radair"

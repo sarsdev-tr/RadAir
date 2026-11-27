@@ -141,6 +141,10 @@ impl RoamingTracker {
                 .station_mac
                 .or_else(|| frame.receiver.filter(|m| Some(*m) != frame.bssid))
                 .filter(|m| !m.is_broadcast() && !m.is_multicast()),
+            FrameSubtype::Auth => frame
+                .station_mac
+                .or_else(|| frame.receiver.filter(|m| Some(*m) != frame.bssid))
+                .filter(|m| !m.is_broadcast() && !m.is_multicast() && Some(*m) != frame.bssid),
             FrameSubtype::Action => frame
                 .station_mac
                 .or_else(|| frame.receiver.filter(|m| Some(*m) != frame.bssid))

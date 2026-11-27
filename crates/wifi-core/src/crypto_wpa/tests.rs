@@ -427,6 +427,14 @@ fn verifies_aes128_decrypt_rfc3394_unwrap_eapol_gcmp256_tk_and_m3_gtk_broadcast(
     eapol3[17..49].copy_from_slice(&anonce);
     eapol3[97..99].copy_from_slice(&(wrapped_kd.len() as u16).to_be_bytes());
     eapol3[99..].copy_from_slice(&wrapped_kd);
+    // Forged / unauthenticated M3 with all-zero MIC must be rejected.
+    let mut forged_m3 = m3.clone();
+    forged_m3.extend_from_slice(&eapol3);
+    dec.observe_mpdu(&forged_m3, Some(ap), Some(sta));
+    assert_eq!(dec.active_gtk_count(), 0);
+
+    let m3_mic = aes128_cmac(ptk256[..16].try_into().unwrap(), &eapol3);
+    eapol3[81..97].copy_from_slice(&m3_mic);
     m3.extend_from_slice(&eapol3);
     dec.observe_mpdu(&m3, Some(ap), Some(sta));
     assert_eq!(dec.active_gtk_count(), 1);

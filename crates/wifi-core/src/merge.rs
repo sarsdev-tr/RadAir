@@ -2,7 +2,7 @@
 //! Multi-adapter TSF-aligned, cross-adapter deduplicating `.pcapng` merger.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read};
@@ -22,7 +22,7 @@ use crate::PcapNgIfaceMeta;
 use crate::ieee80211::parse_80211_frame;
 use crate::json_min::{escape_json_string, finite_f32};
 use crate::loss::SequenceLossTracker;
-use crate::model::{FrameKind, MacAddr};
+use crate::model::{Band, FrameKind, MacAddr};
 use crate::provenance::ProvenanceMetadata;
 
 /// Default deduplication window when merging simultaneous capture streams from multiple adapters.
@@ -119,7 +119,19 @@ impl MergeReport {
     }
 }
 
-type MergeDedupKey = (MacAddr, u16, u8, Option<u8>, FrameKind, bool, usize);
+type MergeDedupKey = (
+    MacAddr,
+    Option<MacAddr>,
+    u16,
+    u8,
+    Option<u8>,
+    FrameKind,
+    crate::model::FrameSubtype,
+    Band,
+    u8,
+    bool,
+    usize,
+);
 
 struct LoadedPacket {
     adapter_idx: usize,
@@ -161,10 +173,14 @@ fn read_source_packets(
         let dedup_key = parsed.as_ref().and_then(|f| {
             Some((
                 f.transmitter?,
+                f.receiver,
                 f.sequence_number?,
                 f.fragment_number.unwrap_or(0),
                 f.qos_tid,
                 f.kind,
+                f.subtype,
+                f.band,
+                f.channel,
                 f.retry,
                 f.on_air_bytes,
             ))
@@ -219,6 +235,15 @@ fn read_source_packets(
                     push_raw(ts_us, epb.data.into_owned());
                 }
                 Block::SimplePacket(spb) => {
+                    if let Some(iface0) = ifaces.first()
+                        && iface0.linktype != DataLink::IEEE802_11_RADIOTAP
+                    {
+                        return Err(format!(
+                            "Source '{}' interface 0 is {:?}, expected IEEE802_11_RADIOTAP.",
+                            spec.path.display(),
+                            iface0.linktype
+                        ));
+                    }
                     push_raw(0, spb.data.into_owned());
                 }
                 _ => {}
@@ -259,7 +284,7 @@ fn median_i64(values: &mut [i64]) -> i64 {
 
 fn shift_timestamp(ts_us: u64, offset_us: i64) -> u64 {
     let shifted = i128::from(ts_us) + i128::from(offset_us);
-    shifted.clamp(0, i128::from(u64::MAX / 2)) as u64
+    shifted.clamp(0, i128::from(u64::MAX / 1_000)) as u64
 }
 
 /// Merges multiple 802.11 Radiotap captures into one multi-IDB `.pcapng` trace, aligning
@@ -385,24 +410,32 @@ pub fn merge_pcapng_files(
             .map_err(|e| format!("Failed to write merged IDB: {e}"))?;
     }
 
-    // Recent window queue for bounded-memory cross-adapter deduplication.
-    let mut recent: VecDeque<(u64, usize, MergeDedupKey)> = VecDeque::new();
+    // O(1) recent window map + bounded time-expiry queue for cross-adapter deduplication.
+    const MAX_MERGE_RECENT_KEYS: usize = 65_536;
+    let mut recent_queue: VecDeque<(u64, MergeDedupKey)> = VecDeque::new();
+    let mut recent_index: HashMap<MergeDedupKey, (u64, usize)> = HashMap::new();
     let mut output_frames = 0u64;
     let mut deduped_frames = 0u64;
 
     for pkt in all_pkts {
-        while let Some(&(ts_front, _, _)) = recent.front() {
-            if pkt.aligned_ts_us.saturating_sub(ts_front) > dedup_window_us {
-                recent.pop_front();
+        while let Some((ts_front, old_key)) = recent_queue.front().copied() {
+            if pkt.aligned_ts_us.saturating_sub(ts_front) > dedup_window_us
+                || recent_queue.len() > MAX_MERGE_RECENT_KEYS
+            {
+                recent_queue.pop_front();
+                if recent_index
+                    .get(&old_key)
+                    .is_some_and(|&(stored_ts, _)| stored_ts == ts_front)
+                {
+                    recent_index.remove(&old_key);
+                }
             } else {
                 break;
             }
         }
         let is_dup = if let Some(key) = pkt.dedup_key {
-            recent.iter().any(|&(r_ts, r_ad, r_key)| {
-                r_ad != pkt.adapter_idx
-                    && pkt.aligned_ts_us.saturating_sub(r_ts) <= dedup_window_us
-                    && r_key == key
+            recent_index.get(&key).is_some_and(|&(r_ts, r_ad)| {
+                r_ad != pkt.adapter_idx && pkt.aligned_ts_us.saturating_sub(r_ts) <= dedup_window_us
             })
         } else {
             false
@@ -415,7 +448,8 @@ pub fn merge_pcapng_files(
         }
 
         if let Some(key) = pkt.dedup_key {
-            recent.push_back((pkt.aligned_ts_us, pkt.adapter_idx, key));
+            recent_queue.push_back((pkt.aligned_ts_us, key));
+            recent_index.insert(key, (pkt.aligned_ts_us, pkt.adapter_idx));
         }
         let epb = EnhancedPacketBlock {
             interface_id: pkt.adapter_idx as u32,

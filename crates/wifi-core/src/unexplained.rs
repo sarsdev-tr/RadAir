@@ -225,7 +225,12 @@ pub fn compute_unexplained_occupancy(
             .unwrap_or(qbss_med);
 
         let ch_q = snap.quality.channel_quality(ch.band, ch.channel);
-        let listened_us = if is_sliced && !dwell_segments.is_empty() {
+        let listened_us = if !dwell_segments.is_empty()
+            && let Some(q) = ch_q
+            && q.listened_us > 0
+        {
+            q.listened_us
+        } else if is_sliced && !dwell_segments.is_empty() {
             slice_listened_by_ch
                 .get(&(ch.band, ch.channel))
                 .copied()
@@ -233,9 +238,7 @@ pub fn compute_unexplained_occupancy(
                 .unwrap_or(ch.active_window_us)
                 .max(1)
         } else {
-            ch_q.filter(|_| !dwell_segments.is_empty() && ch_q.is_some_and(|q| q.listened_us > 0))
-                .map_or(ch.active_window_us, |q| q.listened_us)
-                .max(1)
+            ch.active_window_us.max(1)
         };
         let computed_util_pct =
             ((ch.counters.total_airtime_us as f64 / listened_us as f64) * 100.0).min(100.0) as f32;

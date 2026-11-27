@@ -217,24 +217,6 @@ fn escape_json(s: &str) -> String {
     out
 }
 
-fn sanitize_md_inline(s: &str) -> String {
-    let normalized = s.replace("\r\n", " ");
-    let mut out = String::with_capacity(normalized.len());
-    for ch in normalized.chars() {
-        match ch {
-            '\r' | '\n' => out.push(' '),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '|' | '`' | '\\' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
-
 impl TraceDiffReport {
     pub fn to_markdown(&self, before_label: &str, after_label: &str) -> String {
         self.to_markdown_with_opts(before_label, after_label, None, None)
@@ -247,22 +229,23 @@ impl TraceDiffReport {
         provenance: Option<&ProvenanceMetadata>,
         pseudo: Option<&MacPseudonymizer>,
     ) -> String {
+        use crate::provenance::{md_code_span, sanitize_md_inline};
         use std::fmt::Write;
         let mut md = String::new();
-        let before_clean = sanitize_md_inline(before_label);
-        let after_clean = sanitize_md_inline(after_label);
+        let before_span = md_code_span(before_label);
+        let after_span = md_code_span(after_label);
         let _ = writeln!(md, "# RadAir RF Trace Diff Report\n");
         if let Some(prov) = provenance {
             let _ = write!(md, "{}", prov.to_markdown_block());
         }
         let _ = writeln!(
             md,
-            "- **Before:** `{before_clean}` ({} frames)",
+            "- **Before:** {before_span} ({} frames)",
             self.before_packets
         );
         let _ = writeln!(
             md,
-            "- **After:** `{after_clean}` ({} frames)",
+            "- **After:** {after_span} ({} frames)",
             self.after_packets
         );
         let _ = writeln!(

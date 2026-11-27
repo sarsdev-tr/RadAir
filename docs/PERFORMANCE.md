@@ -1,6 +1,6 @@
 # RadAir Performance Benchmark & Competitor Comparison
 
-Measured across **Linux (`x86_64`)**, **Windows 11 (`AMD64`)**, and **macOS (`arm64` Apple Silicon)** using [`scripts/bench_competitors.py`](../scripts/bench_competitors.py), [`scripts/bench_kismet.py`](../scripts/bench_kismet.py), [`scripts/bench_1m.sh`](../scripts/bench_1m.sh), and the cross-platform Test Kit (`1_WINDOWS_TESTS/run_windows_suite.ps1`, `2_MACOS_TESTS/RUN_ALL_OFFLINE_TESTS.command`).
+Measured across **Linux (`x86_64`)**, **Windows 11 (`AMD64`)**, and **macOS (`arm64` Apple Silicon)** using [`scripts/bench_competitors.py`](../scripts/bench_competitors.py), [`scripts/bench_kismet.py`](../scripts/bench_kismet.py), [`scripts/bench_1m.sh`](../scripts/bench_1m.sh), and native platform benchmark runs.
 
 ## Test Environments & Binary Footprint (Measured 2026-11-24 / 2026-11-25)
 

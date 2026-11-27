@@ -115,13 +115,22 @@ impl RfPolicyProfile {
         }
     }
 
-    pub fn from_slug(slug: &str) -> Self {
+    pub fn try_from_slug(slug: &str) -> Result<Self, String> {
         match slug.trim().to_ascii_lowercase().as_str() {
-            "enterprise" | "enterprise_hd" | "enterprisehighdensity" => Self::EnterpriseHighDensity,
-            "campus" => Self::Campus,
-            "wids" | "wids_strict" | "widsstrict" => Self::WidsStrict,
-            _ => Self::Default,
+            "default" => Ok(Self::Default),
+            "enterprise" | "enterprise_hd" | "enterprisehighdensity" => {
+                Ok(Self::EnterpriseHighDensity)
+            }
+            "campus" => Ok(Self::Campus),
+            "wids" | "wids_strict" | "widsstrict" => Ok(Self::WidsStrict),
+            other => Err(format!(
+                "Invalid --policy '{other}'. Valid policies: default, enterprise, campus, wids_strict."
+            )),
         }
+    }
+
+    pub fn from_slug(slug: &str) -> Self {
+        Self::try_from_slug(slug).unwrap_or(Self::Default)
     }
 
     pub fn slug(self) -> &'static str {
@@ -942,7 +951,12 @@ impl ObservationEngine {
                                 && obs.channel == 0
                                 && !allowed_channels.is_empty())
                     },
-                    |b| allowed_bssids.contains(&b),
+                    |b| {
+                        allowed_bssids.contains(&b)
+                            || (obs.kind.is_wids()
+                                && obs.channel == 0
+                                && !allowed_channels.is_empty())
+                    },
                 )
             })
             .collect()

@@ -56,11 +56,21 @@ pub fn bpf_capture_accessible() -> bool {
     #[cfg(not(unix))]
     let is_root = false;
 
-    is_root
-        || std::fs::OpenOptions::new()
-            .read(true)
-            .open("/dev/bpf0")
-            .is_ok()
+    if is_root {
+        return true;
+    }
+
+    for idx in 0..=255u16 {
+        let path = format!("/dev/bpf{idx}");
+        match std::fs::OpenOptions::new().read(true).open(&path) {
+            Ok(_) => return true,
+            // EBUSY (16) means another process owns this /dev/bpfN node; try the next free node.
+            Err(e) if e.raw_os_error() == Some(16) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => {}
+        }
+    }
+    false
 }
 
 pub fn enumerate_adapters() -> Vec<WirelessAdapter> {
@@ -143,6 +153,19 @@ pub fn set_channel(iface: &str, channel: u32) -> Result<(), ActionableCaptureErr
             requires_elevation: false,
         });
     }
+    if channel == 0 || channel > 255 {
+        return Err(ActionableCaptureError {
+            what_happened: format!("Unsupported macOS channel number {channel}."),
+            why_it_happened:
+                "macOS wireless tools accept IEEE 802.11 channel numbers (1..=255), not MHz frequencies."
+                    .into(),
+            what_to_do_next:
+                "Select a 2.4 GHz / 5 GHz channel (1..=255) or stream via Remote Linux Sensor ('ssh://' / 'tcp://')."
+                    .into(),
+            can_fallback_to_offline: true,
+            requires_elevation: false,
+        });
+    }
 
     if Path::new(AIRPORT_BIN).exists() {
         let out = Command::new(AIRPORT_BIN)
@@ -152,7 +175,11 @@ pub fn set_channel(iface: &str, channel: u32) -> Result<(), ActionableCaptureErr
         if let Ok(o) = out
             && o.status.success()
         {
-            return Ok(());
+            let stdout_lower = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
+            let stderr_lower = String::from_utf8_lossy(&o.stderr).to_ascii_lowercase();
+            if !stdout_lower.contains("deprecated") && !stderr_lower.contains("deprecated") {
+                return Ok(());
+            }
         }
     }
 

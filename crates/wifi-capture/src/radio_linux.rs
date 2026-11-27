@@ -88,21 +88,30 @@ pub(crate) fn is_effective_root() -> bool {
         .is_some_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "0")
 }
 
+/// Extracts a Linux kernel capability hex bitmask from `/proc/self/status` for `key` (e.g. `"CapEff:"`).
+pub(crate) fn parse_proc_cap_mask(status: &str, key: &str) -> u64 {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix(key)
+            && let Ok(mask) = u64::from_str_radix(rest.trim(), 16)
+        {
+            return mask;
+        }
+    }
+    0
+}
+
 /// Returns `true` when the current process holds effective root OR both `CAP_NET_ADMIN` (12)
-/// and `CAP_NET_RAW` (13) in `/proc/self/status` `CapEff:` (e.g. `systemd` `AmbientCapabilities=`).
+/// and `CAP_NET_RAW` (13) in `/proc/self/status` `CapEff:` AND `CapAmb:` (so child tools like
+/// `ip` and `iw` inherit the required capabilities).
 pub fn has_capture_privileges() -> bool {
     if is_effective_root() {
         return true;
     }
     if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("CapEff:")
-                && let Ok(mask) = u64::from_str_radix(rest.trim(), 16)
-            {
-                const REQUIRED: u64 = (1u64 << 12) | (1u64 << 13);
-                return (mask & REQUIRED) == REQUIRED;
-            }
-        }
+        const REQUIRED: u64 = (1u64 << 12) | (1u64 << 13);
+        let eff = parse_proc_cap_mask(&status, "CapEff:");
+        let amb = parse_proc_cap_mask(&status, "CapAmb:");
+        return (eff & REQUIRED) == REQUIRED && (amb & REQUIRED) == REQUIRED;
     }
     false
 }
@@ -216,12 +225,12 @@ fn collect_unbound_recoverable_usb(bound_usb_dirs: &BTreeSet<PathBuf>) -> Vec<Ra
         };
 
         let hw_label = read_hw_label(&canon).unwrap_or_else(|| (*fallback_label).to_owned());
-        let recover_id = format!("usb-recover:{vid}:{pid}");
+        let recover_id = format!("usb-recover:{vid}:{pid}:{name}");
 
         out.push(RankedAdapter {
             adapter: WirelessAdapter {
                 id_guid: recover_id.clone(),
-                name: format!("USB {vid}:{pid} (Driver Recovery)"),
+                name: format!("USB {vid}:{pid} ({name}, Driver Recovery)"),
                 description: format!("{hw_label} — USB {vid}:{pid} ({driver_mod} recovery needed)"),
                 npf_device_name: recover_id,
                 current_mode: CaptureMode::Normal,
@@ -283,8 +292,11 @@ pub fn enumerate_adapters() -> Vec<WirelessAdapter> {
             let is_connected =
                 !is_mon && read_trimmed(&entry.path().join("operstate")).is_some_and(|s| s == "up");
             let current_channel = parse_iw_channel(&iface);
+            let monitor_supported = query_phy_supports_monitor(&iface).unwrap_or(true);
 
-            let status_note = if is_connected {
+            let status_note = if !monitor_supported {
+                format!("Linux {driver} — phy does not list nl80211 '* monitor' interface mode")
+            } else if is_connected {
                 format!(
                     "Linux {driver} — Active network connection (Monitor Mode may disconnect Wi-Fi)"
                 )
@@ -304,7 +316,7 @@ pub fn enumerate_adapters() -> Vec<WirelessAdapter> {
                         CaptureMode::Normal
                     },
                     current_channel,
-                    monitor_supported: true,
+                    monitor_supported,
                     status_note,
                 },
                 is_usb,
@@ -346,15 +358,31 @@ fn validate_adapter_ident(ident: &str) -> Result<(), ActionableCaptureError> {
     }
 }
 
-/// Ensures an adapter ID (including `usb-recover:<vid>:<pid>` entries) has an active kernel netdev.
+pub(crate) fn usb_unload_chain_for_driver(target_driver: &str) -> &'static [&'static str] {
+    match target_driver {
+        "mt76x2u" => &["mt76x2u", "mt76x2_common", "mt76x02_usb", "mt76_usb"],
+        "mt76x0u" => &["mt76x0u", "mt76x0_common", "mt76x02_usb", "mt76_usb"],
+        "mt7663u" => &[
+            "mt7663u",
+            "mt7663_usb_sdio_common",
+            "mt7615_common",
+            "mt76_usb",
+        ],
+        "mt7921u" => &["mt7921u", "mt7921_common", "mt792x_usb", "mt76_usb"],
+        _ => &["mt76_usb"],
+    }
+}
+
+/// Ensures an adapter ID (including `usb-recover:<vid>:<pid>[:<port>]` entries) has an active kernel netdev.
 ///
-/// Must be called with root/`CAP_SYS_MODULE` privileges when recovery is required.
+/// Must be called with root (`UID 0`) privileges when recovery is required.
 pub fn ensure_usb_driver_ready(adapter_id: &str) -> Result<String, ActionableCaptureError> {
     validate_adapter_ident(adapter_id)?;
     let Some(rest) = adapter_id.strip_prefix("usb-recover:") else {
         return Ok(adapter_id.to_owned());
     };
-    let Some((vid, pid)) = rest.split_once(':') else {
+    let mut parts = rest.split(':');
+    let (Some(vid), Some(pid)) = (parts.next(), parts.next()) else {
         return Err(ActionableCaptureError {
             what_happened: format!("Invalid USB recovery identifier: {adapter_id}"),
             why_it_happened: "Could not parse USB Vendor:Product ID.".into(),
@@ -362,6 +390,19 @@ pub fn ensure_usb_driver_ready(adapter_id: &str) -> Result<String, ActionableCap
             can_fallback_to_offline: true,
             requires_elevation: false,
         });
+    };
+    let target_port = match parts.next() {
+        Some(p) if !p.is_empty() && parts.next().is_none() => Some(p),
+        None => None,
+        Some(_) => {
+            return Err(ActionableCaptureError {
+                what_happened: format!("Invalid USB recovery identifier: {adapter_id}"),
+                why_it_happened: "Malformed USB port segment in recovery ID.".into(),
+                what_to_do_next: "Refresh the adapter list and try again.".into(),
+                can_fallback_to_offline: true,
+                requires_elevation: false,
+            });
+        }
     };
 
     let Some((_, _, _, target_driver)) = RECOVERABLE_MT76_USB
@@ -380,6 +421,18 @@ pub fn ensure_usb_driver_ready(adapter_id: &str) -> Result<String, ActionableCap
         });
     };
 
+    if !is_effective_root() {
+        return Err(ActionableCaptureError {
+            what_happened: format!("USB driver recovery for {vid}:{pid} requires root privileges."),
+            why_it_happened:
+                "Reloading kernel modules and writing USB sysfs authorization requires UID 0 (CAP_NET_RAW/CAP_NET_ADMIN alone is insufficient)."
+                    .into(),
+            what_to_do_next: "Allow elevation (pkexec / sudo) or start RadAir as root.".into(),
+            can_fallback_to_offline: true,
+            requires_elevation: true,
+        });
+    }
+
     // Update active runtime parameter if mt76_usb is already loaded; pass disable_usb_sg=1 via modprobe.
     let sg_param = Path::new("/sys/module/mt76_usb/parameters/disable_usb_sg");
     if sg_param.exists() {
@@ -387,19 +440,14 @@ pub fn ensure_usb_driver_ready(adapter_id: &str) -> Result<String, ActionableCap
     }
 
     let modprobe = resolve_tool("modprobe");
-    let _ = Command::new(&modprobe)
-        .args([
-            "-r",
-            target_driver,
-            "mt76x2u",
-            "mt76x2_common",
-            "mt76x02_usb",
-            "mt76_usb",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    for module_name in usb_unload_chain_for_driver(target_driver) {
+        let _ = Command::new(&modprobe)
+            .args(["-r", module_name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
     let _ = Command::new(&modprobe)
         .args(["mt76_usb", "disable_usb_sg=1"])
         .stdin(Stdio::null())
@@ -413,33 +461,36 @@ pub fn ensure_usb_driver_ready(adapter_id: &str) -> Result<String, ActionableCap
         .stderr(Stdio::null())
         .status();
 
-    // Find the matching USB device directory and re-authorize if still unbound.
+    // Find matching unbound USB device directory (skipping already-bound siblings) and re-authorize.
     if let Ok(entries) = std::fs::read_dir("/sys/bus/usb/devices") {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.contains(':') || name.starts_with("usb") {
                 continue;
             }
+            if target_port.is_some_and(|port| port != name) {
+                continue;
+            }
             let dev_dir = entry.path();
             let v = read_trimmed(&dev_dir.join("idVendor")).map(|s| s.to_ascii_lowercase());
             let p = read_trimmed(&dev_dir.join("idProduct")).map(|s| s.to_ascii_lowercase());
             if v.as_deref() == Some(vid) && p.as_deref() == Some(pid) {
-                if !usb_device_has_netdev(&dev_dir) {
-                    let auth = dev_dir.join("authorized");
-                    if auth.exists() {
-                        let _ = std::fs::write(&auth, "0\n");
-                        std::thread::sleep(Duration::from_millis(250));
-                        let _ = std::fs::write(&auth, "1\n");
-                    }
+                if usb_device_has_netdev(&dev_dir) {
+                    continue;
                 }
-                break;
+                let auth = dev_dir.join("authorized");
+                if auth.exists() {
+                    let _ = std::fs::write(&auth, "0\n");
+                    std::thread::sleep(Duration::from_millis(250));
+                    let _ = std::fs::write(&auth, "1\n");
+                }
             }
         }
     }
 
     let deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < deadline {
-        if let Some(iface) = find_bound_iface_for_usb(vid, pid) {
+        if let Some(iface) = find_bound_iface_for_usb(vid, pid, target_port) {
             return Ok(iface);
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -457,7 +508,7 @@ pub fn ensure_usb_driver_ready(adapter_id: &str) -> Result<String, ActionableCap
     })
 }
 
-fn find_bound_iface_for_usb(vid: &str, pid: &str) -> Option<String> {
+fn find_bound_iface_for_usb(vid: &str, pid: &str, target_port: Option<&str>) -> Option<String> {
     let entries = std::fs::read_dir("/sys/class/net").ok()?;
     for entry in entries.flatten() {
         let iface = entry.file_name().to_string_lossy().into_owned();
@@ -465,6 +516,11 @@ fn find_bound_iface_for_usb(vid: &str, pid: &str) -> Option<String> {
             continue;
         }
         if let Some(usb_root) = find_usb_device_root(&entry.path().join("device")) {
+            if let Some(port) = target_port
+                && usb_root.file_name().and_then(|n| n.to_str()) != Some(port)
+            {
+                continue;
+            }
             let v = read_trimmed(&usb_root.join("idVendor")).map(|s| s.to_ascii_lowercase());
             let p = read_trimmed(&usb_root.join("idProduct")).map(|s| s.to_ascii_lowercase());
             if v.as_deref() == Some(vid) && p.as_deref() == Some(pid) {
@@ -493,12 +549,13 @@ pub fn set_monitor_mode(iface: &str, mode: CaptureMode) -> Result<(), Actionable
     let down_out = run_priv_cmd_output("ip", &["link", "set", iface, "down"]);
     let iw_out = run_priv_cmd_output("iw", &["dev", iface, "set", "type", target]);
     let up_out = run_priv_cmd_output("ip", &["link", "set", iface, "up"]);
-    if mode == CaptureMode::Monitor
-        && iw_out.as_ref().is_ok_and(|o| o.status.success())
-        && !up_out.as_ref().is_ok_and(|o| o.status.success())
-    {
-        // Cleanly roll back monitor transition if link bring-up failed so NM regains control.
-        let _ = run_priv_cmd_output("iw", &["dev", iface, "set", "type", "managed"]);
+    let iw_ok = iw_out.as_ref().is_ok_and(|o| o.status.success());
+    let up_ok = up_out.as_ref().is_ok_and(|o| o.status.success());
+    if mode == CaptureMode::Monitor && (!iw_ok || !up_ok) {
+        // Cleanly roll back managed state, link up, and NetworkManager control if either step failed.
+        if iw_ok {
+            let _ = run_priv_cmd_output("iw", &["dev", iface, "set", "type", "managed"]);
+        }
         let _ = run_priv_cmd_output("ip", &["link", "set", iface, "up"]);
         let _ = Command::new(&nmcli)
             .args(["device", "set", iface, "managed", "yes"])
@@ -576,6 +633,53 @@ pub fn set_monitor_mode(iface: &str, mode: CaptureMode) -> Result<(), Actionable
             requires_elevation: false,
         }),
     }
+}
+
+/// Parses `iw phy <phy> info` text and returns `true` when `Supported interface modes:` lists `* monitor`.
+pub(crate) fn parse_iw_phy_supports_monitor(iw_phy_info: &str) -> bool {
+    let mut in_modes = false;
+    for raw_line in iw_phy_info.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed == "Supported interface modes:" {
+            in_modes = true;
+            continue;
+        }
+        if in_modes {
+            if let Some(mode_entry) = trimmed.strip_prefix('*') {
+                if mode_entry.trim().eq_ignore_ascii_case("monitor") {
+                    return true;
+                }
+            } else if !trimmed.is_empty() {
+                in_modes = false;
+            }
+        }
+    }
+    false
+}
+
+fn query_phy_supports_monitor(iface: &str) -> Option<bool> {
+    if !is_safe_adapter_ident(iface) {
+        return None;
+    }
+    let phy_path = Path::new("/sys/class/net")
+        .join(iface)
+        .join("phy80211")
+        .join("name");
+    let phy_name = read_trimmed(&phy_path)?;
+    if !is_safe_adapter_ident(&phy_name) {
+        return None;
+    }
+    let out = Command::new(resolve_tool("iw"))
+        .args(["phy", &phy_name, "info"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(parse_iw_phy_supports_monitor(&String::from_utf8_lossy(
+        &out.stdout,
+    )))
 }
 
 /// Parses `iw phy <phy> info` text and returns supported, non-disabled channel numbers (2.4/5 GHz)
@@ -829,5 +933,27 @@ Wiphy phy1
 \t\t\t* 6055.0 MHz [21] (disabled)
 ";
         assert_eq!(parse_iw_phy_supported_channels(phy_6e_info), vec![5975]);
+    }
+
+    #[test]
+    fn parses_capabilities_phy_monitor_and_usb_unload_chains() {
+        let proc_ok = "Name:\tradair\nCapEff:\t0000000000003000\nCapAmb:\t0000000000003000\n";
+        assert_eq!(parse_proc_cap_mask(proc_ok, "CapEff:"), 0x3000);
+        assert_eq!(parse_proc_cap_mask(proc_ok, "CapAmb:"), 0x3000);
+
+        let proc_no_amb = "Name:\tradair\nCapEff:\t0000000000003000\nCapAmb:\t0000000000000000\n";
+        assert_eq!(parse_proc_cap_mask(proc_no_amb, "CapAmb:"), 0);
+
+        let phy_with_mon =
+            "\tSupported interface modes:\n\t\t * managed\n\t\t * AP\n\t\t * monitor\n\tBand 1:\n";
+        assert!(parse_iw_phy_supports_monitor(phy_with_mon));
+
+        let phy_no_mon = "\tSupported interface modes:\n\t\t * managed\n\tsoftware interface modes (can always be added):\n\t\t * AP/VLAN\n";
+        assert!(!parse_iw_phy_supports_monitor(phy_no_mon));
+
+        assert_eq!(usb_unload_chain_for_driver("mt76x2u")[0], "mt76x2u");
+        assert_eq!(usb_unload_chain_for_driver("mt76x0u")[0], "mt76x0u");
+        assert_eq!(usb_unload_chain_for_driver("mt7663u")[0], "mt7663u");
+        assert_eq!(usb_unload_chain_for_driver("mt7921u")[0], "mt7921u");
     }
 }

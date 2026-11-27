@@ -17,19 +17,27 @@ wifi-core = { path = "../crates/wifi-core" }
 [[bin]]
 name = "fuzz_radiotap_ieee80211"
 path = "fuzz_targets/fuzz_radiotap_ieee80211.rs"
+test = false
+bench = false
 doc = false
 
 [[bin]]
 name = "fuzz_pcap_ingest"
 path = "fuzz_targets/fuzz_pcap_ingest.rs"
+test = false
+bench = false
 doc = false
 
 [[bin]]
 name = "fuzz_filter_json"
 path = "fuzz_targets/fuzz_filter_json.rs"
+test = false
+bench = false
 doc = false
 
 [[bin]]
 name = "fuzz_wpa_decrypt"
 path = "fuzz_targets/fuzz_wpa_decrypt.rs"
+test = false
+bench = false
 doc = false

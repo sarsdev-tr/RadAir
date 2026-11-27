@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Safe, zero-panic IEEE 802.11 MAC frame slicer and normalized packet event emitter.
 
+use std::borrow::Cow;
+
 use crate::CoreError;
 use crate::airtime::{AirtimeResult, calculate_frame_airtime};
 use crate::ie::{ParsedIeList, parse_ies};
@@ -189,6 +191,58 @@ fn read_u64_le(slice: &[u8], offset: usize) -> Option<u64> {
     Some(u64::from_le_bytes(bytes))
 }
 
+/// Computes the 802.11 MAC header length (bytes) for Management and payload-bearing Data frames.
+pub fn mac_header_len(mpdu: &[u8]) -> Option<usize> {
+    if mpdu.len() < 24 {
+        return None;
+    }
+    let fc = u16::from_le_bytes([mpdu[0], mpdu[1]]);
+    let frame_type = (fc >> 2) & 0x03;
+    let subtype = (fc >> 4) & 0x0F;
+    let to_ds = (fc & 0x0100) != 0;
+    let from_ds = (fc & 0x0200) != 0;
+    let order = (fc & 0x8000) != 0;
+    match frame_type {
+        0 => Some(24 + if order { 4 } else { 0 }),
+        2 => {
+            if matches!(subtype, 4 | 12) {
+                return None; // Data Null / QoS Null carry no payload or datapad
+            }
+            let mut hdr_len = 24usize;
+            if to_ds && from_ds {
+                hdr_len += 6;
+            }
+            let is_qos = (subtype & 0x08) != 0;
+            if is_qos {
+                hdr_len += 2;
+                if order {
+                    hdr_len += 4;
+                }
+            }
+            Some(hdr_len)
+        }
+        _ => None,
+    }
+}
+
+/// Strips 32-bit Radiotap `F_DATAPAD` (`0x20`) alignment bytes between the 802.11 MAC header and payload.
+pub fn strip_mpdu_datapad(mpdu: &[u8], has_datapad: bool) -> Cow<'_, [u8]> {
+    if !has_datapad {
+        return Cow::Borrowed(mpdu);
+    }
+    let Some(hdr_len) = mac_header_len(mpdu) else {
+        return Cow::Borrowed(mpdu);
+    };
+    let pad = (4 - (hdr_len % 4)) % 4;
+    if pad == 0 || mpdu.len() < hdr_len + pad {
+        return Cow::Borrowed(mpdu);
+    }
+    let mut out = Vec::with_capacity(mpdu.len() - pad);
+    out.extend_from_slice(&mpdu[..hdr_len]);
+    out.extend_from_slice(&mpdu[hdr_len + pad..]);
+    Cow::Owned(out)
+}
+
 /// Parses a raw packet with Radiotap header (`DLT_IEEE802_11_RADIO`) into a [`ParsedFrame`].
 ///
 /// `prev_ampdu_ref` tracks the previous frame's Radiotap A-MPDU reference number so
@@ -204,17 +258,20 @@ pub fn parse_80211_frame(
         return Err(CoreError::TruncatedFrame("802.11 MAC header < 10 bytes"));
     }
 
-    let on_air_bytes = if rt.has_fcs_at_end {
-        mpdu_with_fcs.len()
-    } else {
-        mpdu_with_fcs.len() + 4
-    };
-
-    let mpdu = if rt.has_fcs_at_end && mpdu_with_fcs.len() >= 14 {
+    let mpdu_raw = if rt.has_fcs_at_end && mpdu_with_fcs.len() >= 14 {
         &mpdu_with_fcs[..mpdu_with_fcs.len() - 4]
     } else {
         mpdu_with_fcs
     };
+    let mpdu_cow = strip_mpdu_datapad(mpdu_raw, rt.has_datapad);
+    let mpdu = mpdu_cow.as_ref();
+    let datapad_bytes = mpdu_raw.len().saturating_sub(mpdu.len());
+    let on_air_bytes = if rt.has_fcs_at_end {
+        mpdu_with_fcs.len()
+    } else {
+        mpdu_with_fcs.len() + 4
+    }
+    .saturating_sub(datapad_bytes);
 
     let fc = u16::from_le_bytes([mpdu[0], mpdu[1]]);
     let frame_type = ((fc >> 2) & 0x03) as u8;
@@ -264,7 +321,9 @@ pub fn parse_80211_frame(
             let sta = if subtype == FrameSubtype::Beacon || subtype == FrameSubtype::ProbeResponse {
                 None
             } else {
-                transmitter.filter(|t| Some(*t) != bss)
+                transmitter.filter(|t| Some(*t) != bss).or_else(|| {
+                    receiver.filter(|r| !r.is_broadcast() && !r.is_multicast() && Some(*r) != bss)
+                })
             };
             (bss, sta)
         }
@@ -356,10 +415,11 @@ pub fn parse_80211_frame(
                 .unwrap_or(0);
         }
         if band == Band::Unknown && channel > 0 {
-            let has_6ghz_caps = parsed_ies
-                .ies
-                .iter()
-                .any(|ie| ie.tag_id == 0xFF && ie.ext_id == Some(59));
+            let has_6ghz_caps = parsed_ies.he_6ghz_primary_channel.is_some()
+                || parsed_ies
+                    .ies
+                    .iter()
+                    .any(|ie| ie.tag_id == 0xFF && ie.ext_id == Some(59));
             band = if has_6ghz_caps {
                 Band::Band6Ghz
             } else {

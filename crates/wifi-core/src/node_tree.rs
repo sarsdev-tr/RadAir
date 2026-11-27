@@ -77,7 +77,7 @@ impl BssidMetadata {
             vendor_short,
             ap_hostname: None,
             country_code: None,
-            security: SecurityLevel::Open,
+            security: SecurityLevel::Unknown,
             mfp_required: false,
             observed_securities: BTreeSet::new(),
             security_flap_detected: false,
@@ -206,10 +206,11 @@ impl BssidMetadata {
             self.channel = ch;
         }
         if self.band == Band::Unknown && self.channel > 0 {
-            let has_6ghz_caps = ies
-                .ies
-                .iter()
-                .any(|ie| ie.tag_id == 0xFF && ie.ext_id == Some(59));
+            let has_6ghz_caps = ies.he_6ghz_primary_channel.is_some()
+                || ies
+                    .ies
+                    .iter()
+                    .any(|ie| ie.tag_id == 0xFF && ie.ext_id == Some(59));
             self.band = if has_6ghz_caps {
                 Band::Band6Ghz
             } else {
@@ -345,23 +346,85 @@ impl NodeTree {
         wids_bssids: &std::collections::BTreeSet<MacAddr>,
     ) -> Self {
         let oui_db = OuiDatabase::embedded();
-        let mut channel_map: BTreeMap<(Band, u8), Vec<BssidNode>> = BTreeMap::new();
+        Self::build_with_wids_and_oui(
+            slice,
+            catalog,
+            filter,
+            warning_counts_by_bssid,
+            wids_bssids,
+            oui_db,
+        )
+    }
 
-        // Map client stats under their BSSID
-        let mut clients_by_bssid: BTreeMap<MacAddr, Vec<(MacAddr, AirtimeCounters)>> =
-            BTreeMap::new();
-        for (&(bssid, sta), counters) in &slice.by_station {
-            clients_by_bssid
-                .entry(bssid)
+    pub fn build_with_wids_and_oui(
+        slice: &TimeSliceSummary,
+        catalog: &BTreeMap<MacAddr, BssidMetadata>,
+        filter: &FilterQuery,
+        warning_counts_by_bssid: &BTreeMap<MacAddr, usize>,
+        wids_bssids: &std::collections::BTreeSet<MacAddr>,
+        oui_db: &OuiDatabase,
+    ) -> Self {
+        let mut channel_map: BTreeMap<(Band, u8), Vec<BssidNode>> = BTreeMap::new();
+        let bucket_us = if slice.bucket_duration_us > 0 {
+            slice.bucket_duration_us
+        } else {
+            crate::buckets::BUCKET_DURATION_US
+        };
+
+        let mut clients_by_ch_bssid: BTreeMap<
+            (Band, u8, MacAddr),
+            Vec<(MacAddr, AirtimeCounters)>,
+        > = BTreeMap::new();
+        for (&(band, ch, bssid, sta), counters) in &slice.by_channel_station {
+            clients_by_ch_bssid
+                .entry((band, ch, bssid))
                 .or_default()
                 .push((sta, counters.clone()));
         }
 
-        for (&bssid, counters) in &slice.by_bssid {
-            let meta = catalog
+        let mut clients_by_bssid: BTreeMap<MacAddr, Vec<(MacAddr, AirtimeCounters)>> =
+            BTreeMap::new();
+        if clients_by_ch_bssid.is_empty() {
+            for (&(bssid, sta), counters) in &slice.by_station {
+                clients_by_bssid
+                    .entry(bssid)
+                    .or_default()
+                    .push((sta, counters.clone()));
+            }
+        }
+
+        let entries: Vec<((Band, u8, MacAddr), &AirtimeCounters)> =
+            if !slice.by_channel_bssid.is_empty() {
+                slice
+                    .by_channel_bssid
+                    .iter()
+                    .map(|(&k, cnt)| (k, cnt))
+                    .collect()
+            } else {
+                slice
+                    .by_bssid
+                    .iter()
+                    .map(|(&bssid, cnt)| {
+                        let (band, ch) = catalog
+                            .get(&bssid)
+                            .map_or((Band::Unknown, 0), |m| (m.band, m.channel));
+                        ((band, ch, bssid), cnt)
+                    })
+                    .collect()
+            };
+
+        for ((band, channel, bssid), counters) in entries {
+            let mut meta = catalog
                 .get(&bssid)
                 .cloned()
-                .unwrap_or_else(|| BssidMetadata::from_bssid(bssid, Band::Unknown, 0));
+                .unwrap_or_else(|| BssidMetadata::from_bssid(bssid, band, channel));
+            if channel > 0 {
+                meta.band = band;
+                meta.channel = channel;
+            }
+            if let Some(entry) = oui_db.lookup_mac(bssid.0) {
+                meta.vendor_short.clone_from(&entry.short_name);
+            }
 
             let ch_key = (meta.band, meta.channel);
             let active_buckets = slice
@@ -370,11 +433,6 @@ impl NodeTree {
                 .copied()
                 .unwrap_or(1)
                 .max(1);
-            let bucket_us = if slice.bucket_duration_us > 0 {
-                slice.bucket_duration_us
-            } else {
-                crate::buckets::BUCKET_DURATION_US
-            };
             let active_window_us = (active_buckets * bucket_us).min(slice.window_us.max(bucket_us));
             let airtime_pct = ((counters.total_airtime_us as f64 / active_window_us.max(1) as f64)
                 * 100.0)
@@ -403,9 +461,11 @@ impl NodeTree {
                 continue;
             }
 
-            let mut clients: Vec<ClientNode> = clients_by_bssid
-                .remove(&bssid)
-                .unwrap_or_default()
+            let raw_clients = clients_by_ch_bssid
+                .remove(&(band, channel, bssid))
+                .or_else(|| clients_by_bssid.remove(&bssid))
+                .unwrap_or_default();
+            let mut clients: Vec<ClientNode> = raw_clients
                 .into_iter()
                 .map(|(sta, sta_cnt)| {
                     let sta_pct = ((sta_cnt.total_airtime_us as f64
