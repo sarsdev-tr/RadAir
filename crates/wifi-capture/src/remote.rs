@@ -11,7 +11,7 @@ use std::io::{BufReader, Read};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,20 +20,107 @@ use pcap_file::DataLink;
 
 use crate::{ActionableCaptureError, CaptureEvent};
 
+/// Remote Linux channel-hopping preset for `ssh://.../iface@hop:<band>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteHopBand {
+    Band24,
+    Band5,
+    All,
+}
+
 /// Parsed remote 802.11 sensor URI / pipe specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteSensorSpec {
-    /// Streams raw `.pcap` / `.pcapng` over TCP (`tcp://host:port`).
-    Tcp { host_port: String },
-    /// Launches `ssh` to run `tcpdump -y IEEE802_11_RADIO -w -` on a remote host (`ssh://[user@]host[:port]/iface[@channel]`).
+    /// Streams raw `.pcap` / `.pcapng` over TCP (`tcp://host:port[?reconnect=1]`).
+    Tcp {
+        host_port: String,
+        reconnect_on_eof: bool,
+    },
+    /// Launches `ssh` to run `tcpdump -y IEEE802_11_RADIO -w -` on a remote host
+    /// (`ssh://[user@]host[:port]/iface[@ch[/bw] | @hop:2.4g|5g|all][?key=/path&reconnect=1]`).
     Ssh {
         user_host: String,
         port: Option<u16>,
         iface: String,
         channel: Option<u32>,
+        width_mhz: Option<u16>,
+        hop_band: Option<RemoteHopBand>,
+        identity_file: Option<PathBuf>,
+        reconnect_on_eof: bool,
     },
     /// Streams from a local FIFO named pipe or capture file (`fifo:///path/to/pipe.pcap`).
     Fifo { path: PathBuf },
+}
+
+fn is_safe_identity_path(p: &str) -> bool {
+    !p.is_empty() && !p.starts_with('-') && !p.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+fn parse_remote_query(
+    raw: &str,
+    allow_key: bool,
+) -> Result<(&str, Option<PathBuf>, bool), ActionableCaptureError> {
+    let Some((base, query)) = raw.split_once('?') else {
+        return Ok((raw, None, false));
+    };
+    let mut identity_file: Option<PathBuf> = None;
+    let mut reconnect_on_eof = false;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = pair.split_once('=') else {
+            return Err(ActionableCaptureError {
+                what_happened: format!("Invalid query parameter '{pair}' in remote sensor URI."),
+                why_it_happened: "Expected key=value query syntax.".into(),
+                what_to_do_next: "Use e.g. '?key=/path/to/id_ed25519' or '?reconnect=1'.".into(),
+                can_fallback_to_offline: true,
+                requires_elevation: false,
+            });
+        };
+        match k {
+            "key" if allow_key => {
+                if !is_safe_identity_path(v) {
+                    return Err(ActionableCaptureError {
+                        what_happened: format!("Rejected unsafe SSH key path '{v}'."),
+                        why_it_happened: "Identity path cannot be empty, start with '-', or contain control characters.".into(),
+                        what_to_do_next: "Provide a valid file path such as '?key=/home/user/.ssh/id_ed25519'.".into(),
+                        can_fallback_to_offline: true,
+                        requires_elevation: false,
+                    });
+                }
+                identity_file = Some(PathBuf::from(v));
+            }
+            "reconnect" => match v {
+                "1" | "true" => reconnect_on_eof = true,
+                "0" | "false" => reconnect_on_eof = false,
+                _ => {
+                    return Err(ActionableCaptureError {
+                        what_happened: format!("Invalid '?reconnect={v}' parameter."),
+                        why_it_happened: "Expected '1', '0', 'true', or 'false'.".into(),
+                        what_to_do_next: "Use '?reconnect=1' to auto-reconnect on stream EOF."
+                            .into(),
+                        can_fallback_to_offline: true,
+                        requires_elevation: false,
+                    });
+                }
+            },
+            other => {
+                return Err(ActionableCaptureError {
+                    what_happened: format!("Unsupported remote sensor parameter '{other}'."),
+                    why_it_happened: "Unrecognized URI query option.".into(),
+                    what_to_do_next: if allow_key {
+                        "Supported ssh:// query options: 'key', 'reconnect'.".into()
+                    } else {
+                        "Supported tcp:// query option: 'reconnect'.".into()
+                    },
+                    can_fallback_to_offline: true,
+                    requires_elevation: false,
+                });
+            }
+        }
+    }
+    Ok((base, identity_file, reconnect_on_eof))
 }
 
 fn is_safe_ssh_target(s: &str) -> bool {
@@ -78,7 +165,8 @@ impl RemoteSensorSpec {
             });
         }
 
-        if let Some(rest) = trimmed.strip_prefix("tcp://") {
+        if let Some(rest_raw) = trimmed.strip_prefix("tcp://") {
+            let (rest, _, reconnect_on_eof) = parse_remote_query(rest_raw, false)?;
             let Some((host, port_str)) = rest.rsplit_once(':') else {
                 return Err(ActionableCaptureError {
                     what_happened: format!("Invalid TCP sensor URI: {trimmed}"),
@@ -108,6 +196,7 @@ impl RemoteSensorSpec {
             }
             return Ok(RemoteSensorSpec::Tcp {
                 host_port: rest.trim().to_owned(),
+                reconnect_on_eof,
             });
         }
 
@@ -133,14 +222,15 @@ impl RemoteSensorSpec {
             });
         }
 
-        if let Some(rest) = trimmed.strip_prefix("ssh://") {
+        if let Some(rest_raw) = trimmed.strip_prefix("ssh://") {
+            let (rest, identity_file, reconnect_on_eof) = parse_remote_query(rest_raw, true)?;
             let Some((authority, iface_part)) = rest.split_once('/') else {
                 return Err(ActionableCaptureError {
                     what_happened: format!("Invalid SSH sensor URI: {trimmed}"),
                     why_it_happened: "Expected '/<iface>' after '[user@]host[:port]'.".into(),
-                    what_to_do_next: "Use format 'ssh://root@192.168.1.50/wlan0' or 'ssh://root@192.168.1.50/wlan0@36'.".into(),
+                    what_to_do_next: "Use format 'ssh://root@192.168.1.50/wlan0', 'ssh://root@192.168.1.50/wlan0@36/80', or '@hop:all'.".into(),
                     can_fallback_to_offline: true,
-        requires_elevation: false,
+                    requires_elevation: false,
                 });
             };
 
@@ -179,37 +269,98 @@ impl RemoteSensorSpec {
                 None => host.to_owned(),
             };
 
-            let (iface, channel) = if let Some((iface_raw, ch_str)) = iface_part.split_once('@') {
-                let Ok(ch) = ch_str.parse::<u32>() else {
-                    return Err(ActionableCaptureError {
-                        what_happened: format!("Invalid remote channel in URI: {trimmed}"),
-                        why_it_happened: format!("'{ch_str}' is not a positive channel number."),
-                        what_to_do_next: "Specify e.g. '/wlan0@36' or omit '@channel'.".into(),
-                        can_fallback_to_offline: true,
-                        requires_elevation: false,
-                    });
-                };
-                if ch == 0 {
-                    return Err(ActionableCaptureError {
-                        what_happened: "Remote channel cannot be 0.".into(),
-                        why_it_happened: "Channel must be >= 1.".into(),
-                        what_to_do_next: "Use e.g. '@1', '@6', '@36'.".into(),
-                        can_fallback_to_offline: true,
-                        requires_elevation: false,
-                    });
+            let (iface, channel, width_mhz, hop_band) = if let Some((iface_raw, target_str)) =
+                iface_part.split_once('@')
+            {
+                if target_str.to_ascii_lowercase().starts_with("hop:") {
+                    let band_str = &target_str[4..];
+                    let band = match band_str.to_ascii_lowercase().as_str() {
+                        "2.4g" | "24g" => RemoteHopBand::Band24,
+                        "5g" => RemoteHopBand::Band5,
+                        "all" => RemoteHopBand::All,
+                        _ => {
+                            return Err(ActionableCaptureError {
+                                what_happened: format!(
+                                    "Invalid remote hop band '@hop:{band_str}' in URI: {trimmed}"
+                                ),
+                                why_it_happened: "Expected '@hop:2.4g', '@hop:5g', or '@hop:all'."
+                                    .into(),
+                                what_to_do_next: "Use '/wlan0@hop:all' or '/wlan0@36/80'.".into(),
+                                can_fallback_to_offline: true,
+                                requires_elevation: false,
+                            });
+                        }
+                    };
+                    (iface_raw, None, None, Some(band))
+                } else {
+                    let (ch_str, bw_opt) = match target_str.split_once('/') {
+                        Some((c, b)) => (c, Some(b)),
+                        None => (target_str, None),
+                    };
+                    let Ok(ch) = ch_str.parse::<u32>() else {
+                        return Err(ActionableCaptureError {
+                            what_happened: format!("Invalid remote channel in URI: {trimmed}"),
+                            why_it_happened: format!(
+                                "'{ch_str}' is not a positive channel number."
+                            ),
+                            what_to_do_next:
+                                "Specify e.g. '/wlan0@36', '/wlan0@36/80', or '@hop:all'.".into(),
+                            can_fallback_to_offline: true,
+                            requires_elevation: false,
+                        });
+                    };
+                    if ch == 0 {
+                        return Err(ActionableCaptureError {
+                            what_happened: "Remote channel cannot be 0.".into(),
+                            why_it_happened: "Channel must be >= 1.".into(),
+                            what_to_do_next: "Use e.g. '@1', '@6', '@36/80'.".into(),
+                            can_fallback_to_offline: true,
+                            requires_elevation: false,
+                        });
+                    }
+                    let width_mhz = if let Some(bw_str) = bw_opt {
+                        let Ok(bw) = bw_str.parse::<u16>() else {
+                            return Err(ActionableCaptureError {
+                                what_happened: format!(
+                                    "Invalid channel width '/{bw_str}' in URI: {trimmed}"
+                                ),
+                                why_it_happened:
+                                    "Valid channel widths are 20, 40, 80, 160, or 320 MHz.".into(),
+                                what_to_do_next: "Use e.g. '@36/80' or omit '/width'.".into(),
+                                can_fallback_to_offline: true,
+                                requires_elevation: false,
+                            });
+                        };
+                        if !matches!(bw, 20 | 40 | 80 | 160 | 320) {
+                            return Err(ActionableCaptureError {
+                                what_happened: format!(
+                                    "Unsupported channel width '{bw}' MHz in URI: {trimmed}"
+                                ),
+                                why_it_happened:
+                                    "Supported channel widths are 20, 40, 80, 160, and 320 MHz."
+                                        .into(),
+                                what_to_do_next: "Use e.g. '@36/80' or '@36/20'.".into(),
+                                can_fallback_to_offline: true,
+                                requires_elevation: false,
+                            });
+                        }
+                        Some(bw)
+                    } else {
+                        None
+                    };
+                    (iface_raw, Some(ch), width_mhz, None)
                 }
-                (iface_raw, Some(ch))
             } else {
-                (iface_part, None)
+                (iface_part, None, None, None)
             };
 
             if !is_safe_ssh_target(&user_host) || !is_safe_remote_iface(iface) {
                 return Err(ActionableCaptureError {
                     what_happened: format!("Rejected unsafe SSH sensor specification: {trimmed}"),
                     why_it_happened: "Host and interface names may only contain safe ASCII characters without shell metacharacters.".into(),
-                    what_to_do_next: "Use alphanumeric hostnames/IPs and interface names like 'ssh://pi@192.168.1.50/wlan0@36'.".into(),
+                    what_to_do_next: "Use alphanumeric hostnames/IPs and interface names like 'ssh://pi@192.168.1.50/wlan0@36/80'.".into(),
                     can_fallback_to_offline: true,
-        requires_elevation: false,
+                    requires_elevation: false,
                 });
             }
 
@@ -218,6 +369,10 @@ impl RemoteSensorSpec {
                 port,
                 iface: iface.to_owned(),
                 channel,
+                width_mhz,
+                hop_band,
+                identity_file,
+                reconnect_on_eof,
             });
         }
 
@@ -357,15 +512,18 @@ fn validate_radiotap_link(link: DataLink) -> Result<(), ActionableCaptureError> 
     }
 }
 
-/// Streams live Radiotap `.pcap` or `.pcapng` bytes from any [`Read`] source into `tx`.
-pub fn stream_live_pcap_reader<R: Read>(
+fn stream_live_pcap_reader_tracked<R: Read>(
     reader: R,
     stop_flag: &AtomicBool,
     tx: &Sender<CaptureEvent>,
+    packet_counter: &AtomicU64,
+    pending_reconnected: &AtomicBool,
 ) -> Result<u64, ActionableCaptureError> {
     struct RemoteVisitor<'a> {
         stop_flag: &'a AtomicBool,
         tx: &'a Sender<CaptureEvent>,
+        packet_counter: &'a AtomicU64,
+        pending_reconnected: &'a AtomicBool,
         total: u64,
     }
     impl wifi_core::CaptureVisitor for RemoteVisitor<'_> {
@@ -374,8 +532,14 @@ pub fn stream_live_pcap_reader<R: Read>(
         }
 
         fn on_frame(&mut self, ts_us: u64, data: &[u8]) -> std::ops::ControlFlow<()> {
+            if self.pending_reconnected.swap(false, Ordering::Relaxed) {
+                let _ = self
+                    .tx
+                    .send(CaptureEvent::Notice("Remote sensor reconnected.".into()));
+            }
             let ts_us = if ts_us > 0 { ts_us } else { crate::now_us() };
             self.total += 1;
+            self.packet_counter.fetch_add(1, Ordering::Relaxed);
             if self
                 .tx
                 .send(CaptureEvent::Packet {
@@ -394,6 +558,8 @@ pub fn stream_live_pcap_reader<R: Read>(
     let mut visitor = RemoteVisitor {
         stop_flag,
         tx,
+        packet_counter,
+        pending_reconnected,
         total: 0,
     };
     match wifi_core::visit_capture_reader_controlled(BufReader::new(reader), &mut visitor) {
@@ -413,47 +579,104 @@ pub fn stream_live_pcap_reader<R: Read>(
     }
 }
 
-/// Runs a blocking remote sensor capture (`tcp://`, `ssh://`, or `fifo://`) until `stop_flag` or EOF.
-pub fn run_remote_sensor_capture(
-    spec_str: &str,
-    stop_flag: &Arc<AtomicBool>,
+/// Streams live Radiotap `.pcap` or `.pcapng` bytes from any [`Read`] source into `tx`.
+pub fn stream_live_pcap_reader<R: Read>(
+    reader: R,
+    stop_flag: &AtomicBool,
     tx: &Sender<CaptureEvent>,
-) {
-    let spec = match RemoteSensorSpec::parse(spec_str) {
-        Ok(s) => s,
-        Err(err) => {
-            let _ = tx.send(CaptureEvent::Error(err));
-            return;
-        }
-    };
+) -> Result<u64, ActionableCaptureError> {
+    let counter = AtomicU64::new(0);
+    let pending = AtomicBool::new(false);
+    stream_live_pcap_reader_tracked(reader, stop_flag, tx, &counter, &pending)
+}
 
-    let started = std::time::Instant::now();
-    let result = match spec {
-        RemoteSensorSpec::Tcp { host_port } => {
-            let addrs: Vec<_> = match host_port.to_socket_addrs() {
-                Ok(it) => it.collect(),
-                Err(e) => {
-                    let _ = tx.send(CaptureEvent::Error(ActionableCaptureError {
-                        what_happened: format!(
-                            "Could not resolve remote TCP sensor '{host_port}'."
-                        ),
-                        why_it_happened: e.to_string(),
-                        what_to_do_next: "Verify hostname/IP and port, then retry.".into(),
-                        can_fallback_to_offline: true,
-                        requires_elevation: false,
-                    }));
-                    return;
+fn iw_channel_width_token(ch: u32, width_mhz: Option<u16>) -> &'static str {
+    match width_mhz {
+        Some(20) => " HT20",
+        Some(40) => {
+            if ch <= 7
+                || matches!(
+                    ch,
+                    36 | 44 | 52 | 60 | 100 | 108 | 116 | 124 | 132 | 140 | 149 | 157
+                )
+            {
+                " HT40+"
+            } else {
+                " HT40-"
+            }
+        }
+        Some(80) => " 80MHz",
+        Some(160) => " 160MHz",
+        Some(320) => " 320MHz",
+        _ => "",
+    }
+}
+
+pub(crate) fn build_ssh_remote_cmd(
+    iface: &str,
+    channel: Option<u32>,
+    width_mhz: Option<u16>,
+    hop_band: Option<RemoteHopBand>,
+) -> String {
+    let tune_cmd = match channel {
+        Some(ch) if ch >= 5955 => {
+            format!("iw dev {iface} set freq {ch} 2>/dev/null || true; ")
+        }
+        Some(ch) => {
+            let bw = iw_channel_width_token(ch, width_mhz);
+            format!("iw dev {iface} set channel {ch}{bw} 2>/dev/null || true; ")
+        }
+        None => String::new(),
+    };
+    let hop_setup = match hop_band {
+        Some(band) => {
+            let list = match band {
+                RemoteHopBand::Band24 => "1 6 11 2 7 3 8 4 9 5 10",
+                RemoteHopBand::Band5 => {
+                    "36 40 44 48 149 153 157 161 52 56 60 64 100 104 108 112 116 120 124 128 132 136 140"
+                }
+                RemoteHopBand::All => {
+                    "1 6 11 36 40 44 48 149 153 157 161 2 7 3 8 4 9 5 10 52 56 60 64 100 104 108 112 116 120 124 128 132 136 140"
                 }
             };
+            format!(
+                "(while kill -0 \"$PID\" 2>/dev/null; do for ch in {list}; do iw dev {iface} set channel \"$ch\" 2>/dev/null || iw dev {iface} set freq \"$ch\" 2>/dev/null || true; sleep 0.25; done; done) & HOP_PID=$!; "
+            )
+        }
+        None => String::new(),
+    };
+    format!(
+        "cleanup() {{ if [ -n \"${{HOP_PID:-}}\" ]; then kill \"$HOP_PID\" 2>/dev/null || true; fi; if [ -n \"${{PID:-}}\" ]; then kill \"$PID\" 2>/dev/null || true; fi; iw dev {iface} set type managed 2>/dev/null || true; ip link set {iface} up 2>/dev/null || true; }}; trap cleanup EXIT INT TERM HUP; ip link set {iface} down 2>/dev/null || true; iw dev {iface} set type monitor 2>/dev/null || true; ip link set {iface} up 2>/dev/null || true; {tune_cmd}tcpdump -i {iface} -U -s 65535 -y IEEE802_11_RADIO -w - & PID=$!; {hop_setup}wait \"$PID\""
+    )
+}
+
+fn run_single_remote_session(
+    spec: &RemoteSensorSpec,
+    stop_flag: &Arc<AtomicBool>,
+    tx: &Sender<CaptureEvent>,
+    packet_counter: &AtomicU64,
+    pending_reconnected: &AtomicBool,
+) -> Result<u64, ActionableCaptureError> {
+    match spec {
+        RemoteSensorSpec::Tcp { host_port, .. } => {
+            let addrs: Vec<_> = host_port
+                .to_socket_addrs()
+                .map_err(|e| ActionableCaptureError {
+                    what_happened: format!("Could not resolve remote TCP sensor '{host_port}'."),
+                    why_it_happened: e.to_string(),
+                    what_to_do_next: "Verify hostname/IP and port, then retry.".into(),
+                    can_fallback_to_offline: true,
+                    requires_elevation: false,
+                })?
+                .collect();
             if addrs.is_empty() {
-                let _ = tx.send(CaptureEvent::Error(ActionableCaptureError {
+                return Err(ActionableCaptureError {
                     what_happened: format!("No socket address resolved for '{host_port}'."),
                     why_it_happened: "DNS/address resolution returned zero endpoints.".into(),
                     what_to_do_next: "Use an explicit IPv4/IPv6 address and port.".into(),
                     can_fallback_to_offline: true,
                     requires_elevation: false,
-                }));
-                return;
+                });
             }
             let mut connected = None;
             let mut last_err = None;
@@ -472,7 +695,7 @@ pub fn run_remote_sensor_capture(
                 let err_msg = last_err
                     .map(|e| e.to_string())
                     .unwrap_or_else(|| "connection failed".to_owned());
-                let _ = tx.send(CaptureEvent::Error(ActionableCaptureError {
+                return Err(ActionableCaptureError {
                     what_happened: format!("Failed to connect to TCP sensor {last_addr}."),
                     why_it_happened: err_msg,
                     what_to_do_next: format!(
@@ -481,48 +704,50 @@ pub fn run_remote_sensor_capture(
                     ),
                     can_fallback_to_offline: true,
                     requires_elevation: false,
-                }));
-                return;
+                });
             };
             let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
             let wrapped = StopAwareReader {
                 inner: stream,
                 stop_flag: Arc::clone(stop_flag),
             };
-            stream_live_pcap_reader(wrapped, stop_flag, tx)
+            stream_live_pcap_reader_tracked(
+                wrapped,
+                stop_flag,
+                tx,
+                packet_counter,
+                pending_reconnected,
+            )
         }
         RemoteSensorSpec::Fifo { path } => {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
-                let file = match std::fs::OpenOptions::new()
+                let file = std::fs::OpenOptions::new()
                     .read(true)
                     .custom_flags(UNIX_O_NONBLOCK)
-                    .open(&path)
-                {
-                    Ok(f) => f,
-                    Err(e) => {
-                        let _ = tx.send(CaptureEvent::Error(ActionableCaptureError {
-                            what_happened: format!(
-                                "Failed to open FIFO / pipe '{}'.",
-                                path.display()
-                            ),
-                            why_it_happened: e.to_string(),
-                            what_to_do_next:
-                                "Create the named pipe ('mkfifo /tmp/radair.pcap') and ensure permissions match."
-                                    .into(),
-                            can_fallback_to_offline: true,
-                            requires_elevation: false,
-                        }));
-                        return;
-                    }
-                };
+                    .open(path)
+                    .map_err(|e| ActionableCaptureError {
+                        what_happened: format!("Failed to open FIFO / pipe '{}'.", path.display()),
+                        why_it_happened: e.to_string(),
+                        what_to_do_next:
+                            "Create the named pipe ('mkfifo /tmp/radair.pcap') and ensure permissions match."
+                                .into(),
+                        can_fallback_to_offline: true,
+                        requires_elevation: false,
+                    })?;
                 let fifo_reader = NonBlockingFifoReader {
                     file,
                     stop_flag: Arc::clone(stop_flag),
                     saw_any_byte: false,
                 };
-                stream_live_pcap_reader(fifo_reader, stop_flag, tx)
+                stream_live_pcap_reader_tracked(
+                    fifo_reader,
+                    stop_flag,
+                    tx,
+                    packet_counter,
+                    pending_reconnected,
+                )
             }
             #[cfg(not(unix))]
             {
@@ -546,44 +771,36 @@ pub fn run_remote_sensor_capture(
             port,
             iface,
             channel,
+            width_mhz,
+            hop_band,
+            identity_file,
+            ..
         } => {
-            let tune_cmd = match channel {
-                Some(ch) if ch >= 5955 => {
-                    format!("iw dev {iface} set freq {ch} 2>/dev/null || true; ")
-                }
-                Some(ch) => format!("iw dev {iface} set channel {ch} 2>/dev/null || true; "),
-                None => String::new(),
-            };
-            let remote_cmd = format!(
-                "cleanup() {{ if [ -n \"${{PID:-}}\" ]; then kill \"$PID\" 2>/dev/null || true; fi; iw dev {iface} set type managed 2>/dev/null || true; ip link set {iface} up 2>/dev/null || true; }}; trap cleanup EXIT INT TERM HUP; ip link set {iface} down 2>/dev/null || true; iw dev {iface} set type monitor 2>/dev/null || true; ip link set {iface} up 2>/dev/null || true; {tune_cmd}tcpdump -i {iface} -U -s 65535 -y IEEE802_11_RADIO -w - & PID=$!; wait \"$PID\""
-            );
+            let remote_cmd = build_ssh_remote_cmd(iface, *channel, *width_mhz, *hop_band);
             let mut cmd = Command::new("ssh");
             cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]);
             if let Some(p) = port {
                 cmd.args(["-p", &p.to_string()]);
             }
+            if let Some(key_path) = identity_file {
+                cmd.arg("-i").arg(key_path);
+            }
             cmd.arg("--")
-                .arg(&user_host)
+                .arg(user_host)
                 .arg(&remote_cmd)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
 
-            let mut child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = tx.send(CaptureEvent::Error(ActionableCaptureError {
-                        what_happened: format!("Failed to launch SSH remote sensor ({user_host})."),
-                        why_it_happened: e.to_string(),
-                        what_to_do_next:
-                            "Verify OpenSSH ('ssh') is installed in PATH with key-based login configured."
-                                .into(),
-                        can_fallback_to_offline: true,
-                        requires_elevation: false,
-                    }));
-                    return;
-                }
-            };
+            let mut child = cmd.spawn().map_err(|e| ActionableCaptureError {
+                what_happened: format!("Failed to launch SSH remote sensor ({user_host})."),
+                why_it_happened: e.to_string(),
+                what_to_do_next:
+                    "Verify OpenSSH ('ssh') is installed in PATH with key-based login configured."
+                        .into(),
+                can_fallback_to_offline: true,
+                requires_elevation: false,
+            })?;
 
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
@@ -610,7 +827,13 @@ pub fn run_remote_sensor_capture(
             let stderr_handle = crate::spawn_bounded_stderr_reader(stderr);
 
             let stream_res = if let Some(out) = stdout {
-                stream_live_pcap_reader(out, stop_flag, tx)
+                stream_live_pcap_reader_tracked(
+                    out,
+                    stop_flag,
+                    tx,
+                    packet_counter,
+                    pending_reconnected,
+                )
             } else {
                 Err(ActionableCaptureError {
                     what_happened: "SSH remote sensor opened without stdout pipe.".into(),
@@ -640,6 +863,106 @@ pub fn run_remote_sensor_capture(
                 }
                 err
             })
+        }
+    }
+}
+
+fn sleep_stop_aware(duration: Duration, stop_flag: &AtomicBool) -> bool {
+    let deadline = std::time::Instant::now() + duration;
+    while !stop_flag.load(Ordering::Relaxed) {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(50)));
+    }
+    false
+}
+
+/// Runs a blocking remote sensor capture (`tcp://`, `ssh://`, or `fifo://`) until `stop_flag` or EOF.
+///
+/// For `tcp://` and `ssh://`, mid-stream disconnects after at least one received packet trigger
+/// automatic exponential backoff reconnect (`1s -> 2s -> 4s -> 8s`, up to 4 attempts).
+pub fn run_remote_sensor_capture(
+    spec_str: &str,
+    stop_flag: &Arc<AtomicBool>,
+    tx: &Sender<CaptureEvent>,
+) {
+    let spec = match RemoteSensorSpec::parse(spec_str) {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = tx.send(CaptureEvent::Error(err));
+            return;
+        }
+    };
+
+    const MAX_RECONNECT_ATTEMPTS: usize = 4;
+    let started = std::time::Instant::now();
+    let packet_counter = AtomicU64::new(0);
+    let pending_reconnected = AtomicBool::new(false);
+    let can_reconnect = !matches!(spec, RemoteSensorSpec::Fifo { .. });
+    let reconnect_on_eof = match &spec {
+        RemoteSensorSpec::Tcp {
+            reconnect_on_eof, ..
+        }
+        | RemoteSensorSpec::Ssh {
+            reconnect_on_eof, ..
+        } => *reconnect_on_eof,
+        RemoteSensorSpec::Fifo { .. } => false,
+    };
+
+    let mut reconnect_attempts = 0usize;
+    let mut is_retry = false;
+
+    let result = loop {
+        if stop_flag.load(Ordering::Relaxed) {
+            break Ok(packet_counter.load(Ordering::Relaxed));
+        }
+        if is_retry {
+            let delay_s = 1u64 << (reconnect_attempts.saturating_sub(1)).min(3);
+            let _ = tx.send(CaptureEvent::Notice(format!(
+                "Remote sensor disconnected; reconnecting in {delay_s}s (attempt {reconnect_attempts}/{MAX_RECONNECT_ATTEMPTS})..."
+            )));
+            if !sleep_stop_aware(Duration::from_secs(delay_s), stop_flag) {
+                break Ok(packet_counter.load(Ordering::Relaxed));
+            }
+            pending_reconnected.store(true, Ordering::Relaxed);
+        }
+
+        let before = packet_counter.load(Ordering::Relaxed);
+        let session_res =
+            run_single_remote_session(&spec, stop_flag, tx, &packet_counter, &pending_reconnected);
+        let after = packet_counter.load(Ordering::Relaxed);
+        let delivered_this_session = after.saturating_sub(before);
+        if delivered_this_session > 0 {
+            reconnect_attempts = 0;
+        }
+
+        match session_res {
+            Ok(_) => {
+                if stop_flag.load(Ordering::Relaxed)
+                    || !can_reconnect
+                    || !reconnect_on_eof
+                    || after == 0
+                {
+                    break Ok(after);
+                }
+                reconnect_attempts += 1;
+                if reconnect_attempts > MAX_RECONNECT_ATTEMPTS {
+                    break Ok(after);
+                }
+                is_retry = true;
+            }
+            Err(err) => {
+                if stop_flag.load(Ordering::Relaxed) || !can_reconnect || after == 0 {
+                    break Err(err);
+                }
+                reconnect_attempts += 1;
+                if reconnect_attempts > MAX_RECONNECT_ATTEMPTS {
+                    break Err(err);
+                }
+                is_retry = true;
+            }
         }
     };
 
@@ -766,7 +1089,15 @@ mod tests {
         assert_eq!(
             RemoteSensorSpec::parse("tcp://192.168.1.50:5555").unwrap(),
             RemoteSensorSpec::Tcp {
-                host_port: "192.168.1.50:5555".into()
+                host_port: "192.168.1.50:5555".into(),
+                reconnect_on_eof: false,
+            }
+        );
+        assert_eq!(
+            RemoteSensorSpec::parse("tcp://192.168.1.50:5555?reconnect=1").unwrap(),
+            RemoteSensorSpec::Tcp {
+                host_port: "192.168.1.50:5555".into(),
+                reconnect_on_eof: true,
             }
         );
         assert_eq!(
@@ -776,6 +1107,39 @@ mod tests {
                 port: Some(2222),
                 iface: "wlan0".into(),
                 channel: Some(36),
+                width_mhz: None,
+                hop_band: None,
+                identity_file: None,
+                reconnect_on_eof: false,
+            }
+        );
+        assert_eq!(
+            RemoteSensorSpec::parse(
+                "ssh://pi@10.0.0.5/wlan1@36/80?key=/home/pi/.ssh/id_ed25519&reconnect=1"
+            )
+            .unwrap(),
+            RemoteSensorSpec::Ssh {
+                user_host: "pi@10.0.0.5".into(),
+                port: None,
+                iface: "wlan1".into(),
+                channel: Some(36),
+                width_mhz: Some(80),
+                hop_band: None,
+                identity_file: Some(PathBuf::from("/home/pi/.ssh/id_ed25519")),
+                reconnect_on_eof: true,
+            }
+        );
+        assert_eq!(
+            RemoteSensorSpec::parse("ssh://pi@10.0.0.5/wlan0@hop:2.4g").unwrap(),
+            RemoteSensorSpec::Ssh {
+                user_host: "pi@10.0.0.5".into(),
+                port: None,
+                iface: "wlan0".into(),
+                channel: None,
+                width_mhz: None,
+                hop_band: Some(RemoteHopBand::Band24),
+                identity_file: None,
+                reconnect_on_eof: false,
             }
         );
         assert_eq!(
@@ -791,7 +1155,17 @@ mod tests {
         assert!(RemoteSensorSpec::parse("ssh://-oProxyCommand=bad/wlan0").is_err());
         assert!(RemoteSensorSpec::parse("ssh://@10.0.0.5/wlan0").is_err());
         assert!(RemoteSensorSpec::parse("ssh://root@-badhost/wlan0").is_err());
+        assert!(RemoteSensorSpec::parse("ssh://pi@10.0.0.5/wlan0@36/60").is_err());
+        assert!(RemoteSensorSpec::parse("ssh://pi@10.0.0.5/wlan0@hop:invalid").is_err());
+        assert!(RemoteSensorSpec::parse("ssh://pi@10.0.0.5/wlan0?key=-oProxyCommand=bad").is_err());
         assert!(RemoteSensorSpec::parse("http://example.com").is_err());
+
+        let cmd_bw = build_ssh_remote_cmd("wlan0", Some(36), Some(80), None);
+        assert!(cmd_bw.contains("iw dev wlan0 set channel 36 80MHz"));
+        let cmd_hop = build_ssh_remote_cmd("wlan1", None, None, Some(RemoteHopBand::All));
+        assert!(cmd_hop.contains("HOP_PID=$!"));
+        assert!(cmd_hop.contains("kill \"$HOP_PID\""));
+        assert!(cmd_hop.contains("trap cleanup EXIT INT TERM HUP"));
     }
 
     #[test]
@@ -952,6 +1326,84 @@ mod tests {
             events.last(),
             Some(CaptureEvent::Completed {
                 total_packets: 0,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn tcp_remote_sensor_reconnects_after_midstream_drop_and_surfaces_notices() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral TCP port");
+        let port = listener.local_addr().unwrap().port();
+
+        let mut rt_ack = vec![0u8, 0, 8, 0, 0, 0, 0, 0];
+        rt_ack.extend_from_slice(&[0xD4, 0x00, 0x00, 0x00, 1, 2, 3, 4, 5, 6]);
+        let make_stream = |timestamps: &[u64]| -> Vec<u8> {
+            let mut bytes = Vec::new();
+            let mut w = PcapNgWriter::new(&mut bytes).unwrap();
+            let idb = InterfaceDescriptionBlock {
+                linktype: DataLink::IEEE802_11_RADIOTAP,
+                snaplen: 65535,
+                options: vec![InterfaceDescriptionOption::IfTsResol(9)],
+            };
+            w.write_block(&idb.into_block()).unwrap();
+            for &ts in timestamps {
+                let epb = EnhancedPacketBlock {
+                    interface_id: 0,
+                    timestamp: Duration::from_micros(ts),
+                    original_len: rt_ack.len() as u32,
+                    data: Cow::Borrowed(&rt_ack),
+                    options: vec![],
+                };
+                w.write_block(&epb.into_block()).unwrap();
+            }
+            drop(w);
+            bytes
+        };
+
+        // Connection 1 delivers 2 valid packets followed by a truncated EPB header (mid-stream drop -> Err)
+        let mut drop_stream = make_stream(&[1_000, 2_000]);
+        drop_stream.extend_from_slice(&[0x06, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00]);
+        let clean_stream = make_stream(&[3_000, 4_000]);
+
+        let server = std::thread::spawn(move || {
+            let (mut sock1, _) = listener.accept().expect("accept first tcp client");
+            sock1.write_all(&drop_stream).unwrap();
+            sock1.flush().unwrap();
+            drop(sock1);
+
+            let (mut sock2, _) = listener.accept().expect("accept reconnected tcp client");
+            sock2.write_all(&clean_stream).unwrap();
+            sock2.flush().unwrap();
+        });
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = crossbeam_channel::unbounded();
+        run_remote_sensor_capture(&format!("tcp://127.0.0.1:{port}"), &stop, &tx);
+        let _ = server.join();
+
+        let events: Vec<CaptureEvent> = rx.try_iter().collect();
+        let pkt_count = events
+            .iter()
+            .filter(|e| matches!(e, CaptureEvent::Packet { .. }))
+            .count();
+        assert_eq!(pkt_count, 4);
+        assert!(
+            events.iter().any(
+                |e| matches!(e, CaptureEvent::Notice(msg) if msg.contains("reconnecting in 1s"))
+            ),
+            "expected backoff Notice in {events:?}"
+        );
+        assert!(
+            events.iter().any(
+                |e| matches!(e, CaptureEvent::Notice(msg) if msg == "Remote sensor reconnected.")
+            ),
+            "expected reconnected Notice in {events:?}"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(CaptureEvent::Completed {
+                total_packets: 4,
                 ..
             })
         ));
