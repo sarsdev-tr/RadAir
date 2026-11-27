@@ -29,6 +29,7 @@ pub mod unexplained;
 pub mod vendor_ie;
 pub mod what_if;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read};
 
@@ -714,8 +715,123 @@ pub trait CaptureVisitor {
     }
 }
 
-/// Streams 802.11 Radiotap frames from a `.pcap` or `.pcapng` reader with stop control and
-/// optional SHB/IDB metadata callbacks, returning `(frame_count, stopped_early)`.
+/// Returns `true` if `link` is natively supported (`IEEE802_11_RADIOTAP`) or normalizable
+/// to Radiotap (`IEEE802_11` raw 802.11, `PPI` Per-Packet Information wrapping 802.11).
+pub fn is_supported_80211_datalink(link: DataLink) -> bool {
+    matches!(
+        link,
+        DataLink::IEEE802_11_RADIOTAP | DataLink::IEEE802_11 | DataLink::PPI
+    )
+}
+
+/// Normalizes a captured frame from `link` into an IEEE 802.11 Radiotap byte slice.
+///
+/// - `DataLink::IEEE802_11_RADIOTAP` is returned zero-copy (`Cow::Borrowed`).
+/// - `DataLink::IEEE802_11` (DLT 105) is prefixed with a minimal 8-byte Radiotap header.
+/// - `DataLink::PPI` (DLT 192, inner `pph_dlt == 105`) translates any `802.11-Common` (`0x0002`)
+///   channel frequency, flags, data rate, and dBm signal into a Radiotap header.
+pub fn normalize_frame_to_radiotap<'a>(link: DataLink, data: &'a [u8]) -> Option<Cow<'a, [u8]>> {
+    match link {
+        DataLink::IEEE802_11_RADIOTAP => Some(Cow::Borrowed(data)),
+        DataLink::IEEE802_11 => {
+            if data.len() < 10 {
+                return None;
+            }
+            let mut out = Vec::with_capacity(8 + data.len());
+            out.extend_from_slice(&[0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]);
+            out.extend_from_slice(data);
+            Some(Cow::Owned(out))
+        }
+        DataLink::PPI => {
+            if data.len() < 8 {
+                return None;
+            }
+            let pph_len = usize::from(u16::from_le_bytes([data[2], data[3]]));
+            let pph_dlt = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+            if pph_len < 8 || pph_len > data.len() || pph_dlt != 105 {
+                return None;
+            }
+            let payload = &data[pph_len..];
+            if payload.len() < 10 {
+                return None;
+            }
+
+            let mut ppi_flags: u16 = 0;
+            let mut rate_500kbps: u16 = 0;
+            let mut chan_freq: u16 = 0;
+            let mut chan_flags: u16 = 0;
+            let mut ant_sig: Option<i8> = None;
+
+            let mut pos = 8usize;
+            while pos + 4 <= pph_len {
+                let pfh_type = u16::from_le_bytes([data[pos], data[pos + 1]]);
+                let pfh_len = usize::from(u16::from_le_bytes([data[pos + 2], data[pos + 3]]));
+                let body_start = pos + 4;
+                let Some(body_end) = body_start.checked_add(pfh_len) else {
+                    break;
+                };
+                if body_end > pph_len {
+                    break;
+                }
+                if pfh_type == 2 && pfh_len >= 20 {
+                    let body = &data[body_start..body_end];
+                    ppi_flags = u16::from_le_bytes([body[8], body[9]]);
+                    rate_500kbps = u16::from_le_bytes([body[10], body[11]]);
+                    chan_freq = u16::from_le_bytes([body[12], body[13]]);
+                    chan_flags = u16::from_le_bytes([body[14], body[15]]);
+                    let sig = body[18] as i8;
+                    if sig != -128 {
+                        ant_sig = Some(sig);
+                    }
+                    break;
+                }
+                pos = body_end;
+            }
+
+            let mut out = Vec::with_capacity(16 + payload.len());
+            out.extend_from_slice(&[0u8; 8]);
+            let mut present: u32 = 0;
+
+            let mut rt_flags = 0u8;
+            if (ppi_flags & 0x0001) != 0 {
+                rt_flags |= 0x10; // FCS at end
+            }
+            if (ppi_flags & 0x0004) != 0 {
+                rt_flags |= 0x40; // Bad FCS
+            }
+            if rt_flags != 0 {
+                present |= 1 << 1;
+                out.push(rt_flags);
+            }
+            if (1..=255).contains(&rate_500kbps) {
+                present |= 1 << 2;
+                out.push(rate_500kbps as u8);
+            }
+            if chan_freq > 0 {
+                present |= 1 << 3;
+                if !out.len().is_multiple_of(2) {
+                    out.push(0);
+                }
+                out.extend_from_slice(&chan_freq.to_le_bytes());
+                out.extend_from_slice(&chan_flags.to_le_bytes());
+            }
+            if let Some(sig) = ant_sig {
+                present |= 1 << 5;
+                out.push(sig as u8);
+            }
+
+            let it_len = u16::try_from(out.len()).ok()?;
+            out[2..4].copy_from_slice(&it_len.to_le_bytes());
+            out[4..8].copy_from_slice(&present.to_le_bytes());
+            out.extend_from_slice(payload);
+            Some(Cow::Owned(out))
+        }
+        _ => None,
+    }
+}
+
+/// Streams 802.11 frames from a `.pcap` or `.pcapng` reader (Radiotap, raw 802.11, or PPI,
+/// normalized to Radiotap) with stop control and optional SHB/IDB metadata callbacks.
 pub fn visit_capture_reader_controlled<R: Read>(
     mut raw_reader: R,
     visitor: &mut impl CaptureVisitor,
@@ -743,8 +859,16 @@ pub fn visit_capture_reader_controlled<R: Read>(
         visitor.on_shb(reader.section());
         let mut interfaces: Vec<PcapNgIfaceMeta> = Vec::new();
         let mut count = 0usize;
+        let mut saw_supported_iface = false;
+        let mut first_unsupported_link: Option<DataLink> = None;
         while !visitor.should_stop() {
             let Some(block_res) = reader.next_block() else {
+                if count == 0
+                    && !saw_supported_iface
+                    && let Some(bad) = first_unsupported_link
+                {
+                    return Err(CoreError::UnsupportedDatalink(bad));
+                }
                 return Ok((count, false));
             };
             let block = match block_res {
@@ -764,10 +888,16 @@ pub fn visit_capture_reader_controlled<R: Read>(
                         )));
                     }
                     visitor.on_idb(&idb);
+                    if is_supported_80211_datalink(idb.linktype) {
+                        saw_supported_iface = true;
+                    } else {
+                        first_unsupported_link.get_or_insert(idb.linktype);
+                    }
                     interfaces.push(PcapNgIfaceMeta::from_idb(&idb));
                 }
                 Block::EnhancedPacket(epb) => {
                     let iface = if interfaces.is_empty() {
+                        saw_supported_iface = true;
                         PcapNgIfaceMeta {
                             linktype: DataLink::IEEE802_11_RADIOTAP,
                             tsresol: None,
@@ -781,13 +911,17 @@ pub fn visit_capture_reader_controlled<R: Read>(
                             ))
                         })?
                     };
-                    if iface.linktype != DataLink::IEEE802_11_RADIOTAP {
-                        return Err(CoreError::UnsupportedDatalink(iface.linktype));
+                    if !is_supported_80211_datalink(iface.linktype) {
+                        first_unsupported_link.get_or_insert(iface.linktype);
+                        continue;
                     }
+                    let Some(frame) = normalize_frame_to_radiotap(iface.linktype, &epb.data) else {
+                        continue;
+                    };
                     let raw_ticks = epb.timestamp.as_nanos().min(u128::from(u64::MAX)) as u64;
                     let ts_us = iface.epb_ts_us(raw_ticks);
                     count += 1;
-                    if visitor.on_frame(ts_us, &epb.data).is_break() {
+                    if visitor.on_frame(ts_us, &frame).is_break() {
                         return Ok((count, true));
                     }
                 }
@@ -796,11 +930,15 @@ pub fn visit_capture_reader_controlled<R: Read>(
                         .first()
                         .map(|m| m.linktype)
                         .unwrap_or(DataLink::IEEE802_11_RADIOTAP);
-                    if link != DataLink::IEEE802_11_RADIOTAP {
-                        return Err(CoreError::UnsupportedDatalink(link));
+                    if !is_supported_80211_datalink(link) {
+                        first_unsupported_link.get_or_insert(link);
+                        continue;
                     }
+                    let Some(frame) = normalize_frame_to_radiotap(link, &spb.data) else {
+                        continue;
+                    };
                     count += 1;
-                    if visitor.on_frame(0, &spb.data).is_break() {
+                    if visitor.on_frame(0, &frame).is_break() {
                         return Ok((count, true));
                     }
                 }
@@ -815,7 +953,7 @@ pub fn visit_capture_reader_controlled<R: Read>(
             Err(e) => return Err(CoreError::CaptureFormat(e.to_string())),
         };
         let link = reader.header().datalink;
-        if link != DataLink::IEEE802_11_RADIOTAP {
+        if !is_supported_80211_datalink(link) {
             return Err(CoreError::UnsupportedDatalink(link));
         }
         let mut count = 0usize;
@@ -828,9 +966,12 @@ pub fn visit_capture_reader_controlled<R: Read>(
                 Err(_) if visitor.should_stop() => return Ok((count, true)),
                 Err(e) => return Err(CoreError::CaptureFormat(e.to_string())),
             };
+            let Some(frame) = normalize_frame_to_radiotap(link, &pkt.data) else {
+                continue;
+            };
             let ts_us = pkt.timestamp.as_micros().min((u64::MAX / 2) as u128) as u64;
             count += 1;
-            if visitor.on_frame(ts_us, &pkt.data).is_break() {
+            if visitor.on_frame(ts_us, &frame).is_break() {
                 return Ok((count, true));
             }
         }
@@ -838,8 +979,8 @@ pub fn visit_capture_reader_controlled<R: Read>(
     }
 }
 
-/// Streams every 802.11 Radiotap frame from a `.pcap` or `.pcapng` reader, enforcing
-/// [`MAX_PCAPNG_INTERFACES`] and `DataLink::IEEE802_11_RADIOTAP`.
+/// Streams every 802.11 frame (Radiotap DLT 127, raw 802.11 DLT 105, or PPI DLT 192, normalized
+/// to Radiotap) from a `.pcap` or `.pcapng` reader, enforcing [`MAX_PCAPNG_INTERFACES`].
 pub fn visit_capture_reader<R: Read>(
     raw_reader: R,
     mut on_frame: impl FnMut(u64, &[u8]),

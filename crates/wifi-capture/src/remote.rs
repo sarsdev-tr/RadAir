@@ -341,12 +341,12 @@ impl Read for NonBlockingFifoReader {
 }
 
 fn validate_radiotap_link(link: DataLink) -> Result<(), ActionableCaptureError> {
-    if link == DataLink::IEEE802_11_RADIOTAP {
+    if wifi_core::is_supported_80211_datalink(link) {
         Ok(())
     } else {
         Err(ActionableCaptureError {
-            what_happened: format!("Remote stream is not 802.11 Radiotap ({link:?})."),
-            why_it_happened: "Live RF telemetry requires DLT_IEEE802_11_RADIO (127) headers."
+            what_happened: format!("Remote stream is not a supported 802.11 format ({link:?})."),
+            why_it_happened: "Live RF telemetry requires 802.11 Radiotap (DLT 127), raw 802.11 (DLT 105), or PPI (DLT 192)."
                 .into(),
             what_to_do_next:
                 "Ensure the remote tcpdump/sensor uses '-y IEEE802_11_RADIO' on a Monitor-mode interface."
