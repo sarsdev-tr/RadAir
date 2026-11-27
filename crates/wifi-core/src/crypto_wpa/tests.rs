@@ -606,3 +606,76 @@ fn zeroize_slice_wipes_key_material_buffer() {
     zeroize_slice(&mut secret);
     assert_eq!(secret, [0u8; 32]);
 }
+
+#[test]
+fn ccmp256_80211w_mfp_deauth_bip_mmie_and_igtk_extraction_work() {
+    let ap = MacAddr([0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33]);
+    let sta = MacAddr([0x10, 0x20, 0x30, 0x40, 0x50, 0x60]);
+
+    // 1. CCMP-256 Data roundtrip + tamper rejection
+    let tk256 = [0x42u8; 32];
+    let mut data_hdr = vec![0x08, 0x02, 0, 0];
+    data_hdr.extend_from_slice(&sta.0);
+    data_hdr.extend_from_slice(&ap.0);
+    data_hdr.extend_from_slice(&ap.0);
+    data_hdr.extend_from_slice(&[0x10, 0x00]);
+    let llc = vec![0xAA, 0xAA, 0x03, 0, 0, 0, 0x08, 0x06, 0, 1];
+    let mut enc256 = encrypt_ccmp256_mpdu(&data_hdr, [1, 0, 0, 0x20, 0, 0, 0, 0], &llc, &tk256)
+        .expect("encrypt ccmp256");
+    assert_eq!(decrypt_ccmp256_mpdu(&enc256, &tk256), Some(llc.clone()));
+    enc256[36] ^= 0x01;
+    assert_eq!(decrypt_ccmp256_mpdu(&enc256, &tk256), None);
+
+    // 2. Protected 802.11w Unicast Deauth decryption through Wpa2Decryptor
+    let mut dec = Wpa2Decryptor::default();
+    dec.register_tk_256(ap, sta, tk256);
+    let mut deauth_hdr = vec![0xC0, 0x00, 0, 0]; // Management Deauth (subtype 12)
+    deauth_hdr.extend_from_slice(&sta.0);
+    deauth_hdr.extend_from_slice(&ap.0);
+    deauth_hdr.extend_from_slice(&ap.0);
+    deauth_hdr.extend_from_slice(&[0x20, 0x00]);
+    let reason = [0x07, 0x00];
+    let enc_deauth =
+        encrypt_ccmp256_mpdu(&deauth_hdr, [2, 0, 0, 0x20, 0, 0, 0, 0], &reason, &tk256)
+            .expect("encrypt protected deauth");
+    let mut rt_deauth = vec![0u8, 0, 8, 0, 0, 0, 0, 0];
+    rt_deauth.extend_from_slice(&enc_deauth);
+    let (pt_mgmt, summary, cipher) = dec
+        .try_decrypt_frame_with_cipher(&rt_deauth)
+        .expect("decrypt protected 802.11w deauth");
+    assert_eq!(pt_mgmt, reason);
+    assert_eq!(cipher, "CCMP-256");
+    assert!(summary.contains("Protected Deauth"));
+
+    // 3. BIP-CMAC-128 MMIE verification on broadcast Deauth
+    let igtk = [0x99u8; 16];
+    let mut bip_deauth = vec![0xC0, 0x00, 0, 0];
+    bip_deauth.extend_from_slice(&[0xFF; 6]);
+    bip_deauth.extend_from_slice(&ap.0);
+    bip_deauth.extend_from_slice(&ap.0);
+    bip_deauth.extend_from_slice(&[0x30, 0x00]);
+    bip_deauth.extend_from_slice(&[0x03, 0x00]); // reason code
+    bip_deauth.extend_from_slice(&[0x4C, 16, 0x04, 0x00, 1, 0, 0, 0, 0, 0]);
+    bip_deauth.extend_from_slice(&[0u8; 8]);
+    let mut bip_msg = vec![bip_deauth[0], bip_deauth[1] & 0xC7];
+    bip_msg.extend_from_slice(&bip_deauth[4..22]);
+    bip_msg.extend_from_slice(&bip_deauth[24..bip_deauth.len() - 8]);
+    bip_msg.extend_from_slice(&[0u8; 8]);
+    let mic = aes128_cmac(&igtk, &bip_msg);
+    let len = bip_deauth.len();
+    bip_deauth[len - 8..].copy_from_slice(&mic[..8]);
+    assert!(verify_bip_cmac128_mmie(&bip_deauth, &igtk));
+    bip_deauth[len - 1] ^= 0xFF;
+    assert!(!verify_bip_cmac128_mmie(&bip_deauth, &igtk));
+
+    // 4. Key Data IGTK KDE parsing alongside GTK
+    let mut kd = vec![0xDD, 22, 0x00, 0x0F, 0xAC, 0x01, 0x01, 0x00];
+    kd.extend_from_slice(&[0x11u8; 16]);
+    kd.extend_from_slice(&[
+        0xDD, 28, 0x00, 0x0F, 0xAC, 0x09, 0x04, 0x00, 1, 0, 0, 0, 0, 0,
+    ]);
+    kd.extend_from_slice(&igtk);
+    let parsed_kdes = parse_kdes_from_key_data(&kd, false);
+    assert!(parsed_kdes.gtk.is_some());
+    assert_eq!(parsed_kdes.igtk.map(|(id, _)| id), Some(4));
+}
