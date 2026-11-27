@@ -345,7 +345,13 @@ impl CaptureAnalyzer {
             })
             .count()
             .max(usize::from(slice.totals.packet_count > 0));
-        MeasurementQualitySummary::build(&self.loss_tracker, slice, &all_dwells, non_empty_buckets)
+        MeasurementQualitySummary::build_for_slice(
+            &self.loss_tracker,
+            slice,
+            &all_dwells,
+            non_empty_buckets,
+            clip_dwell_to_slice,
+        )
     }
 
     /// Returns all effective dwell segments (including any in-progress pending segment).
