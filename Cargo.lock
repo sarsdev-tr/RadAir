@@ -3387,7 +3387,6 @@ dependencies = [
  "crossbeam-channel",
  "libloading",
  "pcap-file",
- "serde",
  "thiserror 2.0.21",
  "wifi-core",
 ]
@@ -3397,7 +3396,6 @@ name = "wifi-core"
 version = "0.2.1"
 dependencies = [
  "pcap-file",
- "serde",
  "thiserror 2.0.21",
  "wifi-oui",
 ]

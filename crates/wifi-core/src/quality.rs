@@ -2,8 +2,6 @@
 //! Single-source-of-truth measurement confidence indicators based on dwell coverage,
 //! estimated sequence-gap packet loss, and fallback-rate fraction.
 
-use serde::{Deserialize, Serialize};
-
 use crate::loss::MeasurementQualitySummary;
 use crate::model::Band;
 
@@ -26,7 +24,7 @@ pub const MED_CONF_MAX_RATE_EST_PCT: f32 = 20.0;
 pub const MED_CONF_MIN_FRAMES: u64 = 10;
 
 /// Standardized measurement trust classification displayed across GUI badges and CLI exports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ConfidenceLevel {
     Low,
     Medium,

@@ -3,8 +3,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use serde::{Deserialize, Serialize};
-
 use crate::ieee80211::{ParsedFrame, ieee80211_reason_label, ieee80211_status_label};
 use crate::model::{FrameKind, FrameSubtype, MacAddr};
 
@@ -14,7 +12,7 @@ pub const MAX_ROAM_EVENTS: usize = 2_048;
 pub const MAX_ROAM_TRACKED_STATIONS: usize = 4_096;
 
 /// Mechanism observed during a station's BSS transition or disconnect event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoamMechanism {
     StandardAssoc,
     FastTransition11r,
@@ -42,7 +40,7 @@ impl RoamMechanism {
 }
 
 /// Single recorded station roam, BTM steering, or disconnect/failure event.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RoamEvent {
     pub ts_us: u64,
     pub station_mac: MacAddr,

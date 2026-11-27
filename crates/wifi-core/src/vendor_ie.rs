@@ -3,13 +3,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Serialize};
 use wifi_oui::{OuiDatabase, VendorIeDictionary};
 
 use crate::model::MacAddr;
 
 /// Role inferred for each byte offset across multiple observations of a `0xDD` payload.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ByteRole {
     Static,
     Mutating,
@@ -17,7 +16,7 @@ pub enum ByteRole {
 }
 
 /// Decoded structured attribute extracted from a known or heuristic `0xDD` element.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedVendorField {
     pub name: String,
     pub value: String,
@@ -25,7 +24,7 @@ pub struct DecodedVendorField {
 }
 
 /// Complete analysis of a single `0xDD` Information Element occurrence.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DecodedVendorIe {
     pub oui: [u8; 3],
     pub oui_hex: String,
@@ -45,7 +44,7 @@ pub struct DecodedVendorIe {
 }
 
 /// Key uniquely identifying a `(BSSID, OUI, vendor_type)` stream for mutation tracking.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VendorIeKey {
     pub bssid: MacAddr,
     pub oui: [u8; 3],
@@ -62,7 +61,7 @@ impl VendorIeKey {
 }
 
 /// Aggregated forensic record for a `(BSSID, OUI, vendor_type)` element over capture time.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct VendorIeTimelineRecord {
     pub key: VendorIeKey,
     pub vendor_name: String,

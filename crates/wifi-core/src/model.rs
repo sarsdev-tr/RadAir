@@ -4,15 +4,13 @@
 use std::fmt;
 use std::str::FromStr;
 
-use serde::{Deserialize, Serialize};
-
 /// 6-byte IEEE 802.11 MAC address.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MacAddr(pub [u8; 6]);
 
 /// First 10 hex nibbles (`MAC[0..5]`, 40 bits) used for Multi-BSSID physical AP radio grouping
 /// (`ApGroupingStrategyFirst10NibbleSame`).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PhysicalApKey(pub [u8; 5]);
 
 impl MacAddr {
@@ -94,7 +92,7 @@ impl fmt::Debug for PhysicalApKey {
 }
 
 /// RF frequency band.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Band {
     Band24Ghz,
     Band5Ghz,
@@ -144,7 +142,7 @@ impl Band {
 }
 
 /// 802.11 PHY generation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PhyMode {
     Dsss11b,
     Ofdm11g,
@@ -170,7 +168,7 @@ impl PhyMode {
 }
 
 /// High-level 802.11 MAC frame type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FrameKind {
     Management,
     Control,
@@ -188,7 +186,7 @@ impl FrameKind {
 }
 
 /// Specific 802.11 MAC frame subtype.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FrameSubtype {
     AssocRequest,
     AssocResponse,
@@ -308,7 +306,7 @@ impl FrameSubtype {
 }
 
 /// Filtering strategy for frames carrying Radiotap Bad FCS (`0x40`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FcsFilterMode {
     #[default]
     AcceptValidOnly,
@@ -317,7 +315,7 @@ pub enum FcsFilterMode {
 }
 
 /// Overall BSS security posture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SecurityLevel {
     Unknown,
     Open,
@@ -354,7 +352,7 @@ impl SecurityLevel {
 }
 
 /// Cipher suite inside RSN (`0x30`) or WPA1 (`00:50:F2:01`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CipherSuite {
     UseGroup,
     Wep40,
@@ -369,7 +367,7 @@ pub enum CipherSuite {
 }
 
 /// Authentication and Key Management (AKM) suite (`Encryption/KeyManagement` from Acrylic REA).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AkmSuite {
     Dot1X,
     Psk,
@@ -393,7 +391,7 @@ pub enum AkmSuite {
 }
 
 /// 802.11 protocol amendments supported by an AP (`AmendmentType` from WiFi Explorer Pro REA).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AmendmentFlags {
     pub dot11d: bool, // Country
     pub dot11e: bool, // WMM / QBSS / QoS

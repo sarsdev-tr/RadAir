@@ -3,8 +3,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Serialize};
-
 use crate::AnalysisSnapshot;
 use crate::json_min::finite_f32;
 use crate::model::{Band, MacAddr};
@@ -13,7 +11,7 @@ use crate::provenance::{
 };
 
 /// Per-channel delta between a baseline (`before`) and post-remediation (`after`) trace.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct ChannelDiff {
     pub band: Band,
     pub channel: u8,
@@ -28,7 +26,7 @@ pub struct ChannelDiff {
 }
 
 /// Aggregate comparison across channels, BSSIDs, and RF/WIDS observations.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct TraceDiffReport {
     pub before_packets: u64,
     pub after_packets: u64,

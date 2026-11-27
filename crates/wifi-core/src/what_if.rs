@@ -5,8 +5,6 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use serde::{Deserialize, Serialize};
-
 use crate::AnalysisSnapshot;
 use crate::buckets::{AirtimeCounters, BUCKET_DURATION_US, PacketTimeBucket, TimeSeriesStore};
 use crate::json_min::{JsonVal, escape_json_string, finite_f32, parse_json};
@@ -46,7 +44,7 @@ impl WhatIfConfig {
 }
 
 /// Per-channel baseline vs. simulated utilization comparison.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WhatIfChannelDelta {
     pub band: Band,
     pub channel: u8,
@@ -59,7 +57,7 @@ pub struct WhatIfChannelDelta {
 }
 
 /// Per-BSSID baseline vs. simulated utilization comparison.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WhatIfBssidDelta {
     pub band: Band,
     pub channel: u8,
@@ -74,7 +72,7 @@ pub struct WhatIfBssidDelta {
 }
 
 /// Per-client station baseline vs. simulated utilization comparison.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WhatIfClientDelta {
     pub band: Band,
     pub channel: u8,

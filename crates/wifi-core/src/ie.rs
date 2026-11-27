@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! IEEE 802.11 Information Element (`0x00..=0xFF` & `0xFF` Extension) parser.
 
-use serde::{Deserialize, Serialize};
-
 use crate::model::{AkmSuite, AmendmentFlags, CipherSuite, MacAddr, PhyMode, SecurityLevel};
 use crate::vendor_ie::{DecodedVendorIe, decode_vendor_ie};
 
 /// Virtual non-transmitted BSSID carried inside an IEEE 802.11 Multiple BSSID (`0x47`) element
 /// (mandatory for multi-SSID Wi-Fi 6E / 6 GHz and Wi-Fi 7 beacons).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NonTransmittedBssidProfile {
     pub max_bssid_indicator: u8,
     pub bssid_index: u8,
@@ -35,7 +33,7 @@ pub fn derive_nontransmitted_bssid(
 }
 
 /// Named IEEE 802.11 Information Element identifiers (`MetaGeek` + `WiFi Explorer Pro` + `Acrylic` REA).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IeId {
     Ssid,
     SupportedRates,
@@ -205,7 +203,7 @@ impl IeId {
 }
 
 /// Extension sub-IE identifiers (`tag_id == 0xFF`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IeExtId {
     HeCapabilities,
     HeOperation,
@@ -260,7 +258,7 @@ impl IeExtId {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct QbssLoad {
     pub station_count: u16,
     pub utilization_raw: u8,
@@ -268,7 +266,7 @@ pub struct QbssLoad {
     pub avail_admission_cap: u16,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SecurityInfo {
     pub privacy_bit: bool,
     pub has_wpa1: bool,
@@ -321,7 +319,7 @@ impl SecurityInfo {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedIe {
     pub tag_id: u8,
     pub ext_id: Option<u8>,
@@ -330,7 +328,7 @@ pub struct DecodedIe {
     pub summary: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default)]
 pub struct ParsedIeList {
     pub ssid: Option<String>,
     pub is_hidden_ssid: bool,

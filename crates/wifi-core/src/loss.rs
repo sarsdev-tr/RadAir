@@ -3,8 +3,6 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
-
 use crate::buckets::TimeSliceSummary;
 use crate::ieee80211::ParsedFrame;
 use crate::json_min::{escape_json_string, finite_f32};
@@ -30,7 +28,7 @@ pub enum SeqCategory {
 }
 
 /// Source used to compute channel listening time (`listened_us`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoverageSource {
     DwellLog,
     InferredBuckets,
@@ -46,7 +44,7 @@ impl CoverageSource {
 }
 
 /// Single contiguous listening window on one RF channel from a `.dwell.csv` sidecar or live hopper.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChannelDwellSegment {
     pub start_ts_us: u64,
     pub end_ts_us: u64,
@@ -267,7 +265,7 @@ impl SequenceLossTracker {
 }
 
 /// Per-channel measurement coverage and loss quality metrics.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct ChannelQualitySummary {
     pub band: Band,
     pub channel: u8,
@@ -284,7 +282,7 @@ pub struct ChannelQualitySummary {
 }
 
 /// Per-transmitter top-loss breakdown row.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct TransmitterLossSummary {
     pub transmitter: MacAddr,
     pub observed_seq_frames: u64,
@@ -295,7 +293,7 @@ pub struct TransmitterLossSummary {
 }
 
 /// Aggregate capture quality & coverage summary attached to `analyze` and GUI indicators.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct MeasurementQualitySummary {
     pub coverage_source: CoverageSource,
     pub trace_duration_us: u64,

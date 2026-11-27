@@ -11,5 +11,4 @@ description = "Pure Rust IEEE 802.11 parser, Airtime engine, TimeBucket TreeMap 
 [dependencies]
 wifi-oui = { path = "../wifi-oui" }
 pcap-file = "2.0"
-serde = { version = "1.0", features = ["derive"] }
 thiserror = "2.0"
