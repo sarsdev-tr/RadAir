@@ -1,6 +1,6 @@
-# RadAir `v0.2.0` consolidated cross-platform and field test report
+# RadAir `v0.2.1` consolidated cross-platform and field test report
 
-This standalone, GitHub-ready verification report consolidates **all offline, desktop GUI, live monitor-mode, competitor benchmark, and residential over-the-air field tests** executed across **Linux (`x86_64`)**, **Windows 11 (`AMD64`)**, and **macOS Sequoia (`arm64`, Apple M2)**. (Platform GUI/field hardware runs below retain their verified `v0.1.0-beta.1` measurements alongside updated `v0.2.0` workspace and CI gates.)
+This standalone, GitHub-ready verification report consolidates **all offline, desktop GUI, live monitor-mode, competitor benchmark, and residential over-the-air field tests** executed across **Linux (`x86_64`)**, **Windows 11 (`AMD64`)**, and **macOS Sequoia (`arm64`, Apple M2)**. (Platform GUI/field hardware runs below retain their verified `v0.1.0-beta.1` measurements alongside updated `v0.2.1` workspace, CI gates, and Linux `MT7612U` live runs.)
 
 > **Privacy & Reproducibility Guarantee:** All live residential captures (`86,591` frames on Linux `MT7612U`) were analyzed with `--anonymize-macs radair-field-2026 --keep-oui --deterministic`. No real household/neighbor SSIDs or un-anonymized individual MAC addresses appear anywhere in this document or repository.
 
@@ -10,10 +10,10 @@ This standalone, GitHub-ready verification report consolidates **all offline, de
 
 | Verification Domain | Status | Primary Evidence |
 | :--- | :---: | :--- |
-| **Workspace Tests & Lints** | **PASS** | **`156 / 156`** unit, seeded adversarial smoke, & golden CLI tests across workspace binaries (`0` failed, `0` ignored); `0` Clippy warnings on Linux and Windows (`x86_64-pc-windows-gnu`); `0` rustdoc warnings |
+| **Workspace Tests & Lints** | **PASS** | **`160 / 160`** unit, seeded adversarial smoke, & golden CLI tests across workspace binaries (`0` failed, `0` ignored); `0` Clippy warnings on Linux and Windows (`x86_64-pc-windows-gnu`); `0` rustdoc warnings |
 | **License & Distribution Hygiene** | **PASS** | `GPL-3.0-or-later`, **`383`** workspace/third-party packages audited (`LICENSE AUDIT PASSED`), strict ASCII docs/scripts, `0` privacy leaks |
 | **Airtime Calibration (`tshark 4.2.2` & `4.6.10`)** | **PASS** | `sample_capture.pcapng` (`3,156` frames): **`0.00 us` MAE** (`0.00%`) across `11a`, `11b`, `11n`; What-If **`0.01 pp`** error; Vendor-IE **`0.00%` static FPR** |
-| **Linux Live Monitor (`MT7612U`)** | **VERIFIED** | `2.4 GHz CH 6` & `5 GHz CH 36` capture/sensor **`9.9-13.9 MiB` RSS**, `<0.2 s` CPU; clean automatic `managed` restoration |
+| **Linux Live Monitor (`MT7612U`)** | **VERIFIED** | `v0.2.1` `wlx90de80b6a540` `pkexec` `--hop all` (`131` frames, `8` CHs) + `radair-sensor` `--hop 5g` (`2x4 s`, `403` frames); `CH 6`/`CH 36` `9.9-13.9 MiB` RSS, `<0.2 s` CPU; automatic `managed` restoration |
 | **macOS Apple M2 Offline & GUI** | **VERIFIED** | `8.68 MiB` binary, **`11 / 11` PASS**, `1M` analyze `6.39-6.41 s` / `34.2-34.8 MiB` RSS, `1M` frames `~1.8x` faster & `5-6x` lighter than `tshark 4.6.10` |
 | **Windows 11 Offline & GUI** | **VERIFIED** | `9.49 MiB` standalone `.exe` (zero extra DLLs), **`9 / 9` PASS**, `1M` analyze **`6.46 s`** (`154,727` fps) / `42.1 MiB` PeakWS, GUI idle `0%` CPU |
 | **Windows 11 & macOS M2 Live Wi-Fi** | **EXPERIMENTAL** | Windows `MT7612U` `Error 50` passive fallback captured **`4,420` live frames (`894.6 KB`, `10.7 MiB` PeakWS, `0.38 s` CPU)** *(driver blocks channel switching)*; macOS `en0` Sequoia yields `0` raw frames |

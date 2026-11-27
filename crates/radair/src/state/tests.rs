@@ -930,3 +930,112 @@ fn selected_packet_idx_adjusts_on_eviction_and_oui_override_applies() {
     );
     let _ = std::fs::remove_file(&tsv_path);
 }
+
+#[test]
+fn apply_wpa_psk_handles_datapad_handshake_and_protected_gtk_rotation() {
+    use wifi_core::MacAddr;
+    use wifi_core::crypto_wpa::{
+        aes_key_wrap, derive_ptk, encrypt_ccmp_mpdu, hmac_sha1, pbkdf2_hmac_sha1,
+    };
+
+    let bssid = MacAddr([0xAA, 0xBB, 0xCC, 0x44, 0x55, 0x66]);
+    let sta = MacAddr([0x02, 0x11, 0x22, 0x33, 0x44, 0x99]);
+    let ssid = "DatapadNet";
+    let pass = "datapadsecret";
+    let anonce = [0x33u8; 32];
+    let snonce = [0x44u8; 32];
+    let pmk = pbkdf2_hmac_sha1(pass, ssid, 4_096);
+    let ptk = derive_ptk(&pmk, bssid, sta, &anonce, &snonce);
+
+    let wrap_rt_datapad = |mpdu_no_pad: &[u8]| -> Vec<u8> {
+        let mut out = vec![0x00, 0x00, 9, 0, 0x02, 0x00, 0x00, 0x00, 0x20]; // Flags = F_DATAPAD
+        out.extend_from_slice(&mpdu_no_pad[..26]);
+        out.extend_from_slice(&[0x00, 0x00]); // 2-byte Atheros pad after 26B QoS header
+        out.extend_from_slice(&mpdu_no_pad[26..]);
+        out
+    };
+
+    // Clear QoS M1 with F_DATAPAD
+    let mut m1 = vec![0x88, 0x02, 0, 0];
+    m1.extend_from_slice(&sta.0);
+    m1.extend_from_slice(&bssid.0);
+    m1.extend_from_slice(&bssid.0);
+    m1.extend_from_slice(&[0x10, 0x00, 0x00, 0x00]);
+    m1.extend_from_slice(&[0xAA, 0xAA, 0x03, 0, 0, 0, 0x88, 0x8E]);
+    let mut e1 = vec![0u8; 99];
+    e1[0] = 2;
+    e1[1] = 3;
+    e1[2..4].copy_from_slice(&95u16.to_be_bytes());
+    e1[4] = 2;
+    e1[5..7].copy_from_slice(&0x008Au16.to_be_bytes());
+    e1[17..49].copy_from_slice(&anonce);
+    m1.extend_from_slice(&e1);
+
+    // Clear QoS M2 with F_DATAPAD
+    let mut m2 = vec![0x88, 0x01, 0, 0];
+    m2.extend_from_slice(&bssid.0);
+    m2.extend_from_slice(&sta.0);
+    m2.extend_from_slice(&bssid.0);
+    m2.extend_from_slice(&[0x20, 0x00, 0x00, 0x00]);
+    m2.extend_from_slice(&[0xAA, 0xAA, 0x03, 0, 0, 0, 0x88, 0x8E]);
+    let mut e2 = vec![0u8; 99];
+    e2[0] = 2;
+    e2[1] = 3;
+    e2[2..4].copy_from_slice(&95u16.to_be_bytes());
+    e2[4] = 2;
+    e2[5..7].copy_from_slice(&0x010Au16.to_be_bytes());
+    e2[17..49].copy_from_slice(&snonce);
+    let mic2 = hmac_sha1(&ptk[..16], &e2);
+    e2[81..97].copy_from_slice(&mic2[..16]);
+    m2.extend_from_slice(&e2);
+
+    // Protected QoS Group Key M1 rotation (Encrypted=1 + F_DATAPAD) delivering KeyID=2 GTK
+    let mut gtk_hdr = vec![0x88, 0x42, 0, 0];
+    gtk_hdr.extend_from_slice(&sta.0);
+    gtk_hdr.extend_from_slice(&bssid.0);
+    gtk_hdr.extend_from_slice(&bssid.0);
+    gtk_hdr.extend_from_slice(&[0x30, 0x00, 0x00, 0x00]);
+    let gtk = [0x99u8; 16];
+    let mut kde = vec![0xDD, 22, 0x00, 0x0F, 0xAC, 0x01, 0x02, 0x00];
+    kde.extend_from_slice(&gtk);
+    while !kde.len().is_multiple_of(8) {
+        kde.push(0xDD);
+    }
+    let kek: [u8; 16] = ptk[16..32].try_into().unwrap();
+    let wrapped_kde = aes_key_wrap(&kek, &kde).expect("wrap GTK");
+    let mut g1_eapol = vec![0u8; 99 + wrapped_kde.len()];
+    g1_eapol[0] = 2;
+    g1_eapol[1] = 3;
+    g1_eapol[2..4].copy_from_slice(&((95 + wrapped_kde.len()) as u16).to_be_bytes());
+    g1_eapol[4] = 2;
+    g1_eapol[5..7].copy_from_slice(&0x1382u16.to_be_bytes()); // Pairwise=0, Install=0, ACK=1, MIC=1, Secure=1, Encr=1
+    g1_eapol[97..99].copy_from_slice(&(wrapped_kde.len() as u16).to_be_bytes());
+    g1_eapol[99..].copy_from_slice(&wrapped_kde);
+    let g1_mic = hmac_sha1(&ptk[..16], &g1_eapol);
+    g1_eapol[81..97].copy_from_slice(&g1_mic[..16]);
+    let mut g1_llc = vec![0xAA, 0xAA, 0x03, 0, 0, 0, 0x88, 0x8E];
+    g1_llc.extend_from_slice(&g1_eapol);
+    let tk: [u8; 16] = ptk[32..48].try_into().unwrap();
+    let enc_g1 = encrypt_ccmp_mpdu(&gtk_hdr, [1, 0, 0, 0x20, 0, 0, 0, 0], &g1_llc, &tk).unwrap();
+
+    let mut state = RadAirState::new_headless(wifi_core::RfPolicyProfile::Default);
+    for (ts, pkt) in [
+        (1_000_000, wrap_rt_datapad(&m1)),
+        (1_010_000, wrap_rt_datapad(&m2)),
+        (1_020_000, wrap_rt_datapad(&enc_g1)),
+    ] {
+        let meta = state
+            .analyzer
+            .ingest_radiotap_packet(&pkt, ts)
+            .map(|f| PacketFilterMeta::from_frame(&f));
+        state.push_raw_packet_in_memory(ts, pkt, meta);
+    }
+
+    assert_eq!(state.analyzer.wpa_decryptor.active_key_count(), 0);
+    state.wpa_psk_input = format!("{ssid}:{pass}");
+    state.apply_wpa_psk();
+
+    assert_eq!(state.analyzer.wpa_decryptor.handshakes_captured, 1);
+    assert_eq!(state.analyzer.wpa_decryptor.active_key_count(), 1);
+    assert_eq!(state.analyzer.wpa_decryptor.active_gtk_count(), 1);
+}

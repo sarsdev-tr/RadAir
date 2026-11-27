@@ -136,6 +136,89 @@ pub struct VendorIeCliArgs {
     pub no_header_comments: bool,
 }
 
+fn take_opt_val<'a>(args: &'a [String], i: &mut usize, err: &str) -> Result<&'a str, String> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| err.to_owned())
+}
+
+fn parse_csv_or_jsonl_format(raw: &str, cmd_name: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "csv" => Ok(false),
+        "jsonl" => Ok(true),
+        other => Err(format!(
+            "Unsupported --format '{other}' for '{cmd_name}'. Expected csv or jsonl."
+        )),
+    }
+}
+
+#[derive(Default)]
+struct CommonCliFlags {
+    out_path: Option<PathBuf>,
+    filter: Option<String>,
+    anonymize_key: Option<String>,
+    keep_oui: bool,
+    deterministic: bool,
+    no_header_comments: bool,
+}
+
+impl CommonCliFlags {
+    fn try_consume(
+        &mut self,
+        args: &[String],
+        i: &mut usize,
+        allow_filter: bool,
+        allow_anon: bool,
+        allow_no_hdr: bool,
+    ) -> Result<bool, String> {
+        match args[*i].as_str() {
+            "--out" | "-o" => {
+                self.out_path = Some(PathBuf::from(take_opt_val(args, i, "--out requires path")?));
+                Ok(true)
+            }
+            "--filter" if allow_filter => {
+                self.filter = Some(take_opt_val(args, i, "--filter requires DSL")?.to_owned());
+                Ok(true)
+            }
+            "--anonymize-macs" if allow_anon => {
+                self.anonymize_key =
+                    Some(take_opt_val(args, i, "--anonymize-macs requires KEY")?.to_owned());
+                Ok(true)
+            }
+            "--keep-oui" if allow_anon => {
+                self.keep_oui = true;
+                Ok(true)
+            }
+            "--deterministic" => {
+                self.deterministic = true;
+                Ok(true)
+            }
+            "--no-header-comments" if allow_no_hdr => {
+                self.no_header_comments = true;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
+fn push_single_positional(
+    slot: &mut Option<String>,
+    val: &str,
+    cmd_name: &str,
+) -> Result<(), String> {
+    if val.starts_with('-') {
+        return Err(format!("Unknown option for '{cmd_name}': {val}"));
+    }
+    if slot.is_none() {
+        *slot = Some(val.to_owned());
+        Ok(())
+    } else {
+        Err(format!("Unexpected extra argument: {val}"))
+    }
+}
+
 fn parse_analyze_format(raw: &str) -> Result<HeadlessFormat, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "json" => Ok(HeadlessFormat::Json),
@@ -186,72 +269,44 @@ fn write_output_file(path: &Path, body: &str) -> Result<(), String> {
 pub fn parse_analyze_args(args: &[String]) -> Result<AnalyzeCliArgs, String> {
     let mut input: Option<String> = None;
     let mut format = HeadlessFormat::Json;
-    let mut out_path = None;
-    let mut filter = None;
+    let mut common = CommonCliFlags::default();
     let mut policy = RfPolicyProfile::Default;
     let mut psk = None;
-    let mut anonymize_key = None;
-    let mut keep_oui = false;
-    let mut deterministic = false;
-    let mut no_header_comments = false;
     let mut fail_on_wids = false;
     let mut fail_on_critical = false;
 
     let mut i = 0usize;
     while i < args.len() {
-        match args[i].as_str() {
-            "--sample" => input = Some("--sample".to_owned()),
-            "--format" | "-f" => {
-                i += 1;
-                format = parse_analyze_format(args.get(i).ok_or("--format requires a value")?)?;
-            }
-            "--out" | "-o" => {
-                i += 1;
-                out_path = Some(PathBuf::from(
-                    args.get(i).ok_or("--out requires a file path")?,
-                ));
-            }
-            "--filter" => {
-                i += 1;
-                filter = Some(
-                    args.get(i)
-                        .ok_or("--filter requires a Filter DSL string")?
-                        .clone(),
-                );
-            }
-            "--policy" => {
-                i += 1;
-                let slug = args.get(i).ok_or("--policy requires a profile name")?;
-                policy = RfPolicyProfile::try_from_slug(slug)?;
-            }
-            "--psk" => {
-                i += 1;
-                psk = Some(
-                    args.get(i)
-                        .ok_or("--psk requires 'SSID:passphrase' or 'PMK:<hex>'")?
-                        .clone(),
-                );
-            }
-            "--anonymize-macs" => {
-                i += 1;
-                anonymize_key = Some(args.get(i).ok_or("--anonymize-macs requires KEY")?.clone());
-            }
-            "--keep-oui" => keep_oui = true,
-            "--deterministic" => deterministic = true,
-            "--no-header-comments" => no_header_comments = true,
-            "--fail-on-wids" => fail_on_wids = true,
-            "--fail-on-critical" => fail_on_critical = true,
-            other if other.starts_with('-') => {
-                return Err(format!("Unknown option for 'analyze': {other}"));
-            }
-            positional => {
-                if input.is_none() {
-                    input = Some(positional.to_owned());
-                } else {
-                    return Err(format!(
-                        "Unexpected extra positional argument: {positional}"
-                    ));
+        if !common.try_consume(args, &mut i, true, true, true)? {
+            match args[i].as_str() {
+                "--sample" => input = Some("--sample".to_owned()),
+                "--format" | "-f" => {
+                    format = parse_analyze_format(take_opt_val(
+                        args,
+                        &mut i,
+                        "--format requires a value",
+                    )?)?;
                 }
+                "--policy" => {
+                    policy = RfPolicyProfile::try_from_slug(take_opt_val(
+                        args,
+                        &mut i,
+                        "--policy requires a profile name",
+                    )?)?;
+                }
+                "--psk" => {
+                    psk = Some(
+                        take_opt_val(
+                            args,
+                            &mut i,
+                            "--psk requires 'SSID:passphrase' or 'PMK:<hex>'",
+                        )?
+                        .to_owned(),
+                    );
+                }
+                "--fail-on-wids" => fail_on_wids = true,
+                "--fail-on-critical" => fail_on_critical = true,
+                other => push_single_positional(&mut input, other, "analyze")?,
             }
         }
         i += 1;
@@ -261,14 +316,14 @@ pub fn parse_analyze_args(args: &[String]) -> Result<AnalyzeCliArgs, String> {
     Ok(AnalyzeCliArgs {
         input,
         format,
-        out_path,
-        filter,
+        out_path: common.out_path,
+        filter: common.filter,
         policy,
         psk,
-        anonymize_key,
-        keep_oui,
-        deterministic,
-        no_header_comments,
+        anonymize_key: common.anonymize_key,
+        keep_oui: common.keep_oui,
+        deterministic: common.deterministic,
+        no_header_comments: common.no_header_comments,
         fail_on_wids,
         fail_on_critical,
     })
@@ -278,44 +333,25 @@ pub fn parse_analyze_args(args: &[String]) -> Result<AnalyzeCliArgs, String> {
 pub fn parse_diff_args(args: &[String]) -> Result<DiffCliArgs, String> {
     let mut positionals: Vec<String> = Vec::new();
     let mut format = HeadlessFormat::Markdown;
-    let mut out_path = None;
-    let mut filter = None;
-    let mut anonymize_key = None;
-    let mut keep_oui = false;
-    let mut deterministic = false;
+    let mut common = CommonCliFlags::default();
 
     let mut i = 0usize;
     while i < args.len() {
-        match args[i].as_str() {
-            "--sample" => positionals.push("--sample".to_owned()),
-            "--format" | "-f" => {
-                i += 1;
-                format = parse_diff_format(args.get(i).ok_or("--format requires md or json")?)?;
+        if !common.try_consume(args, &mut i, true, true, false)? {
+            match args[i].as_str() {
+                "--sample" => positionals.push("--sample".to_owned()),
+                "--format" | "-f" => {
+                    format = parse_diff_format(take_opt_val(
+                        args,
+                        &mut i,
+                        "--format requires md or json",
+                    )?)?;
+                }
+                other if other.starts_with('-') => {
+                    return Err(format!("Unknown option for 'diff': {other}"));
+                }
+                positional => positionals.push(positional.to_owned()),
             }
-            "--out" | "-o" => {
-                i += 1;
-                out_path = Some(PathBuf::from(
-                    args.get(i).ok_or("--out requires a file path")?,
-                ));
-            }
-            "--filter" => {
-                i += 1;
-                filter = Some(
-                    args.get(i)
-                        .ok_or("--filter requires a Filter DSL string")?
-                        .clone(),
-                );
-            }
-            "--anonymize-macs" => {
-                i += 1;
-                anonymize_key = Some(args.get(i).ok_or("--anonymize-macs requires KEY")?.clone());
-            }
-            "--keep-oui" => keep_oui = true,
-            "--deterministic" => deterministic = true,
-            other if other.starts_with('-') => {
-                return Err(format!("Unknown option for 'diff': {other}"));
-            }
-            positional => positionals.push(positional.to_owned()),
         }
         i += 1;
     }
@@ -330,11 +366,11 @@ pub fn parse_diff_args(args: &[String]) -> Result<DiffCliArgs, String> {
         before: positionals[0].clone(),
         after: positionals[1].clone(),
         format,
-        out_path,
-        filter,
-        anonymize_key,
-        keep_oui,
-        deterministic,
+        out_path: common.out_path,
+        filter: common.filter,
+        anonymize_key: common.anonymize_key,
+        keep_oui: common.keep_oui,
+        deterministic: common.deterministic,
     })
 }
 
@@ -342,59 +378,24 @@ pub fn parse_diff_args(args: &[String]) -> Result<DiffCliArgs, String> {
 pub fn parse_frames_args(args: &[String]) -> Result<FramesCliArgs, String> {
     let mut input: Option<String> = None;
     let mut jsonl = false;
-    let mut out_path = None;
-    let mut filter = None;
+    let mut common = CommonCliFlags::default();
     let mut psk = None;
-    let mut anonymize_key = None;
-    let mut keep_oui = false;
-    let mut deterministic = false;
-    let mut no_header_comments = false;
 
     let mut i = 0usize;
     while i < args.len() {
-        match args[i].as_str() {
-            "--sample" => input = Some("--sample".to_owned()),
-            "--format" | "-f" => {
-                i += 1;
-                let v = args.get(i).ok_or("--format requires csv or jsonl")?;
-                match v.trim().to_ascii_lowercase().as_str() {
-                    "csv" => jsonl = false,
-                    "jsonl" => jsonl = true,
-                    other => {
-                        return Err(format!(
-                            "Unsupported --format '{other}' for 'frames'. Expected csv or jsonl."
-                        ));
-                    }
+        if !common.try_consume(args, &mut i, true, true, true)? {
+            match args[i].as_str() {
+                "--sample" => input = Some("--sample".to_owned()),
+                "--format" | "-f" => {
+                    jsonl = parse_csv_or_jsonl_format(
+                        take_opt_val(args, &mut i, "--format requires csv or jsonl")?,
+                        "frames",
+                    )?;
                 }
-            }
-            "--out" | "-o" => {
-                i += 1;
-                out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires path")?));
-            }
-            "--filter" => {
-                i += 1;
-                filter = Some(args.get(i).ok_or("--filter requires DSL")?.clone());
-            }
-            "--psk" => {
-                i += 1;
-                psk = Some(args.get(i).ok_or("--psk requires key spec")?.clone());
-            }
-            "--anonymize-macs" => {
-                i += 1;
-                anonymize_key = Some(args.get(i).ok_or("--anonymize-macs requires KEY")?.clone());
-            }
-            "--keep-oui" => keep_oui = true,
-            "--deterministic" => deterministic = true,
-            "--no-header-comments" => no_header_comments = true,
-            other if other.starts_with('-') => {
-                return Err(format!("Unknown option for 'frames': {other}"));
-            }
-            pos => {
-                if input.is_none() {
-                    input = Some(pos.to_owned());
-                } else {
-                    return Err(format!("Unexpected extra argument: {pos}"));
+                "--psk" => {
+                    psk = Some(take_opt_val(args, &mut i, "--psk requires key spec")?.to_owned());
                 }
+                other => push_single_positional(&mut input, other, "frames")?,
             }
         }
         i += 1;
@@ -403,13 +404,13 @@ pub fn parse_frames_args(args: &[String]) -> Result<FramesCliArgs, String> {
     Ok(FramesCliArgs {
         input: input.ok_or("Missing trace path or '--sample' for 'frames'.")?,
         jsonl,
-        out_path,
-        filter,
+        out_path: common.out_path,
+        filter: common.filter,
         psk,
-        anonymize_key,
-        keep_oui,
-        deterministic,
-        no_header_comments,
+        anonymize_key: common.anonymize_key,
+        keep_oui: common.keep_oui,
+        deterministic: common.deterministic,
+        no_header_comments: common.no_header_comments,
     })
 }
 
@@ -417,45 +418,20 @@ pub fn parse_frames_args(args: &[String]) -> Result<FramesCliArgs, String> {
 pub fn parse_qbss_args(args: &[String]) -> Result<QbssCliArgs, String> {
     let mut input: Option<String> = None;
     let mut jsonl = false;
-    let mut out_path = None;
-    let mut anonymize_key = None;
-    let mut keep_oui = false;
-    let mut deterministic = false;
-    let mut no_header_comments = false;
+    let mut common = CommonCliFlags::default();
 
     let mut i = 0usize;
     while i < args.len() {
-        match args[i].as_str() {
-            "--sample" => input = Some("--sample".to_owned()),
-            "--format" | "-f" => {
-                i += 1;
-                let v = args.get(i).ok_or("--format requires csv or jsonl")?;
-                match v.trim().to_ascii_lowercase().as_str() {
-                    "csv" => jsonl = false,
-                    "jsonl" => jsonl = true,
-                    other => return Err(format!("Unsupported --format '{other}' for 'qbss'.")),
+        if !common.try_consume(args, &mut i, false, true, true)? {
+            match args[i].as_str() {
+                "--sample" => input = Some("--sample".to_owned()),
+                "--format" | "-f" => {
+                    jsonl = parse_csv_or_jsonl_format(
+                        take_opt_val(args, &mut i, "--format requires csv or jsonl")?,
+                        "qbss",
+                    )?;
                 }
-            }
-            "--out" | "-o" => {
-                i += 1;
-                out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires path")?));
-            }
-            "--anonymize-macs" => {
-                i += 1;
-                anonymize_key = Some(args.get(i).ok_or("--anonymize-macs requires KEY")?.clone());
-            }
-            "--keep-oui" => keep_oui = true,
-            "--deterministic" => deterministic = true,
-            "--no-header-comments" => no_header_comments = true,
-            other if other.starts_with('-') => {
-                return Err(format!("Unknown option for 'qbss': {other}"));
-            }
-            pos => {
-                if input.is_none() {
-                    input = Some(pos.to_owned());
-                } else {
-                    return Err(format!("Unexpected extra argument: {pos}"));
-                }
+                other => push_single_positional(&mut input, other, "qbss")?,
             }
         }
         i += 1;
@@ -464,11 +440,11 @@ pub fn parse_qbss_args(args: &[String]) -> Result<QbssCliArgs, String> {
     Ok(QbssCliArgs {
         input: input.ok_or("Missing trace path or '--sample' for 'qbss'.")?,
         jsonl,
-        out_path,
-        anonymize_key,
-        keep_oui,
-        deterministic,
-        no_header_comments,
+        out_path: common.out_path,
+        anonymize_key: common.anonymize_key,
+        keep_oui: common.keep_oui,
+        deterministic: common.deterministic,
+        no_header_comments: common.no_header_comments,
     })
 }
 
@@ -476,46 +452,21 @@ pub fn parse_qbss_args(args: &[String]) -> Result<QbssCliArgs, String> {
 pub fn parse_timeline_args(args: &[String]) -> Result<TimelineCliArgs, String> {
     let mut input: Option<String> = None;
     let mut jsonl = false;
-    let mut out_path = None;
-    let mut filter = None;
-    let mut deterministic = false;
-    let mut no_header_comments = false;
+    let mut common = CommonCliFlags::default();
 
     let mut i = 0usize;
     while i < args.len() {
-        match args[i].as_str() {
-            "--sample" => input = Some("--sample".to_owned()),
-            "--per-second" => {}
-            "--format" | "-f" => {
-                i += 1;
-                let v = args.get(i).ok_or("--format requires csv or jsonl")?;
-                match v.trim().to_ascii_lowercase().as_str() {
-                    "csv" => jsonl = false,
-                    "jsonl" => jsonl = true,
-                    other => {
-                        return Err(format!("Unsupported --format '{other}' for 'timeline'."));
-                    }
+        if !common.try_consume(args, &mut i, true, false, true)? {
+            match args[i].as_str() {
+                "--sample" => input = Some("--sample".to_owned()),
+                "--per-second" => {}
+                "--format" | "-f" => {
+                    jsonl = parse_csv_or_jsonl_format(
+                        take_opt_val(args, &mut i, "--format requires csv or jsonl")?,
+                        "timeline",
+                    )?;
                 }
-            }
-            "--out" | "-o" => {
-                i += 1;
-                out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires path")?));
-            }
-            "--filter" => {
-                i += 1;
-                filter = Some(args.get(i).ok_or("--filter requires DSL")?.clone());
-            }
-            "--deterministic" => deterministic = true,
-            "--no-header-comments" => no_header_comments = true,
-            other if other.starts_with('-') => {
-                return Err(format!("Unknown option for 'timeline': {other}"));
-            }
-            pos => {
-                if input.is_none() {
-                    input = Some(pos.to_owned());
-                } else {
-                    return Err(format!("Unexpected extra argument: {pos}"));
-                }
+                other => push_single_positional(&mut input, other, "timeline")?,
             }
         }
         i += 1;
@@ -524,10 +475,10 @@ pub fn parse_timeline_args(args: &[String]) -> Result<TimelineCliArgs, String> {
     Ok(TimelineCliArgs {
         input: input.ok_or("Missing trace path or '--sample' for 'timeline'.")?,
         jsonl,
-        out_path,
-        filter,
-        deterministic,
-        no_header_comments,
+        out_path: common.out_path,
+        filter: common.filter,
+        deterministic: common.deterministic,
+        no_header_comments: common.no_header_comments,
     })
 }
 
@@ -535,41 +486,20 @@ pub fn parse_timeline_args(args: &[String]) -> Result<TimelineCliArgs, String> {
 pub fn parse_unexplained_args(args: &[String]) -> Result<UnexplainedCliArgs, String> {
     let mut input: Option<String> = None;
     let mut format = HeadlessFormat::Csv;
-    let mut out_path = None;
-    let mut filter = None;
-    let mut deterministic = false;
-    let mut no_header_comments = false;
+    let mut common = CommonCliFlags::default();
 
     let mut i = 0usize;
     while i < args.len() {
-        match args[i].as_str() {
-            "--sample" => input = Some("--sample".to_owned()),
-            "--format" | "-f" => {
-                i += 1;
-                format = parse_csv_json_md_format(
-                    args.get(i).ok_or("--format requires csv, json, or md")?,
-                    "unexplained",
-                )?;
-            }
-            "--out" | "-o" => {
-                i += 1;
-                out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires path")?));
-            }
-            "--filter" => {
-                i += 1;
-                filter = Some(args.get(i).ok_or("--filter requires DSL")?.clone());
-            }
-            "--deterministic" => deterministic = true,
-            "--no-header-comments" => no_header_comments = true,
-            other if other.starts_with('-') => {
-                return Err(format!("Unknown option for 'unexplained': {other}"));
-            }
-            pos => {
-                if input.is_none() {
-                    input = Some(pos.to_owned());
-                } else {
-                    return Err(format!("Unexpected extra argument: {pos}"));
+        if !common.try_consume(args, &mut i, true, false, true)? {
+            match args[i].as_str() {
+                "--sample" => input = Some("--sample".to_owned()),
+                "--format" | "-f" => {
+                    format = parse_csv_json_md_format(
+                        take_opt_val(args, &mut i, "--format requires csv, json, or md")?,
+                        "unexplained",
+                    )?;
                 }
+                other => push_single_positional(&mut input, other, "unexplained")?,
             }
         }
         i += 1;
@@ -578,10 +508,10 @@ pub fn parse_unexplained_args(args: &[String]) -> Result<UnexplainedCliArgs, Str
     Ok(UnexplainedCliArgs {
         input: input.ok_or("Missing trace path or '--sample' for 'unexplained'.")?,
         format,
-        out_path,
-        filter,
-        deterministic,
-        no_header_comments,
+        out_path: common.out_path,
+        filter: common.filter,
+        deterministic: common.deterministic,
+        no_header_comments: common.no_header_comments,
     })
 }
 
@@ -591,59 +521,32 @@ pub fn parse_whatif_args(args: &[String]) -> Result<WhatIfCliArgs, String> {
     let mut disable_11b = false;
     let mut retry_cap_pct = None;
     let mut beacon_mult = 1u8;
-    let mut filter = None;
-    let mut out_path = None;
-    let mut anonymize_key = None;
-    let mut keep_oui = false;
-    let mut deterministic = false;
+    let mut common = CommonCliFlags::default();
 
     let mut i = 0usize;
     while i < args.len() {
-        match args[i].as_str() {
-            "--sample" => input = Some("--sample".to_owned()),
-            "--disable-11b" => disable_11b = true,
-            "--retry-cap" => {
-                i += 1;
-                let v = args.get(i).ok_or("--retry-cap requires percentage")?;
-                let parsed = v
-                    .parse::<f32>()
-                    .map_err(|_| format!("Invalid --retry-cap '{v}'"))?;
-                if !parsed.is_finite() {
-                    return Err(format!("Invalid --retry-cap '{v}'"));
+        if !common.try_consume(args, &mut i, true, true, false)? {
+            match args[i].as_str() {
+                "--sample" => input = Some("--sample".to_owned()),
+                "--disable-11b" => disable_11b = true,
+                "--retry-cap" => {
+                    let v = take_opt_val(args, &mut i, "--retry-cap requires percentage")?;
+                    let parsed = v
+                        .parse::<f32>()
+                        .map_err(|_| format!("Invalid --retry-cap '{v}'"))?;
+                    if !parsed.is_finite() {
+                        return Err(format!("Invalid --retry-cap '{v}'"));
+                    }
+                    retry_cap_pct = Some(parsed.clamp(1.0, 99.0));
                 }
-                retry_cap_pct = Some(parsed.clamp(1.0, 99.0));
-            }
-            "--beacon-mult" => {
-                i += 1;
-                let v = args.get(i).ok_or("--beacon-mult requires 1, 2, or 3")?;
-                beacon_mult = v
-                    .parse::<u8>()
-                    .map_err(|_| format!("Invalid --beacon-mult '{v}'"))?
-                    .clamp(1, 4);
-            }
-            "--filter" => {
-                i += 1;
-                filter = Some(args.get(i).ok_or("--filter requires DSL")?.clone());
-            }
-            "--out" | "-o" => {
-                i += 1;
-                out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires path")?));
-            }
-            "--anonymize-macs" => {
-                i += 1;
-                anonymize_key = Some(args.get(i).ok_or("--anonymize-macs requires KEY")?.clone());
-            }
-            "--keep-oui" => keep_oui = true,
-            "--deterministic" => deterministic = true,
-            other if other.starts_with('-') => {
-                return Err(format!("Unknown option for 'whatif': {other}"));
-            }
-            pos => {
-                if input.is_none() {
-                    input = Some(pos.to_owned());
-                } else {
-                    return Err(format!("Unexpected extra argument: {pos}"));
+                "--beacon-mult" => {
+                    let v = take_opt_val(args, &mut i, "--beacon-mult requires 1, 2, or 3")?;
+                    beacon_mult = v
+                        .parse::<u8>()
+                        .map_err(|_| format!("Invalid --beacon-mult '{v}'"))?
+                        .clamp(1, 4);
                 }
+                other => push_single_positional(&mut input, other, "whatif")?,
             }
         }
         i += 1;
@@ -654,11 +557,11 @@ pub fn parse_whatif_args(args: &[String]) -> Result<WhatIfCliArgs, String> {
         disable_11b,
         retry_cap_pct,
         beacon_mult,
-        filter,
-        out_path,
-        anonymize_key,
-        keep_oui,
-        deterministic,
+        filter: common.filter,
+        out_path: common.out_path,
+        anonymize_key: common.anonymize_key,
+        keep_oui: common.keep_oui,
+        deterministic: common.deterministic,
     })
 }
 
@@ -668,48 +571,36 @@ pub fn parse_validate_args(args: &[String]) -> Result<ValidateCliArgs, String> {
     let mut before = None;
     let mut after = None;
     let mut format = HeadlessFormat::Markdown;
-    let mut out_path = None;
-    let mut anonymize_key = None;
-    let mut keep_oui = false;
-    let mut deterministic = false;
-    let mut no_header_comments = false;
+    let mut common = CommonCliFlags::default();
 
     let mut i = 0usize;
     while i < args.len() {
-        match args[i].as_str() {
-            "--scenario" | "-s" => {
-                i += 1;
-                scenario_path = Some(PathBuf::from(
-                    args.get(i).ok_or("--scenario requires JSON file path")?,
-                ));
+        if !common.try_consume(args, &mut i, false, true, true)? {
+            match args[i].as_str() {
+                "--scenario" | "-s" => {
+                    scenario_path = Some(PathBuf::from(take_opt_val(
+                        args,
+                        &mut i,
+                        "--scenario requires JSON file path",
+                    )?));
+                }
+                "--before" | "-b" => {
+                    before = Some(
+                        take_opt_val(args, &mut i, "--before requires trace path")?.to_owned(),
+                    );
+                }
+                "--after" | "-a" => {
+                    after =
+                        Some(take_opt_val(args, &mut i, "--after requires trace path")?.to_owned());
+                }
+                "--format" | "-f" => {
+                    format = parse_csv_json_md_format(
+                        take_opt_val(args, &mut i, "--format requires md, json, or csv")?,
+                        "validate",
+                    )?;
+                }
+                other => return Err(format!("Unknown option for 'validate': {other}")),
             }
-            "--before" | "-b" => {
-                i += 1;
-                before = Some(args.get(i).ok_or("--before requires trace path")?.clone());
-            }
-            "--after" | "-a" => {
-                i += 1;
-                after = Some(args.get(i).ok_or("--after requires trace path")?.clone());
-            }
-            "--format" | "-f" => {
-                i += 1;
-                format = parse_csv_json_md_format(
-                    args.get(i).ok_or("--format requires md, json, or csv")?,
-                    "validate",
-                )?;
-            }
-            "--out" | "-o" => {
-                i += 1;
-                out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires path")?));
-            }
-            "--anonymize-macs" => {
-                i += 1;
-                anonymize_key = Some(args.get(i).ok_or("--anonymize-macs requires KEY")?.clone());
-            }
-            "--keep-oui" => keep_oui = true,
-            "--deterministic" => deterministic = true,
-            "--no-header-comments" => no_header_comments = true,
-            other => return Err(format!("Unknown option for 'validate': {other}")),
         }
         i += 1;
     }
@@ -719,11 +610,11 @@ pub fn parse_validate_args(args: &[String]) -> Result<ValidateCliArgs, String> {
         before: before.ok_or("Missing --before A.pcapng for 'validate'.")?,
         after: after.ok_or("Missing --after B.pcapng for 'validate'.")?,
         format,
-        out_path,
-        anonymize_key,
-        keep_oui,
-        deterministic,
-        no_header_comments,
+        out_path: common.out_path,
+        anonymize_key: common.anonymize_key,
+        keep_oui: common.keep_oui,
+        deterministic: common.deterministic,
+        no_header_comments: common.no_header_comments,
     })
 }
 
@@ -731,52 +622,20 @@ pub fn parse_validate_args(args: &[String]) -> Result<ValidateCliArgs, String> {
 pub fn parse_vendor_ie_args(args: &[String]) -> Result<VendorIeCliArgs, String> {
     let mut input: Option<String> = None;
     let mut jsonl = false;
-    let mut out_path = None;
-    let mut filter = None;
-    let mut anonymize_key = None;
-    let mut keep_oui = false;
-    let mut deterministic = false;
-    let mut no_header_comments = false;
+    let mut common = CommonCliFlags::default();
 
     let mut i = 0usize;
     while i < args.len() {
-        match args[i].as_str() {
-            "--sample" => input = Some("--sample".to_owned()),
-            "--format" | "-f" => {
-                i += 1;
-                let v = args.get(i).ok_or("--format requires csv or jsonl")?;
-                match v.trim().to_ascii_lowercase().as_str() {
-                    "csv" => jsonl = false,
-                    "jsonl" => jsonl = true,
-                    other => {
-                        return Err(format!("Unsupported --format '{other}' for 'vendor-ie'."));
-                    }
+        if !common.try_consume(args, &mut i, true, true, true)? {
+            match args[i].as_str() {
+                "--sample" => input = Some("--sample".to_owned()),
+                "--format" | "-f" => {
+                    jsonl = parse_csv_or_jsonl_format(
+                        take_opt_val(args, &mut i, "--format requires csv or jsonl")?,
+                        "vendor-ie",
+                    )?;
                 }
-            }
-            "--out" | "-o" => {
-                i += 1;
-                out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires path")?));
-            }
-            "--filter" => {
-                i += 1;
-                filter = Some(args.get(i).ok_or("--filter requires DSL")?.clone());
-            }
-            "--anonymize-macs" => {
-                i += 1;
-                anonymize_key = Some(args.get(i).ok_or("--anonymize-macs requires KEY")?.clone());
-            }
-            "--keep-oui" => keep_oui = true,
-            "--deterministic" => deterministic = true,
-            "--no-header-comments" => no_header_comments = true,
-            other if other.starts_with('-') => {
-                return Err(format!("Unknown option for 'vendor-ie': {other}"));
-            }
-            pos => {
-                if input.is_none() {
-                    input = Some(pos.to_owned());
-                } else {
-                    return Err(format!("Unexpected extra argument: {pos}"));
-                }
+                other => push_single_positional(&mut input, other, "vendor-ie")?,
             }
         }
         i += 1;
@@ -785,12 +644,12 @@ pub fn parse_vendor_ie_args(args: &[String]) -> Result<VendorIeCliArgs, String> 
     Ok(VendorIeCliArgs {
         input: input.ok_or("Missing trace path or '--sample' for 'vendor-ie'.")?,
         jsonl,
-        out_path,
-        filter,
-        anonymize_key,
-        keep_oui,
-        deterministic,
-        no_header_comments,
+        out_path: common.out_path,
+        filter: common.filter,
+        anonymize_key: common.anonymize_key,
+        keep_oui: common.keep_oui,
+        deterministic: common.deterministic,
+        no_header_comments: common.no_header_comments,
     })
 }
 
@@ -839,7 +698,7 @@ fn load_state_sync(
     }
 
     let mut loaded = 0usize;
-    wifi_capture::offline::read_file_packets(
+    let (_count, _dur, meta) = wifi_capture::offline::read_file_packets_with_meta(
         path,
         |ts_us, mut data| {
             if data.len() > crate::state::MAX_PACKET_BYTES {
@@ -851,29 +710,17 @@ fn load_state_sync(
                 .ingest_radiotap_packet(&data, ts_us)
                 .map(|f| crate::state::PacketFilterMeta::from_frame(&f));
             if keep_raw {
-                while !state.raw_packets.is_empty()
-                    && (state.raw_packets.len() >= crate::state::MAX_RAW_PACKETS
-                        || state.raw_buffer_bytes.saturating_add(data.len())
-                            > crate::state::MAX_RAW_BUFFER_BYTES)
-                {
-                    if let Some((_, evicted)) = state.raw_packets.pop_front() {
-                        state.raw_buffer_bytes =
-                            state.raw_buffer_bytes.saturating_sub(evicted.len());
-                    }
-                    state.raw_packet_meta.pop_front();
-                }
-                state.raw_buffer_bytes = state.raw_buffer_bytes.saturating_add(data.len());
-                state.raw_packets.push_back((ts_us, data));
-                state.raw_packet_meta.push_back(meta);
+                state.push_raw_packet_in_memory(ts_us, data, meta);
             }
             loaded += 1;
             true
         },
         |_| {},
+        true,
     )
     .map_err(|e| format!("{}: {}", e.what_happened, e.why_it_happened))?;
 
-    state.last_file_metadata = wifi_capture::offline::read_pcapng_capture_metadata(path).ok();
+    state.last_file_metadata = Some(meta);
     state.source_label = format!("{source} ({loaded} frames)");
     if let Some(f) = filter {
         state.filter_text = f.to_owned();

@@ -253,6 +253,15 @@ pub fn parse_80211_frame(
     prev_ampdu_ref: Option<u32>,
 ) -> Result<ParsedFrame, CoreError> {
     let rt = parse_radiotap(raw_packet)?;
+    parse_80211_frame_with_radiotap(raw_packet, rt, capture_ts_us, prev_ampdu_ref)
+}
+
+pub(crate) fn parse_80211_frame_with_radiotap(
+    raw_packet: &[u8],
+    rt: RadiotapInfo,
+    capture_ts_us: u64,
+    prev_ampdu_ref: Option<u32>,
+) -> Result<ParsedFrame, CoreError> {
     let mpdu_with_fcs = raw_packet.get(rt.header_len..).unwrap_or(&[]);
     if mpdu_with_fcs.len() < 10 {
         return Err(CoreError::TruncatedFrame("802.11 MAC header < 10 bytes"));

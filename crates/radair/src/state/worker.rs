@@ -536,14 +536,36 @@ impl RadAirState {
         self.is_stopping_live = false;
     }
 
+    /// Appends one packet into `raw_packets`, keeping memory within `MAX_RAW_PACKETS` and
+    /// `MAX_RAW_BUFFER_BYTES` without spilling evicted packets to disk.
+    pub(crate) fn push_raw_packet_in_memory(
+        &mut self,
+        ts_us: u64,
+        data: Vec<u8>,
+        meta: Option<PacketFilterMeta>,
+    ) {
+        self.push_raw_packet_inner(ts_us, data, meta, MAX_RAW_PACKETS, false);
+    }
+
     /// Appends one packet into `raw_packets`, streaming oldest evicted frames into a rolling
     /// `.pcapng` spill file when `cap` (`MAX_RAW_PACKETS`) or `MAX_RAW_BUFFER_BYTES` is reached.
     pub fn push_raw_packet_with_spill_at(
         &mut self,
         ts_us: u64,
+        data: Vec<u8>,
+        meta: Option<PacketFilterMeta>,
+        cap: usize,
+    ) {
+        self.push_raw_packet_inner(ts_us, data, meta, cap, true);
+    }
+
+    fn push_raw_packet_inner(
+        &mut self,
+        ts_us: u64,
         mut data: Vec<u8>,
         meta: Option<PacketFilterMeta>,
         cap: usize,
+        allow_spill: bool,
     ) {
         const MAX_SPILL_BYTES: u64 = 512 * 1024 * 1024;
         let cap = cap.max(1);
@@ -566,7 +588,7 @@ impl RadAirState {
             self.raw_buffer_bytes = self.raw_buffer_bytes.saturating_sub(ev_data.len());
             self.raw_packet_meta.pop_front();
             self.dropped_raw_packets = self.dropped_raw_packets.saturating_add(1);
-            if !self.spill_failed && self.spill_writer.is_none() {
+            if allow_spill && !self.spill_failed && self.spill_writer.is_none() {
                 let path = self.spill_file_path.get_or_insert_with(|| {
                     let nanos = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -664,20 +686,9 @@ impl RadAirState {
             return;
         }
         for (ts_us, pkt_bytes) in &self.raw_packets {
-            if let Ok(frame) = parse_80211_frame(pkt_bytes, *ts_us, None)
-                && frame.kind == wifi_core::FrameKind::Data
-                && !frame.protected
-                && !frame.bad_fcs
-            {
-                let mpdu_with_fcs = pkt_bytes.get(frame.radiotap.header_len..).unwrap_or(&[]);
-                let mpdu = if frame.has_fcs_at_end && mpdu_with_fcs.len() >= 14 {
-                    &mpdu_with_fcs[..mpdu_with_fcs.len() - 4]
-                } else {
-                    mpdu_with_fcs
-                };
+            if let Ok(frame) = parse_80211_frame(pkt_bytes, *ts_us, None) {
                 self.analyzer
-                    .wpa_decryptor
-                    .observe_mpdu(mpdu, frame.bssid, frame.station_mac);
+                    .observe_eapol_from_raw_frame(pkt_bytes, &frame);
             }
         }
         self.rebuild_snapshot();

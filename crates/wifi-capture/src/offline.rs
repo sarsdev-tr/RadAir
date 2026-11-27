@@ -23,11 +23,10 @@ use wifi_core::provenance::to_lower_hex;
 
 use crate::{ActionableCaptureError, CaptureEvent, CaptureProgress};
 
+pub use wifi_core::MAX_PCAPNG_INTERFACES;
+
 /// Hard per-packet payload byte ceiling enforced before copying decoded packet slices into heap buffers.
 pub const MAX_CAPTURED_PACKET_BYTES: usize = 65_536;
-
-/// Maximum PCAPNG `InterfaceDescriptionBlock` entries accepted in a single section.
-pub const MAX_PCAPNG_INTERFACES: usize = 256;
 
 pub(crate) fn bounded_packet_vec(data: &[u8]) -> Vec<u8> {
     data[..data.len().min(MAX_CAPTURED_PACKET_BYTES)].to_vec()
@@ -113,7 +112,8 @@ pub fn read_file_packets(
     Ok((count, dur))
 }
 
-fn read_file_packets_with_meta(
+/// Reads packets from a `.pcap` or `.pcapng` file while optionally computing SHA-256 and SHB/IDB provenance.
+pub fn read_file_packets_with_meta(
     path: &Path,
     mut on_packet: impl FnMut(u64, Vec<u8>) -> bool,
     mut on_progress: impl FnMut(CaptureProgress),
@@ -1190,11 +1190,15 @@ pub fn run_headless_capture_to_file(
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
+    crate::live::reset_signal_stop();
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let _sig_guard = crate::live::install_signal_stop_watcher(&stop_flag);
+    let sig_guard = crate::live::install_signal_stop_watcher(&stop_flag);
     let res =
         run_headless_capture_to_file_internal(iface, plan, duration, out_path, false, &stop_flag);
     stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(h) = sig_guard {
+        let _ = h.join();
+    }
     res
 }
 
@@ -1230,7 +1234,8 @@ pub(crate) fn run_headless_capture_to_file_internal(
         );
     });
 
-    let deadline = Instant::now() + duration.max(Duration::from_millis(200));
+    let effective_dur = duration.max(Duration::from_millis(200));
+    let mut deadline: Option<Instant> = None;
     let mut analyzer = CaptureAnalyzer::default();
     let mut written = 0u64;
     let mut last_pkt_ts = 0u64;
@@ -1238,11 +1243,12 @@ pub(crate) fn run_headless_capture_to_file_internal(
     let mut write_err: Option<ActionableCaptureError> = None;
 
     loop {
-        if Instant::now() >= deadline {
+        if crate::live::signal_stop_requested() || deadline.is_some_and(|d| Instant::now() >= d) {
             stop_flag.store(true, Ordering::Relaxed);
         }
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(CaptureEvent::Packet { ts_us, data }) => {
+                deadline.get_or_insert_with(|| Instant::now() + effective_dur);
                 last_pkt_ts = last_pkt_ts.max(ts_us);
                 if let Err(e) = writer.append_packet(ts_us, &data) {
                     write_err = Some(e);
@@ -1257,6 +1263,7 @@ pub(crate) fn run_headless_capture_to_file_internal(
                 width_mhz,
                 ok,
             }) => {
+                deadline.get_or_insert_with(|| Instant::now() + effective_dur);
                 analyzer.record_channel_switch(ts_us, channel, width_mhz, ok);
             }
             Ok(CaptureEvent::Completed { .. }) => break,
@@ -1265,11 +1272,7 @@ pub(crate) fn run_headless_capture_to_file_internal(
                 break;
             }
             Ok(CaptureEvent::Progress(_)) | Ok(CaptureEvent::FileMetadata(_)) => {}
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                if stop_flag.load(Ordering::Relaxed) && written == 0 {
-                    // Let worker finish shutdown cleanly via channel completion/disconnection.
-                }
-            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
         }
     }
@@ -1311,6 +1314,7 @@ pub fn run_headless_capture_to_analyzer(
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    crate::live::reset_signal_stop();
     let adapters = crate::enumerate_wireless_adapters();
     let (guid_owned, dev_owned) = resolve_headless_adapter_pair(iface, &adapters);
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -1328,18 +1332,20 @@ pub fn run_headless_capture_to_analyzer(
         );
     });
 
-    let deadline = Instant::now() + duration.max(Duration::from_millis(200));
+    let effective_dur = duration.max(Duration::from_millis(200));
+    let mut deadline: Option<Instant> = None;
     let mut analyzer = CaptureAnalyzer::new(fcs_mode);
     let mut written = 0u64;
     let mut last_pkt_ts = 0u64;
     let mut capture_err: Option<ActionableCaptureError> = None;
 
     loop {
-        if Instant::now() >= deadline {
+        if crate::live::signal_stop_requested() || deadline.is_some_and(|d| Instant::now() >= d) {
             stop_flag.store(true, Ordering::Relaxed);
         }
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(CaptureEvent::Packet { ts_us, data }) => {
+                deadline.get_or_insert_with(|| Instant::now() + effective_dur);
                 last_pkt_ts = last_pkt_ts.max(ts_us);
                 let _ = analyzer.ingest_radiotap_packet(&data, ts_us);
                 written += 1;
@@ -1350,6 +1356,7 @@ pub fn run_headless_capture_to_analyzer(
                 width_mhz,
                 ok,
             }) => {
+                deadline.get_or_insert_with(|| Instant::now() + effective_dur);
                 analyzer.record_channel_switch(ts_us, channel, width_mhz, ok);
             }
             Ok(CaptureEvent::Completed { .. }) => break,
@@ -1390,7 +1397,7 @@ pub fn run_headless_sensor_stream(
     interval: Duration,
     max_intervals: Option<u64>,
     fcs_mode: wifi_core::FcsFilterMode,
-    mut on_interval: impl FnMut(u64, &CaptureAnalyzer, u64) -> Result<bool, String>,
+    on_interval: impl FnMut(u64, &CaptureAnalyzer, u64) -> Result<bool, String>,
 ) -> Result<(), ActionableCaptureError> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1413,6 +1420,34 @@ pub fn run_headless_sensor_stream(
         );
     });
 
+    let res = run_sensor_stream_from_receiver(
+        &rx,
+        &stop_flag,
+        interval,
+        max_intervals,
+        fcs_mode,
+        on_interval,
+    );
+
+    stop_flag.store(true, Ordering::Relaxed);
+    drop(rx);
+    let _ = worker.join();
+    if let Some(h) = sig_guard {
+        let _ = h.join();
+    }
+    res
+}
+
+pub(crate) fn run_sensor_stream_from_receiver(
+    rx: &crossbeam_channel::Receiver<CaptureEvent>,
+    stop_flag: &std::sync::atomic::AtomicBool,
+    interval: Duration,
+    max_intervals: Option<u64>,
+    fcs_mode: wifi_core::FcsFilterMode,
+    mut on_interval: impl FnMut(u64, &CaptureAnalyzer, u64) -> Result<bool, String>,
+) -> Result<(), ActionableCaptureError> {
+    use std::sync::atomic::Ordering;
+
     let effective_interval = interval.max(Duration::from_millis(200));
     let mut interval_idx = 0u64;
     let mut last_switch: Option<(u32, u16, bool)> = None;
@@ -1428,8 +1463,8 @@ pub fn run_headless_sensor_stream(
             break;
         }
 
-        let started = Instant::now();
-        let deadline = started + effective_interval;
+        let mut started: Option<Instant> = (interval_idx > 0).then(Instant::now);
+        let mut deadline: Option<Instant> = started.map(|s| s + effective_interval);
         let mut analyzer = CaptureAnalyzer::new(fcs_mode);
         let mut seeded_switch = false;
         let mut interval_packets = 0u64;
@@ -1441,13 +1476,22 @@ pub fn run_headless_sensor_stream(
                 stop_flag.store(true, Ordering::Relaxed);
                 break;
             }
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let wait = (deadline - now).min(Duration::from_millis(50));
+            let wait = if let Some(dl) = deadline {
+                let now = Instant::now();
+                if now >= dl {
+                    break;
+                }
+                (dl - now).min(Duration::from_millis(50))
+            } else {
+                Duration::from_millis(50)
+            };
             match rx.recv_timeout(wait) {
                 Ok(CaptureEvent::Packet { ts_us, data }) => {
+                    if started.is_none() {
+                        let s = Instant::now();
+                        started = Some(s);
+                        deadline = Some(s + effective_interval);
+                    }
                     if !seeded_switch && let Some((ch, bw, ok)) = last_switch {
                         analyzer.record_channel_switch(ts_us, ch, bw, ok);
                         seeded_switch = true;
@@ -1462,6 +1506,11 @@ pub fn run_headless_sensor_stream(
                     width_mhz,
                     ok,
                 }) => {
+                    if started.is_none() {
+                        let s = Instant::now();
+                        started = Some(s);
+                        deadline = Some(s + effective_interval);
+                    }
                     last_switch = Some((channel, width_mhz, ok));
                     seeded_switch = true;
                     analyzer.record_channel_switch(ts_us, channel, width_mhz, ok);
@@ -1484,24 +1533,20 @@ pub fn run_headless_sensor_stream(
             }
         }
 
-        if let Some(err) = capture_err.take()
-            && interval_packets == 0
-            && interval_idx == 0
-        {
-            stop_flag.store(true, Ordering::Relaxed);
-            drop(rx);
-            let _ = worker.join();
-            if let Some(h) = sig_guard {
-                let _ = h.join();
+        if interval_packets == 0 && capture_err.is_some() {
+            if interval_idx == 0
+                && let Some(err) = capture_err.take()
+            {
+                return Err(err);
             }
-            return Err(err);
+            break;
         }
 
         let end_ts = system_now_us().max(last_pkt_ts);
         if end_ts > 0 {
             analyzer.finish_pending_dwell(end_ts);
         }
-        let elapsed_s = started.elapsed().as_secs().max(1);
+        let elapsed_s = started.map_or(1, |s| s.elapsed().as_secs().max(1));
         let should_continue = on_interval(interval_idx, &analyzer, elapsed_s).map_err(|msg| {
             ActionableCaptureError {
                 what_happened: "Sensor interval handler failed.".into(),
@@ -1523,12 +1568,6 @@ pub fn run_headless_sensor_stream(
         }
     }
 
-    stop_flag.store(true, Ordering::Relaxed);
-    drop(rx);
-    let _ = worker.join();
-    if let Some(h) = sig_guard {
-        let _ = h.join();
-    }
     if let Some(err) = capture_err {
         return Err(err);
     }
@@ -1776,5 +1815,48 @@ mod tests {
         assert!(idb_err.what_happened.contains("256"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sensor_stream_returns_error_on_later_interval_disconnect() {
+        use std::sync::atomic::AtomicBool;
+
+        crate::live::reset_signal_stop();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let stop = AtomicBool::new(false);
+        let rt_ack = vec![0u8, 0, 8, 0, 0, 0, 0, 0, 0xD4, 0, 0, 0, 1, 2, 3, 4, 5, 6];
+        tx.send(CaptureEvent::Packet {
+            ts_us: 1_000,
+            data: rt_ack,
+        })
+        .unwrap();
+
+        let err_sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(260));
+            let _ = tx.send(CaptureEvent::Error(ActionableCaptureError {
+                what_happened: "USB adapter unplugged.".into(),
+                why_it_happened: "Simulated disconnect on interval 1.".into(),
+                what_to_do_next: "Reconnect adapter.".into(),
+                can_fallback_to_offline: false,
+                requires_elevation: false,
+            }));
+        });
+
+        let mut seen_intervals = Vec::new();
+        let res = run_sensor_stream_from_receiver(
+            &rx,
+            &stop,
+            Duration::from_millis(200),
+            None,
+            wifi_core::FcsFilterMode::AcceptValidOnly,
+            |idx, az, _| {
+                seen_intervals.push((idx, az.store.total_seen_packets));
+                Ok(true)
+            },
+        );
+        let _ = err_sender.join();
+        assert_eq!(seen_intervals, vec![(0, 1)]);
+        let err = res.expect_err("interval 1 error must propagate instead of returning Ok(())");
+        assert!(err.what_happened.contains("USB adapter unplugged"));
     }
 }

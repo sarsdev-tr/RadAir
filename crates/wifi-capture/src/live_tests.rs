@@ -434,3 +434,22 @@ fn windows_error_50_channel_tune_falls_back_without_aborting() {
     assert!(!should_suppress_error_50_switch(true, &Err(err_5)));
     assert!(!should_suppress_error_50_switch(false, &Err(err_50)));
 }
+
+#[test]
+fn sudo_nopass_parser_rejects_unrelated_nopasswd_entries() {
+    let pop_os_sudo_l = "\
+User alice may run the following commands on pop-os:
+    (ALL : ALL) ALL
+    (root) NOPASSWD: /usr/bin/system76-power
+";
+    let radair_exe = std::path::Path::new("/usr/local/bin/radair");
+    assert!(!sudo_list_grants_nopass_for_exe(pop_os_sudo_l, radair_exe));
+
+    let radair_nopass = "\
+    (root) NOPASSWD: /usr/bin/other, /usr/local/bin/radair --capture-worker *
+";
+    assert!(sudo_list_grants_nopass_for_exe(radair_nopass, radair_exe));
+
+    let all_nopass = "    (ALL) NOPASSWD: ALL\n";
+    assert!(sudo_list_grants_nopass_for_exe(all_nopass, radair_exe));
+}

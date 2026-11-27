@@ -2,6 +2,22 @@
 
 All notable changes to RadAir are documented in this file.
 
+## [0.2.1] - 2026-11-27
+
+### Changed
+- Bumped workspace crates (`wifi-oui`, `wifi-core`, `wifi-capture`, `radair`) to `0.2.1` and refreshed golden CLI version strings (`crates/radair/tests/golden/`).
+- Decoded Radiotap headers once per frame via `parse_80211_frame_with_radiotap` and stopped falling back to `self.prev_ampdu_ref` across channels when `ch.1 > 0` (`crates/wifi-core/src/ieee80211.rs`, `crates/wifi-core/src/lib.rs`).
+- Unified Pcap and PcapNG stream parsing in `wifi_core::visit_capture_reader` with `read_exact` and `MAX_PCAPNG_INTERFACES = 256` across `visit_capture_frames` and `merge::read_source_packets` (`crates/wifi-core/src/lib.rs`, `crates/wifi-core/src/merge.rs`, `crates/wifi-capture/src/offline.rs`).
+- Switched `load_state_sync` to single-pass `read_file_packets_with_meta`, switched capped `dwell_segments` eviction to bulk `drain(..drop_n)`, and factored shared `CommonCliFlags` and `push_raw_packet_in_memory` helpers (`crates/wifi-core/src/lib.rs`, `crates/radair/src/headless.rs`, `crates/radair/src/state/worker.rs`).
+- Updated documentation (`README.md`, `SECURITY.md`, `docs/TEST_REPORT.md`, `docs/RELEASE_NOTES_v0.2.1.md`).
+
+### Fixed
+- Fixed Linux `sudo -n` preflight (`sudo_list_grants_nopass_for_exe` and `can_run_sudo_nopass`) so systems with unrelated `NOPASSWD` rules fall back to `pkexec` instead of failing immediately (`crates/wifi-capture/src/live.rs`).
+- Deferred capture duration countdowns until the first packet or channel switch in headless capture and sensor interval `0`, and called `reset_signal_stop()` before capture watcher setup (`crates/wifi-capture/src/offline.rs`, `crates/wifi-capture/src/multi_local.rs`).
+- Preserved live capture errors on later sensor intervals or after receiving packets so `radair-sensor` exits non-zero instead of treating fatal disconnects as clean EOF (`crates/wifi-capture/src/offline.rs`).
+- Reused `CaptureAnalyzer::observe_eapol_from_raw_frame` in `RadAirState::apply_wpa_psk` so retroactive passphrase entry handles `F_DATAPAD` padding and PTK-protected EAPOL Group Key rotation (`crates/wifi-core/src/lib.rs`, `crates/radair/src/state/worker.rs`).
+- Added regression tests covering mixed `sudoers` `NOPASSWD` rules, late sensor disconnect errors, `F_DATAPAD` + protected GTK replay in `apply_wpa_psk`, and cross-channel `ampdu_ref` isolation plus PcapNG IDB limits.
+
 ## [0.2.0] - 2026-11-27
 
 ### Added
