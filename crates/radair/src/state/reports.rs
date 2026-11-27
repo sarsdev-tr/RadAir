@@ -9,6 +9,7 @@ use wifi_core::{
     MacPseudonymizer, ProvenanceMetadata, VendorIeTimelineRecord, WhatIfScenarioReport,
     anonymize_macs_in_text, build_prescription_report, compute_unexplained_occupancy,
     confidence_for_channel, confidence_for_trace, format_mac_opt,
+    json_min::finite_f32,
     provenance::{md_code_span, sanitize_md_inline},
 };
 
@@ -253,7 +254,7 @@ impl RadAirState {
                 rec.max_len,
                 rec.has_mutating_bytes(),
                 offsets.join(","),
-                rec.entropy_bits,
+                finite_f32(rec.entropy_bits),
                 ascii_json.join(","),
             )?;
         }
@@ -859,10 +860,10 @@ impl RadAirState {
                 "    {{\"channel\": {}, \"band\": \"{}\", \"utilization_pct\": {:.2}, \"physical_aps\": {}, \"frames\": {}, \"retry_pct\": {:.2}, \"confidence\": \"{}\"}}{comma}",
                 ch.channel,
                 escape_json_str(ch.band.label()),
-                ch.utilization_pct,
+                finite_f32(ch.utilization_pct),
                 ch.physical_aps.len(),
                 ch.counters.packet_count,
-                ch.counters.retry_pct(),
+                finite_f32(ch.counters.retry_pct()),
                 escape_json_str(ch_conf.label),
             );
         }
@@ -888,8 +889,8 @@ impl RadAirState {
                 b.meta.channel_width_mhz,
                 escape_json_str(b.meta.security.label()),
                 escape_json_str(b.meta.max_phy.short_label()),
-                b.airtime_pct_of_channel,
-                b.counters.retry_pct(),
+                finite_f32(b.airtime_pct_of_channel),
+                finite_f32(b.counters.retry_pct()),
                 b.warning_count,
             );
         }

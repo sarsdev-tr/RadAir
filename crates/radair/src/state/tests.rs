@@ -1039,3 +1039,19 @@ fn apply_wpa_psk_handles_datapad_handshake_and_protected_gtk_rotation() {
     assert_eq!(state.analyzer.wpa_decryptor.active_key_count(), 1);
     assert_eq!(state.analyzer.wpa_decryptor.active_gtk_count(), 1);
 }
+
+#[test]
+fn json_reports_sanitize_non_finite_floats() {
+    let mut state = RadAirState::new_headless(wifi_core::RfPolicyProfile::Default);
+    state.load_sample_capture();
+    assert!(!state.snapshot.tree.channels.is_empty());
+    state.snapshot.tree.channels[0].utilization_pct = f32::NAN;
+    if state.snapshot.tree.channels.len() > 1 {
+        state.snapshot.tree.channels[1].utilization_pct = f32::INFINITY;
+    }
+    let json = state.build_audit_report_json();
+    assert!(!json.contains("NaN"));
+    assert!(!json.contains(": inf"));
+    assert!(!json.contains(": -inf"));
+    assert!(json.contains("\"utilization_pct\": 0.00"));
+}
