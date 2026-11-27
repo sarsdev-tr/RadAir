@@ -97,6 +97,14 @@ pub fn format_mac_opt(mac: MacAddr, pseudo: Option<&MacPseudonymizer>) -> String
     }
 }
 
+/// Parses a string MAC address and formats it with `pseudo` when valid and pseudonymization is active.
+pub fn format_mac_str_opt(raw_mac: &str, pseudo: Option<&MacPseudonymizer>) -> String {
+    match (raw_mac.parse::<MacAddr>(), pseudo) {
+        (Ok(m), Some(p)) => p.format_mac(m),
+        _ => raw_mac.to_owned(),
+    }
+}
+
 fn is_colon_mac_slice(s: &[u8]) -> bool {
     s.len() == 17
         && [2, 5, 8, 11, 14].iter().all(|&c| s[c] == b':')

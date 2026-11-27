@@ -107,15 +107,18 @@ impl RoamingTracker {
     }
 
     fn touch_station(&mut self, sta: MacAddr, seq: u64) -> &mut StationRoamState {
-        if let Some(existing) = self.stations.get(&sta) {
-            let old_seq = existing.last_seen_seq;
-            self.seq_index.remove(&(old_seq, sta));
-        } else if self.stations.len() >= MAX_ROAM_TRACKED_STATIONS
-            && let Some((_, lru_mac)) = self.seq_index.pop_first()
-        {
-            self.stations.remove(&lru_mac);
-        }
-        self.seq_index.insert((seq, sta));
+        let old_seq = self
+            .stations
+            .get(&sta)
+            .map(|existing| existing.last_seen_seq);
+        crate::touch_lru_map(
+            &mut self.stations,
+            &mut self.seq_index,
+            MAX_ROAM_TRACKED_STATIONS,
+            sta,
+            old_seq,
+            seq,
+        );
         let st = self.stations.entry(sta).or_insert(StationRoamState {
             current_bssid: None,
             pending_target_bssid: None,

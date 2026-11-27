@@ -236,7 +236,6 @@ fn escape_md_cell_and_audit_reports_escape_pipes_newlines_and_html() {
             category: "Unknown".into(),
             summary: "synthetic".into(),
             raw_after_oui: vec![0x7F, 0x01],
-            body: vec![0x01],
             fields: Vec::new(),
             ascii_strings: vec!["TAG|1\nLINE2".into()],
             entropy_bits: 1.0,

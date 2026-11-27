@@ -11,7 +11,9 @@ use crate::json_min::{JsonVal, escape_json_string, finite_f32, parse_json};
 use crate::loss::{CoverageSource, MeasurementQualitySummary};
 use crate::model::{Band, MacAddr};
 use crate::node_tree::{BssidNode, ClientNode, NodeTree, PhysicalApGroupNode};
-use crate::provenance::{MacPseudonymizer, ProvenanceMetadata, escape_csv_cell, format_mac_opt};
+use crate::provenance::{
+    MacPseudonymizer, ProvenanceMetadata, escape_csv_cell, format_mac_opt, format_mac_str_opt,
+};
 use crate::quality::{ConfidenceLevel, confidence_for_channel, confidence_for_trace};
 
 /// Counterfactual RF tuning parameters applied to an analyzed [`NodeTree`].
@@ -610,25 +612,6 @@ pub struct WhatIfScenarioReport {
     pub channels: Vec<WhatIfChannelDelta>,
     pub bssids: Vec<WhatIfBssidDelta>,
     pub clients: Vec<WhatIfClientDelta>,
-}
-
-fn parse_mac_str(s: &str) -> Option<MacAddr> {
-    let hex: String = s.chars().filter(char::is_ascii_hexdigit).collect();
-    if hex.len() != 12 {
-        return None;
-    }
-    let mut out = [0u8; 6];
-    for (i, slot) in out.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(MacAddr(out))
-}
-
-fn format_mac_str_opt(raw_mac: &str, pseudo: Option<&MacPseudonymizer>) -> String {
-    match (parse_mac_str(raw_mac), pseudo) {
-        (Some(m), Some(p)) => p.format_mac(m),
-        _ => raw_mac.to_owned(),
-    }
 }
 
 impl WhatIfScenarioReport {

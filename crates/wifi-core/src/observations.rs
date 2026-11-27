@@ -254,10 +254,6 @@ struct EssidBssEntry {
 }
 
 impl ObservationEngine {
-    pub fn evaluate_with_slice(tree: &NodeTree, slice: &TimeSliceSummary) -> Vec<Observation> {
-        Self::evaluate_with_policy(tree, slice, &ObservationPolicy::default())
-    }
-
     pub fn evaluate_with_policy(
         tree: &NodeTree,
         slice: &TimeSliceSummary,
@@ -645,16 +641,8 @@ impl ObservationEngine {
         for ch in &tree.channels {
             for ap in &ch.physical_aps {
                 for b in &ap.bssids {
-                    let sec_flap = if slice.window_us > 0 {
-                        slice.security_flap_bssids.contains(&b.meta.bssid)
-                    } else {
-                        b.meta.security_flap_detected
-                    };
-                    let ch_flap = if slice.window_us > 0 {
-                        slice.channel_flap_bssids.contains(&b.meta.bssid)
-                    } else {
-                        b.meta.channel_oscillation_detected
-                    };
+                    let sec_flap = slice.security_flap_bssids.contains(&b.meta.bssid);
+                    let ch_flap = slice.channel_flap_bssids.contains(&b.meta.bssid);
                     if policy.check_authorized_bssid(&b.meta.ssid, b.meta.bssid) == Some(false)
                         && flagged_evil_bssids.insert(b.meta.bssid)
                     {

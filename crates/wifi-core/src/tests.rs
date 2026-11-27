@@ -560,7 +560,9 @@ fn enforces_bounded_time_buckets_bssids_and_vendor_ie_caps() {
 
     // 2. VendorIeMutationTracker stream and body-length bounds
     let mut tracker = VendorIeMutationTracker::new();
-    let oversized_body = vec![0xABu8; MAX_VENDOR_IE_BODY_BYTES + 200];
+    let mut raw_after_oui = Vec::with_capacity(1 + MAX_VENDOR_IE_BODY_BYTES + 200);
+    raw_after_oui.push(1);
+    raw_after_oui.resize(1 + MAX_VENDOR_IE_BODY_BYTES + 200, 0xABu8);
     let vie = DecodedVendorIe {
         oui: [0xDE, 0xAD, 0xBE],
         oui_hex: "DE:AD:BE".into(),
@@ -569,8 +571,7 @@ fn enforces_bounded_time_buckets_bssids_and_vendor_ie_caps() {
         signature_name: None,
         category: "Unknown".into(),
         summary: String::new(),
-        raw_after_oui: vec![1],
-        body: oversized_body,
+        raw_after_oui,
         fields: vec![],
         ascii_strings: vec![],
         entropy_bits: 0.0,

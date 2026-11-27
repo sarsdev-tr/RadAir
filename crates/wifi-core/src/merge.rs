@@ -144,14 +144,18 @@ struct LoadedPacket {
 fn read_source_packets(
     spec: &MergeSourceSpec,
     adapter_idx: usize,
-) -> Result<Vec<LoadedPacket>, String> {
+) -> Result<(Vec<LoadedPacket>, SequenceLossTracker), String> {
     let file = File::open(&spec.path)
         .map_err(|e| format!("Failed to open merge source '{}': {e}", spec.path.display()))?;
     let mut out = Vec::new();
+    let mut loss = SequenceLossTracker::default();
     crate::visit_capture_reader(BufReader::new(file), |ts_us, raw| {
         let data = raw.to_vec();
         let seq_in_adapter = out.len() as u64;
         let parsed = parse_80211_frame(&data, ts_us, None).ok();
+        if let Some(ref frame) = parsed {
+            loss.observe_frame(frame, None);
+        }
         let bssid_tsf = parsed
             .as_ref()
             .and_then(|f| Some((f.bssid?, f.beacon_tsf_us?)));
@@ -181,7 +185,7 @@ fn read_source_packets(
         });
     })
     .map_err(|e| format!("Failed reading source '{}': {e}", spec.path.display()))?;
-    Ok(out)
+    Ok((out, loss))
 }
 
 fn median_i64(values: &mut [i64]) -> i64 {
@@ -214,8 +218,11 @@ pub fn merge_pcapng_files(
     }
 
     let mut per_adapter_pkts: Vec<Vec<LoadedPacket>> = Vec::with_capacity(sources.len());
+    let mut per_adapter_loss: Vec<SequenceLossTracker> = Vec::with_capacity(sources.len());
     for (idx, spec) in sources.iter().enumerate() {
-        per_adapter_pkts.push(read_source_packets(spec, idx)?);
+        let (pkts, loss) = read_source_packets(spec, idx)?;
+        per_adapter_pkts.push(pkts);
+        per_adapter_loss.push(loss);
     }
 
     // Build beacon TSF index from reference adapter 0 -> host timestamp
@@ -246,13 +253,10 @@ pub fn merge_pcapng_files(
         }
         offsets[idx] = offset_us;
 
-        let mut loss = SequenceLossTracker::default();
         for pkt in pkts.iter_mut() {
             pkt.aligned_ts_us = shift_timestamp(pkt.host_ts_us, offset_us);
-            if let Ok(frame) = parse_80211_frame(&pkt.data, pkt.aligned_ts_us, None) {
-                loss.observe_frame(&frame, None);
-            }
         }
+        let loss = &per_adapter_loss[idx];
         stats.push(AdapterMergeStats {
             adapter_name: sources[idx].adapter_name.clone(),
             input_frames: pkts.len() as u64,

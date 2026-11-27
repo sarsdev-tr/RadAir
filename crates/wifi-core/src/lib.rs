@@ -108,6 +108,28 @@ pub use what_if::{
 };
 pub use wifi_oui;
 
+/// Updates a bounded `(seq_index, map)` LRU index, returning any evicted key.
+pub(crate) fn touch_lru_map<K: Ord + Copy, V>(
+    map: &mut BTreeMap<K, V>,
+    seq_index: &mut BTreeSet<(u64, K)>,
+    max_entries: usize,
+    key: K,
+    old_seq: Option<u64>,
+    new_seq: u64,
+) -> Option<K> {
+    let mut evicted = None;
+    if let Some(prev) = old_seq {
+        seq_index.remove(&(prev, key));
+    } else if map.len() >= max_entries
+        && let Some((_, lru_key)) = seq_index.pop_first()
+    {
+        map.remove(&lru_key);
+        evicted = Some(lru_key);
+    }
+    seq_index.insert((new_seq, key));
+    evicted
+}
+
 /// Core parsing and analysis errors.
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
@@ -228,6 +250,16 @@ impl CaptureAnalyzer {
         self.pending_dwell = pending;
     }
 
+    fn push_dwell_segment(&mut self, seg: ChannelDwellSegment) {
+        if self.dwell_segments.len() >= loss::MAX_DWELL_SEGMENTS {
+            let drop_n = (self.dwell_segments.len() + 1 - loss::MAX_DWELL_SEGMENTS)
+                .max(1_024)
+                .min(self.dwell_segments.len());
+            self.dwell_segments.drain(..drop_n);
+        }
+        self.dwell_segments.push(seg);
+    }
+
     /// Records a live channel tune/hop event into the dwell segment timeline.
     pub fn record_channel_switch(
         &mut self,
@@ -252,13 +284,7 @@ impl CaptureAnalyzer {
         };
         if let Some(mut prev) = self.pending_dwell.take() {
             prev.end_ts_us = ts_us.max(prev.start_ts_us);
-            if self.dwell_segments.len() >= loss::MAX_DWELL_SEGMENTS {
-                let drop_n = (self.dwell_segments.len() + 1 - loss::MAX_DWELL_SEGMENTS)
-                    .max(1_024)
-                    .min(self.dwell_segments.len());
-                self.dwell_segments.drain(..drop_n);
-            }
-            self.dwell_segments.push(prev);
+            self.push_dwell_segment(prev);
         }
         self.pending_dwell = Some(ChannelDwellSegment {
             start_ts_us: ts_us,
@@ -274,31 +300,22 @@ impl CaptureAnalyzer {
     pub fn finish_pending_dwell(&mut self, end_ts_us: u64) {
         if let Some(mut prev) = self.pending_dwell.take() {
             prev.end_ts_us = end_ts_us.max(prev.start_ts_us);
-            if self.dwell_segments.len() >= loss::MAX_DWELL_SEGMENTS {
-                let drop_n = (self.dwell_segments.len() + 1 - loss::MAX_DWELL_SEGMENTS)
-                    .max(1_024)
-                    .min(self.dwell_segments.len());
-                self.dwell_segments.drain(..drop_n);
-            }
-            self.dwell_segments.push(prev);
+            self.push_dwell_segment(prev);
         }
     }
 
     fn touch_catalog_lru(&mut self, bssid: MacAddr) {
-        if let Some(old_seq) = self.catalog_last_seen_seq.insert(bssid, self.ingest_seq) {
-            self.catalog_seq_index.remove(&(old_seq, bssid));
-        } else if self.catalog.len() >= MAX_TRACKED_BSSIDS
-            && let Some((_, lru_bssid)) = self.catalog_seq_index.pop_first()
-        {
-            self.catalog.remove(&lru_bssid);
-            self.catalog_last_seen_seq.remove(&lru_bssid);
+        let old_seq = self.catalog_last_seen_seq.insert(bssid, self.ingest_seq);
+        if let Some(evicted) = touch_lru_map(
+            &mut self.catalog,
+            &mut self.catalog_seq_index,
+            MAX_TRACKED_BSSIDS,
+            bssid,
+            old_seq,
+            self.ingest_seq,
+        ) {
+            self.catalog_last_seen_seq.remove(&evicted);
         }
-        self.catalog_seq_index.insert((self.ingest_seq, bssid));
-    }
-
-    /// Computes capture-wide or slice-wide measurement coverage, sequence loss, and missing-rate metrics.
-    pub fn measurement_quality(&self, slice: &TimeSliceSummary) -> MeasurementQualitySummary {
-        self.measurement_quality_for_slice(slice, false)
     }
 
     fn measurement_quality_for_slice(
