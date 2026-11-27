@@ -733,8 +733,17 @@ impl ObservationEngine {
                 distinct_ouis.len() > 1 && (distinct.len() > 1 || distinct_mfp.len() > 1);
             let has_weak_downgrade =
                 distinct.len() > 1 && entries.iter().any(|e| e.security.is_weak());
-            let has_laa_rogue_coexistence = distinct_ouis.len() > 1
-                && entries.iter().any(|e| e.bssid.is_locally_administered());
+            let has_burned_in = entries.iter().any(|e| !e.bssid.is_locally_administered());
+            let has_laa = entries.iter().any(|e| e.bssid.is_locally_administered());
+            // Legitimate enterprise multi-BSSID LAA APs (UniFi/Aruba/Cisco/6 GHz) either make all
+            // BSSIDs locally administered or share the lower two OUI octets with the primary radio.
+            // Only flag LAA coexistence when a burned-in AP and an unrelated-OUI LAA AP share an ESSID.
+            let distinct_base_ouis: BTreeSet<[u8; 2]> = entries
+                .iter()
+                .map(|e| [e.bssid.0[1], e.bssid.0[2]])
+                .collect();
+            let has_laa_rogue_coexistence =
+                has_burned_in && has_laa && distinct_base_ouis.len() > 1;
             if has_cross_oui_sec_conflict || has_weak_downgrade || has_laa_rogue_coexistence {
                 let reason: String = if has_weak_downgrade && distinct_ouis.len() == 1 {
                     "Multiple BSSIDs sharing the same ESSID and vendor OUI advertise conflicting security with a weak Open/WEP/TKIP downgrade posture.".into()

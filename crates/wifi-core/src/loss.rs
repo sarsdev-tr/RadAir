@@ -323,6 +323,24 @@ impl MeasurementQualitySummary {
         dwell_segments: &[ChannelDwellSegment],
         non_empty_bucket_count: usize,
     ) -> Self {
+        Self::build_for_slice(
+            tracker,
+            slice,
+            dwell_segments,
+            non_empty_bucket_count,
+            false,
+        )
+    }
+
+    /// Builds a deterministic quality summary, aligning frame totals and avoiding capture-wide
+    /// sequence-loss carryover when `is_sliced` is true.
+    pub fn build_for_slice(
+        tracker: &SequenceLossTracker,
+        slice: &TimeSliceSummary,
+        dwell_segments: &[ChannelDwellSegment],
+        non_empty_bucket_count: usize,
+        is_sliced: bool,
+    ) -> Self {
         let slice_dur_us = slice.window_us.max(slice.bucket_duration_us.max(1));
         let mut dwell_by_ch: BTreeMap<(Band, u8), u64> = BTreeMap::new();
         let mut dwell_total_us = 0u64;
@@ -377,24 +395,47 @@ impl MeasurementQualitySummary {
             ((listened_us as f64 / trace_duration_us as f64) * 100.0).clamp(0.0, 100.0) as f32
         };
 
-        let mut all_ch_keys: Vec<(Band, u8)> = tracker
-            .by_channel
-            .keys()
-            .chain(slice.channel_active_buckets.keys())
-            .chain(dwell_by_ch.keys())
-            .copied()
-            .filter(|&(_, ch)| ch > 0)
-            .collect();
+        let mut all_ch_keys: Vec<(Band, u8)> = if is_sliced {
+            slice
+                .by_channel
+                .keys()
+                .chain(slice.channel_active_buckets.keys())
+                .chain(dwell_by_ch.keys())
+                .copied()
+                .filter(|&(_, ch)| ch > 0)
+                .collect()
+        } else {
+            tracker
+                .by_channel
+                .keys()
+                .chain(slice.channel_active_buckets.keys())
+                .chain(dwell_by_ch.keys())
+                .copied()
+                .filter(|&(_, ch)| ch > 0)
+                .collect()
+        };
         all_ch_keys.sort();
         all_ch_keys.dedup();
 
         let mut channels = Vec::with_capacity(all_ch_keys.len());
         for (band, ch) in all_ch_keys {
-            let acc = tracker
-                .by_channel
-                .get(&(band, ch))
-                .cloned()
-                .unwrap_or_default();
+            let acc = if is_sliced {
+                LossAccumulator::default()
+            } else {
+                tracker
+                    .by_channel
+                    .get(&(band, ch))
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            let ch_total_frames = if is_sliced {
+                slice
+                    .by_channel
+                    .get(&(band, ch))
+                    .map_or(0, |c| c.packet_count)
+            } else {
+                acc.total_frames
+            };
             let ch_listened_us = if has_dwell {
                 dwell_by_ch.get(&(band, ch)).copied().unwrap_or(0)
             } else {
@@ -417,7 +458,7 @@ impl MeasurementQualitySummary {
                 channel: ch,
                 listened_us: ch_listened_us,
                 coverage_pct: ch_cov,
-                total_frames: acc.total_frames,
+                total_frames: ch_total_frames,
                 expected_seq_frames: acc.expected_seq_frames,
                 observed_seq_frames: acc.observed_seq_frames,
                 est_missed_frames: acc.est_missed_frames,
@@ -426,6 +467,28 @@ impl MeasurementQualitySummary {
                 rate_estimated_pct: acc.rate_estimated_pct(),
                 discontinuities: acc.discontinuities,
             });
+        }
+
+        if is_sliced {
+            return Self {
+                coverage_source,
+                trace_duration_us,
+                listened_us,
+                coverage_pct,
+                total_valid_frames: slice.totals.packet_count,
+                parse_errors: 0,
+                expected_seq_frames: 0,
+                observed_seq_frames: 0,
+                est_missed_frames: 0,
+                est_loss_pct: 0.0,
+                duplicate_retries: 0,
+                discontinuities: 0,
+                rate_estimated_frames: 0,
+                rate_estimated_pct: 0.0,
+                rate_estimated_by_phy: BTreeMap::new(),
+                channels,
+                top_loss_transmitters: Vec::new(),
+            };
         }
 
         let rate_estimated_by_phy: BTreeMap<String, u64> = tracker

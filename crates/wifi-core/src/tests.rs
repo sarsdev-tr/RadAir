@@ -2602,3 +2602,128 @@ fn cross_channel_ampdu_ref_isolation_and_pcapng_idb_cap() {
     let err = visit_capture_frames(&raw_idbs, |_, _| {}).unwrap_err();
     assert!(err.to_string().contains("256"));
 }
+
+#[test]
+fn enterprise_laa_multibssid_with_matching_security_does_not_trigger_evil_twin() {
+    let radio_ch36 = SynthRadio {
+        tsft_us: 0,
+        freq_mhz: 5180,
+        rssi_dbm: -48,
+        bad_fcs: false,
+        ampdu_ref: None,
+        phy: SynthPhy::Legacy { rate_500kbps: 12 },
+    };
+    let make_rsn_beacon = |bssid: [u8; 6], ssid: &str, mfp_required: bool| {
+        let mut mpdu = vec![0x80, 0x00, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        mpdu.extend_from_slice(&bssid);
+        mpdu.extend_from_slice(&bssid);
+        mpdu.extend_from_slice(&[0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0x11, 0x00]);
+        mpdu.push(0x00);
+        mpdu.push(ssid.len() as u8);
+        mpdu.extend_from_slice(ssid.as_bytes());
+        mpdu.extend_from_slice(&[0x03, 0x01, 36]);
+        let rsn_cap: u8 = if mfp_required { 0xC0 } else { 0x80 };
+        mpdu.extend_from_slice(&[
+            0x30, 20, 0x01, 0x00, 0x00, 0x0F, 0xAC, 0x04, 0x01, 0x00, 0x00, 0x0F, 0xAC, 0x04, 0x01,
+            0x00, 0x00, 0x0F, 0xAC, 0x02, rsn_cap, 0x00,
+        ]);
+        build_radiotap_frame(radio_ch36, &mpdu)
+    };
+
+    // 1. All-LAA multi-BSSID APs (e.g. UniFi/Aruba virtual BSSIDs) with identical security & MFP
+    let mut corp = CaptureAnalyzer::new(FcsFilterMode::AcceptValidOnly);
+    corp.ingest_radiotap_packet(
+        &make_rsn_beacon([0x06, 0x18, 0xD6, 0x11, 0x22, 0x01], "Corp-WLAN", true),
+        0,
+    );
+    corp.ingest_radiotap_packet(
+        &make_rsn_beacon([0x0A, 0x18, 0xD6, 0x11, 0x22, 0x02], "Corp-WLAN", true),
+        10_000,
+    );
+    // Primary burned-in + virtual LAA sharing lower two OUI bytes (00:18:D6 + 16:18:D6)
+    corp.ingest_radiotap_packet(
+        &make_rsn_beacon([0x00, 0x18, 0xD6, 0x33, 0x44, 0x01], "Corp-WLAN-2", false),
+        20_000,
+    );
+    corp.ingest_radiotap_packet(
+        &make_rsn_beacon([0x16, 0x18, 0xD6, 0x33, 0x44, 0x02], "Corp-WLAN-2", false),
+        30_000,
+    );
+    let clean = corp.snapshot(None, None, &FilterQuery::default());
+    assert!(
+        !clean
+            .observations
+            .iter()
+            .any(|o| o.kind == ObservationKind::EvilTwinSuspect),
+        "legitimate enterprise LAA multi-BSSID must not trigger EvilTwinSuspect: {:?}",
+        clean.observations
+    );
+
+    // 2. Same LAA BSSIDs with mismatched MFP still trigger EvilTwinSuspect
+    corp.ingest_radiotap_packet(
+        &make_rsn_beacon([0x12, 0x18, 0xD6, 0x11, 0x22, 0x03], "Corp-WLAN", false),
+        40_000,
+    );
+    let conflict = corp.snapshot(None, None, &FilterQuery::default());
+    assert!(
+        conflict
+            .observations
+            .iter()
+            .any(|o| o.kind == ObservationKind::EvilTwinSuspect
+                && o.ssid.as_deref() == Some("Corp-WLAN")),
+        "MFP mismatch across LAA BSSIDs must still trigger EvilTwinSuspect"
+    );
+}
+
+#[test]
+fn sliced_snapshot_quality_does_not_mix_full_capture_loss_or_frame_totals() {
+    let mut az = CaptureAnalyzer::new(FcsFilterMode::AcceptValidOnly);
+    let bssid = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+    let sta = [0x00, 0x11, 0x22, 0xAA, 0xBB, 0xCC];
+    let make_data = |seq: u16, ts_us: u64| {
+        let mut mpdu = vec![0x08, 0x02, 0, 0];
+        mpdu.extend_from_slice(&sta);
+        mpdu.extend_from_slice(&bssid);
+        mpdu.extend_from_slice(&bssid);
+        mpdu.extend_from_slice(&(seq << 4).to_le_bytes());
+        mpdu.extend_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00]);
+        build_radiotap_frame(
+            SynthRadio {
+                tsft_us: ts_us,
+                freq_mhz: 5180,
+                rssi_dbm: -50,
+                bad_fcs: false,
+                ampdu_ref: None,
+                phy: SynthPhy::Legacy { rate_500kbps: 48 },
+            },
+            &mpdu,
+        )
+    };
+
+    // Contiguous frames in bucket 0 (t=0..1s), then heavy sequence gap in bucket 5 (t=5..6s)
+    for i in 0..5u16 {
+        az.ingest_radiotap_packet(
+            &make_data(10 + i, u64::from(i) * 100_000),
+            u64::from(i) * 100_000,
+        );
+    }
+    az.ingest_radiotap_packet(&make_data(100, 5_000_000), 5_000_000);
+    az.ingest_radiotap_packet(&make_data(125, 5_100_000), 5_100_000);
+
+    let full = az.snapshot(None, None, &FilterQuery::default());
+    assert_eq!(full.quality.total_valid_frames, 7);
+    assert!(full.quality.est_missed_frames > 0);
+    assert!(full.quality.est_loss_pct > 0.0);
+
+    // Sliced to t=0..1s: must report 5 frames and zero unsliced capture-wide loss carryover
+    let sliced = az.snapshot(Some(0), Some(1_000_000), &FilterQuery::default());
+    assert_eq!(sliced.quality.total_valid_frames, 5);
+    assert_eq!(sliced.quality.est_missed_frames, 0);
+    assert_eq!(sliced.quality.est_loss_pct, 0.0);
+    let ch36 = sliced
+        .quality
+        .channel_quality(Band::Band5Ghz, 36)
+        .expect("ch 36 quality in slice");
+    assert_eq!(ch36.total_frames, 5);
+    assert_eq!(ch36.est_missed_frames, 0);
+}
