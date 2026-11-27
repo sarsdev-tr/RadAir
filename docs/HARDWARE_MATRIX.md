@@ -33,11 +33,10 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
 
 ### Systemd Unattended Service
 
-Install `packaging/radair-sensor.service` and create `/var/lib/radair-sensor`:
+Install `packaging/radair-sensor.service` (`systemd` creates and owns `/var/lib/radair-sensor` automatically via `StateDirectory=radair-sensor` under `DynamicUser=yes`):
 
 ```bash
 sudo install -m 0755 target/release/radair-sensor /usr/local/bin/radair-sensor
-sudo mkdir -p /var/lib/radair-sensor
 sudo install -m 0644 packaging/radair-sensor.service /etc/systemd/system/radair-sensor.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now radair-sensor.service
