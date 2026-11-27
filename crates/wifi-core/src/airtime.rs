@@ -43,6 +43,14 @@ fn ceil_to_symbol_us_coded(on_air_bytes: usize, rate_kbps: u32, sym_ns: u64, ldp
     symbols.saturating_mul(sym_ns).div_ceil(1_000)
 }
 
+#[inline]
+fn ampdu_subframe_payload_us(on_air_bytes: usize, rate_kbps: u32) -> u64 {
+    ((on_air_bytes as u64)
+        .saturating_add(4)
+        .saturating_mul(8_000))
+    .div_ceil(u64::from(rate_kbps.max(1)))
+}
+
 /// Computes IEEE 802.11ax-2021 §27.3.11 / EHT preamble duration in microseconds.
 fn he_eht_preamble_us(he: &HeInfo, is_eht: bool) -> u64 {
     // IEEE 802.11ax Table 27-19: N_HE-LTF mapping from N_STS when not signaled in Radiotap.
@@ -130,13 +138,12 @@ pub fn calculate_frame_airtime(
         };
         let sym_ns = 12_800 + u64::from(he.gi_ns);
         let payload_us = if is_ampdu_subframe {
-            ((on_air_bytes as u64)
-                .saturating_add(4)
-                .saturating_mul(8_000))
-            .div_ceil(u64::from(rate_kbps.max(1)))
+            ampdu_subframe_payload_us(on_air_bytes, rate_kbps)
         } else {
+            let signal_ext_us = if band == Band::Band24Ghz { 6 } else { 0 };
             ceil_to_symbol_us_coded(on_air_bytes, rate_kbps, sym_ns, he.ldpc)
                 .saturating_add(u64::from(he.pe_us))
+                .saturating_add(signal_ext_us)
         };
         return AirtimeResult {
             total_us: preamble_us + payload_us,
@@ -171,7 +178,11 @@ pub fn calculate_frame_airtime(
         };
         let gi_ns = if vht.short_gi { 400 } else { 800 };
         let sym_ns = 3_200 + u64::from(gi_ns);
-        let payload_us = ceil_to_symbol_us(on_air_bytes, rate_kbps, sym_ns);
+        let payload_us = if is_ampdu_subframe {
+            ampdu_subframe_payload_us(on_air_bytes, rate_kbps)
+        } else {
+            ceil_to_symbol_us(on_air_bytes, rate_kbps, sym_ns)
+        };
         return AirtimeResult {
             total_us: preamble_us + payload_us,
             preamble_us,
@@ -204,7 +215,12 @@ pub fn calculate_frame_airtime(
         };
         let gi_ns = if ht.short_gi { 400 } else { 800 };
         let sym_ns = 3_200 + u64::from(gi_ns);
-        let payload_us = ceil_to_symbol_us(on_air_bytes, rate_kbps, sym_ns);
+        let payload_us = if is_ampdu_subframe {
+            ampdu_subframe_payload_us(on_air_bytes, rate_kbps)
+        } else {
+            let signal_ext_us = if band == Band::Band24Ghz { 6 } else { 0 };
+            ceil_to_symbol_us(on_air_bytes, rate_kbps, sym_ns).saturating_add(signal_ext_us)
+        };
         return AirtimeResult {
             total_us: preamble_us + payload_us,
             preamble_us,
@@ -439,5 +455,74 @@ mod tests {
         let mgmt_est = calculate_frame_airtime(&rt_unknown, 128, FrameKind::Management, false);
         assert!(mgmt_est.estimated);
         assert_eq!(mgmt_est.rate_kbps, 1_000);
+    }
+
+    #[test]
+    fn vht_ht_ampdu_subframes_and_24g_signal_extension_match_spec() {
+        use crate::radiotap_ext::{HtMcsInfo, VhtInfo};
+
+        let rt_vht = RadiotapInfo {
+            freq_mhz: Some(5180),
+            vht: Some(VhtInfo {
+                mcs_index: 9,
+                nss: 2,
+                bw_mhz: 80,
+                short_gi: true,
+            }),
+            ..Default::default()
+        };
+        let vht_sub = calculate_frame_airtime(&rt_vht, 1500, FrameKind::Data, true);
+        assert_eq!(vht_sub.preamble_us, 0);
+        assert_eq!(vht_sub.payload_us, 14);
+        assert_eq!(vht_sub.total_us, 14);
+
+        let rt_ht_5g = RadiotapInfo {
+            freq_mhz: Some(5180),
+            ht_mcs: Some(HtMcsInfo {
+                mcs_index: 7,
+                bw_mhz: 20,
+                short_gi: false,
+            }),
+            ..Default::default()
+        };
+        let rt_ht_24g = RadiotapInfo {
+            freq_mhz: Some(2437),
+            ..rt_ht_5g.clone()
+        };
+        assert_eq!(
+            calculate_frame_airtime(&rt_ht_5g, 100, FrameKind::Data, false).payload_us,
+            16
+        );
+        assert_eq!(
+            calculate_frame_airtime(&rt_ht_24g, 100, FrameKind::Data, false).payload_us,
+            22
+        );
+        let ht_sub = calculate_frame_airtime(&rt_ht_24g, 100, FrameKind::Data, true);
+        assert_eq!(ht_sub.preamble_us, 0);
+        assert_eq!(ht_sub.payload_us, 13);
+
+        let rt_he_5g = RadiotapInfo {
+            freq_mhz: Some(5180),
+            he: Some(HeInfo {
+                mcs_index: 7,
+                nss: 1,
+                bw_mhz: 20,
+                gi_ns: 800,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let rt_he_24g = RadiotapInfo {
+            freq_mhz: Some(2437),
+            ..rt_he_5g.clone()
+        };
+        assert_eq!(
+            calculate_frame_airtime(&rt_he_24g, 500, FrameKind::Data, false).payload_us,
+            calculate_frame_airtime(&rt_he_5g, 500, FrameKind::Data, false).payload_us + 6
+        );
+        assert_eq!(
+            calculate_frame_airtime(&rt_he_24g, 500, FrameKind::Data, true).payload_us,
+            calculate_frame_airtime(&rt_he_5g, 500, FrameKind::Data, true).payload_us
+        );
     }
 }
