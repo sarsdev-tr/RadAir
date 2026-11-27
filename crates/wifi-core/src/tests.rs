@@ -131,6 +131,18 @@ fn decodes_vendor_ies_and_detects_unknown_byte_mutations() {
 }
 
 #[test]
+fn decode_ms_wmm_emits_single_subtype_field() {
+    let decoded = decode_vendor_ie(&[0x00, 0x50, 0xF2, 0x02, 0x01, 0x01, 0x80]);
+    let subtypes: Vec<_> = decoded
+        .fields
+        .iter()
+        .filter(|f| f.name == "WMM Subtype")
+        .collect();
+    assert_eq!(subtypes.len(), 1);
+    assert_eq!(subtypes[0].value, "WMM Parameter");
+}
+
+#[test]
 fn physical_ap_10_nibble_grouping_separates_bands() {
     let b1 = MacAddr([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01]);
     let b2 = MacAddr([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x02]);
