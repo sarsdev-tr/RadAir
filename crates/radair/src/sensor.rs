@@ -296,6 +296,7 @@ fn append_sensor_summary_jsonl(
     win_start_s: u64,
     interval_s: u64,
     analyzer: &CaptureAnalyzer,
+    slice_range: Option<(u64, u64)>,
 ) -> Result<PathBuf, String> {
     std::fs::create_dir_all(out_dir).map_err(|e| {
         format!(
@@ -311,7 +312,11 @@ fn append_sensor_summary_jsonl(
         .open(&log_path)
         .map_err(|e| format!("Failed opening sensor log '{}': {e}", log_path.display()))?;
 
-    let snap = analyzer.snapshot(None, None, &FilterQuery::default());
+    let (start_us, end_us) = match slice_range {
+        Some((s, e)) => (Some(s), Some(e)),
+        None => (None, None),
+    };
+    let snap = analyzer.snapshot(start_us, end_us, &FilterQuery::default());
     let trace_conf = confidence_for_trace(&snap.quality);
     let busiest = snap
         .tree
@@ -365,6 +370,19 @@ fn append_sensor_summary_jsonl(
     Ok(log_path)
 }
 
+fn maybe_prune_sensor_logs(
+    out_dir: &Path,
+    win_start_s: u64,
+    max_days: u64,
+    last_pruned_day: &mut Option<(i64, u32, u32)>,
+) {
+    let ymd = unix_to_utc_ymd(win_start_s);
+    if *last_pruned_day != Some(ymd) {
+        prune_old_sensor_logs(out_dir, win_start_s, max_days);
+        *last_pruned_day = Some(ymd);
+    }
+}
+
 /// Runs headless rolling RF sensor telemetry capture or deterministic offline trace replay.
 pub fn execute_sensor(args: &SensorCliArgs) -> Result<String, String> {
     let mut windows_written = 0u64;
@@ -394,9 +412,20 @@ pub fn execute_sensor(args: &SensorCliArgs) -> Result<String, String> {
                 analyzer.set_dwell_segments(segs);
             }
         }
+        let mut last_pruned_day: Option<(i64, u32, u32)> = None;
+        let interval_us = args.interval_s.saturating_mul(1_000_000).max(1);
         for idx in 0..limit {
             let win_s = base_ts.saturating_add(idx.saturating_mul(args.interval_s));
-            let _ = append_sensor_summary_jsonl(&args.out_dir, win_s, args.interval_s, &analyzer)?;
+            let start_us = idx.saturating_mul(interval_us);
+            let end_us = (idx + 1).saturating_mul(interval_us).saturating_sub(1);
+            let _ = append_sensor_summary_jsonl(
+                &args.out_dir,
+                win_s,
+                args.interval_s,
+                &analyzer,
+                Some((start_us, end_us)),
+            )?;
+            maybe_prune_sensor_logs(&args.out_dir, win_s, args.max_days, &mut last_pruned_day);
             windows_written += 1;
         }
         return Ok(format!(
@@ -424,12 +453,14 @@ pub fn execute_sensor(args: &SensorCliArgs) -> Result<String, String> {
             } else {
                 args.interval_s.max(1)
             };
-            let _ = append_sensor_summary_jsonl(&args.out_dir, win_start, recorded_s, analyzer)?;
-            let ymd = unix_to_utc_ymd(win_start);
-            if last_pruned_day != Some(ymd) {
-                prune_old_sensor_logs(&args.out_dir, win_start, args.max_days);
-                last_pruned_day = Some(ymd);
-            }
+            let _ =
+                append_sensor_summary_jsonl(&args.out_dir, win_start, recorded_s, analyzer, None)?;
+            maybe_prune_sensor_logs(
+                &args.out_dir,
+                win_start,
+                args.max_days,
+                &mut last_pruned_day,
+            );
             windows_written += 1;
             Ok(true)
         },
@@ -1164,6 +1195,89 @@ mod tests {
                 "csv".into(),
             ])
             .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sensor_replay_slices_windows_and_prunes_old_logs() {
+        let dir = std::env::temp_dir().join(format!("radair_replay_slice_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let slice_args = parse_sensor_args(&[
+            "--replay".into(),
+            "--sample".into(),
+            "--interval".into(),
+            "5".into(),
+            "--max-intervals".into(),
+            "2".into(),
+            "--out".into(),
+            dir.to_string_lossy().into_owned(),
+            "--deterministic".into(),
+        ])
+        .expect("parse replay slice");
+        let _ = execute_sensor(&slice_args).expect("execute sliced replay");
+        let jsonl = std::fs::read_to_string(dir.join("radair_sensor_1970-01-01.jsonl"))
+            .expect("read deterministic replay jsonl");
+        let lines: Vec<&str> = jsonl.lines().collect();
+        assert_eq!(lines.len(), 2, "must write two distinct interval records");
+
+        let extract_packets = |line: &str| -> u64 {
+            let marker = "\"total_packets\":";
+            let start = line.find(marker).expect("total_packets field") + marker.len();
+            let rest = &line[start..];
+            let end = rest.find(',').unwrap_or(rest.len());
+            rest[..end].parse::<u64>().expect("parse total_packets")
+        };
+        let p0 = extract_packets(lines[0]);
+        let p1 = extract_packets(lines[1]);
+        assert!(
+            p0 > 0 && p1 > 0,
+            "both 5s sample intervals should contain packets: p0={p0}, p1={p1}"
+        );
+
+        // Replay must not duplicate the full capture into every window.
+        let mut unsliced = CaptureAnalyzer::new(FcsFilterMode::AcceptValidOnly);
+        let bytes = generate_sample_pcapng_bytes();
+        let _ = unsliced
+            .ingest_capture_bytes(&bytes)
+            .expect("ingest sample");
+        let total = unsliced
+            .snapshot(None, None, &FilterQuery::default())
+            .tree
+            .total_packets;
+        assert!(
+            p0 < total && p1 < total,
+            "each 5s window must be strictly smaller than unsliced total {total}"
+        );
+        assert!(
+            p0 + p1 <= total,
+            "sliced windows should sum cleanly without duplicating buckets"
+        );
+
+        let prune_dir = dir.join("prune_check");
+        std::fs::create_dir_all(&prune_dir).unwrap();
+        let expired = prune_dir.join("radair_sensor_2000-01-01.jsonl");
+        std::fs::write(&expired, "{}\n").unwrap();
+        let prune_args = parse_sensor_args(&[
+            "--replay".into(),
+            "--sample".into(),
+            "--interval".into(),
+            "5".into(),
+            "--max-intervals".into(),
+            "1".into(),
+            "--max-days".into(),
+            "7".into(),
+            "--out".into(),
+            prune_dir.to_string_lossy().into_owned(),
+        ])
+        .expect("parse replay prune");
+        let _ = execute_sensor(&prune_args).expect("execute replay with pruning");
+        assert!(
+            !expired.exists(),
+            "expired sensor log must be pruned during --replay"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
