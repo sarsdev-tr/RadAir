@@ -1,9 +1,13 @@
-# RadAir
-
-[![Release & Validation](https://github.com/sarsdev-tr/RadAir/actions/workflows/release.yml/badge.svg)](https://github.com/sarsdev-tr/RadAir/actions/workflows/release.yml)
-[![Latest Release](https://img.shields.io/github/v/release/sarsdev-tr/RadAir?display_name=tag)](https://github.com/sarsdev-tr/RadAir/releases/latest)
-[![License: GPL v3+](https://img.shields.io/badge/License-GPLv3%2B-blue.svg)](LICENSE)
-[![Rust 1.94+](https://img.shields.io/badge/rust-1.94%2B-orange.svg)](Cargo.toml)
+<div align="center">
+  <img src="assets/radair_icon.png" alt="RadAir logo" width="128" height="128">
+  <h1>RadAir</h1>
+  <p>
+    <a href="https://github.com/sarsdev-tr/RadAir/actions/workflows/release.yml"><img src="https://github.com/sarsdev-tr/RadAir/actions/workflows/release.yml/badge.svg" alt="Release & Validation"></a>
+    <a href="https://github.com/sarsdev-tr/RadAir/releases/latest"><img src="https://img.shields.io/github/v/release/sarsdev-tr/RadAir?display_name=tag" alt="Latest Release"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3%2B-blue.svg" alt="License: GPL v3+"></a>
+    <a href="Cargo.toml"><img src="https://img.shields.io/badge/rust-1.94%2B-orange.svg" alt="Rust 1.94+"></a>
+  </p>
+</div>
 
 RadAir is an offline IEEE 802.11 PHY airtime analyzer, RF spectrum viewer, and `0xDD` Vendor-IE inspection tool written in Rust. It measures channel occupancy, flags unexplained airtime against AP QBSS Load reports, runs deterministic What-If simulations, and ships with a desktop GUI (`radair`) and a headless CLI (`radair` / `radair-sensor`).
 
