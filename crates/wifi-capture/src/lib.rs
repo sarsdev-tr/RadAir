@@ -16,11 +16,10 @@ pub(crate) mod win_helpers;
 
 pub use live::{ChannelWidth, LiveChannelPlan};
 pub use offline::CaptureFileMetadata;
-use serde::{Deserialize, Serialize};
 pub use wifi_core;
 
 /// Operating mode of a wireless capture interface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureMode {
     Normal,
     Monitor,
@@ -36,7 +35,7 @@ impl CaptureMode {
 }
 
 /// Discovered wireless interface reported by the host OS API.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WirelessAdapter {
     pub id_guid: String,
     pub name: String,

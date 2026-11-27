@@ -3,8 +3,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Serialize};
-
 use crate::ieee80211::ParsedFrame;
 use crate::model::{Band, FcsFilterMode, FrameKind, FrameSubtype, MacAddr, PhyMode, SecurityLevel};
 use crate::observations::{ObservationPolicy, ObservationSeverity};
@@ -21,7 +19,7 @@ const MAX_BEACON_BSSIDS_PER_CHANNEL_BUCKET: usize = 128;
 const MAX_SLICE_ENTITIES: usize = 16_384;
 
 /// Counters aggregated inside a single `(time_bucket, entity)` slice.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AirtimeCounters {
     pub total_airtime_us: u64,
     pub data_airtime_us: u64,

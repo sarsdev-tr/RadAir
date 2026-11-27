@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Bruls-Huizing-van Wijk Squarified Treemap rectangle subdivision engine.
 
-use serde::{Deserialize, Serialize};
-
 /// Plain 2D floating-point rectangle (`egui`-independent geometry).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TreemapRect {
     pub x: f32,
     pub y: f32,

@@ -3,13 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Serialize};
-
 use crate::buckets::TimeSliceSummary;
 use crate::model::{Band, MacAddr, SecurityLevel};
 use crate::node_tree::NodeTree;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ObservationSeverity {
     Critical,
     Warning,
@@ -26,7 +24,7 @@ impl ObservationSeverity {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ObservationKind {
     BusyBssid,
     TopTalker,
@@ -81,7 +79,7 @@ impl ObservationKind {
 }
 
 /// Actionable health observation following Synsation's "What / Why / What Next" structure.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct Observation {
     pub kind: ObservationKind,
     pub severity: ObservationSeverity,
@@ -96,7 +94,7 @@ pub struct Observation {
 }
 
 /// Preset RF & WIDS evaluation threshold profiles.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RfPolicyProfile {
     #[default]
     Default,
@@ -144,7 +142,7 @@ impl RfPolicyProfile {
 }
 
 /// Configurable RF & WIDS thresholds plus authorized AP allowlist (`SSID -> BSSID/OUI prefixes`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct ObservationPolicy {
     pub profile: RfPolicyProfile,
     pub busy_bssid_pct: f32,

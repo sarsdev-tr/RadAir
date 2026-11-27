@@ -13,5 +13,4 @@ wifi-core = { path = "../wifi-core" }
 pcap-file = "2.0"
 crossbeam-channel = "0.5"
 thiserror = "2.0"
-serde = { version = "1.0", features = ["derive"] }
 libloading = "=0.8.6"

@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Serialize};
 use wifi_oui::OuiDatabase;
 
 use crate::ie::ParsedIeList;
@@ -26,7 +25,7 @@ pub const MAX_ASSOCIATED_BSSIDS_PER_STA: usize = 16;
 const MAX_SSID_CHARS: usize = 64;
 
 /// Forensic profile aggregated for a single client station MAC address.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct StationProfile {
     pub mac: MacAddr,
     pub is_randomized_mac: bool,
@@ -79,7 +78,7 @@ impl StationProfile {
 }
 
 /// Group of station MAC addresses sharing an identical structural Probe/Assoc IE fingerprint.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct FingerprintCluster {
     pub fingerprint: String,
     pub signature_summary: String,

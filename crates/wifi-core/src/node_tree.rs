@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Serialize};
 use wifi_oui::OuiDatabase;
 
 use crate::buckets::{AirtimeCounters, TimeSliceSummary};
@@ -14,7 +13,7 @@ use crate::model::{AmendmentFlags, Band, MacAddr, PhyMode, PhysicalApKey, Securi
 use crate::vendor_ie::DecodedVendorIe;
 
 /// Persistent metadata learned from Beacon/Probe/Assoc frames for a single BSSID.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct BssidMetadata {
     pub bssid: MacAddr,
     pub physical_ap: PhysicalApKey,
