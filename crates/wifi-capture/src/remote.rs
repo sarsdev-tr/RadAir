@@ -723,6 +723,9 @@ pub fn run_multi_remote_sensor_capture(
             CaptureEvent::Error(err) => {
                 last_err = Some(err);
             }
+            CaptureEvent::Notice(msg) => {
+                let _ = tx.send(CaptureEvent::Notice(msg));
+            }
             CaptureEvent::Progress(_)
             | CaptureEvent::Completed { .. }
             | CaptureEvent::ChannelSwitch { .. }

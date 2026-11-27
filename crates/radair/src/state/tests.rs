@@ -438,7 +438,8 @@ fn streams_remote_tcp_sensor_into_active_state() {
                     }
                     CaptureEvent::Progress(_)
                     | CaptureEvent::ChannelSwitch { .. }
-                    | CaptureEvent::FileMetadata(_) => {}
+                    | CaptureEvent::FileMetadata(_)
+                    | CaptureEvent::Notice(_) => {}
                 }
             }
         } else {
