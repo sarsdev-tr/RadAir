@@ -825,7 +825,7 @@ impl RadAirState {
             escape_json_str(&self.source_label),
             tree.total_packets,
             escape_json_str(filter_val),
-            self.spilled_raw_packets,
+            0u64,
             self.analyzer.wpa_decryptor.handshakes_captured,
             escape_json_str(trace_conf.label),
             self.snapshot.quality.to_json_object(pseudo.as_ref()),

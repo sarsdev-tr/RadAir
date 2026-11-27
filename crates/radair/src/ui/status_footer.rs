@@ -56,17 +56,10 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
 
         if state.dropped_raw_packets > 0 {
             ui.separator();
-            let cap_label = if state.spilled_raw_packets > 0 {
-                format!(
-                    "Buffer Cap: {} spilled -> .pcapng (>250k)",
-                    state.spilled_raw_packets
-                )
-            } else {
-                format!(
-                    "Buffer Cap: {} oldest evicted (>250k)",
-                    state.dropped_raw_packets
-                )
-            };
+            let cap_label = format!(
+                "Buffer Cap: {} oldest evicted (>250k; enable Ring Rec to save full trace)",
+                state.dropped_raw_packets
+            );
             ui.label(
                 RichText::new(cap_label)
                     .monospace()

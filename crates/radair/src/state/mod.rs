@@ -228,15 +228,11 @@ pub struct RadAirState {
     pub trace_epoch: u64,
     pub(crate) last_auto_band_trace_epoch: u64,
     pub dropped_raw_packets: u64,
-    pub spilled_raw_packets: u64,
-    pub spill_file_path: Option<PathBuf>,
-    pub(crate) spill_writer: Option<offline::PcapNgSpillWriter>,
     pub ring_record_enabled: bool,
     pub ring_record_dir: PathBuf,
     pub ring_recorded_packets: u64,
     pub(crate) ring_writer: Option<offline::PcapNgRingWriter>,
     pub(crate) ring_record_failed: bool,
-    pub(crate) spill_failed: bool,
     pub(crate) ring_last_flush: Instant,
     pub(crate) pending_live_reaper: Option<JoinHandle<()>>,
 
@@ -251,14 +247,10 @@ impl Drop for RadAirState {
         if let Some(reaper) = self.pending_live_reaper.take() {
             let _ = reaper.join();
         }
-        self.spill_writer = None;
         if let Some(ref mut w) = self.ring_writer {
             let _ = w.flush();
         }
         self.ring_writer = None;
-        if let Some(path) = self.spill_file_path.take() {
-            let _ = std::fs::remove_file(path);
-        }
     }
 }
 
@@ -366,15 +358,11 @@ impl RadAirState {
             trace_epoch: 0,
             last_auto_band_trace_epoch: u64::MAX,
             dropped_raw_packets: 0,
-            spilled_raw_packets: 0,
-            spill_file_path: None,
-            spill_writer: None,
             ring_record_enabled: false,
             ring_record_dir: RadAirConfig::default_ring_dir(),
             ring_recorded_packets: 0,
             ring_writer: None,
             ring_record_failed: false,
-            spill_failed: false,
             ring_last_flush: Instant::now(),
             pending_live_reaper: None,
             worker: None,

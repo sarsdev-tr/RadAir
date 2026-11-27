@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Background capture workers, adapter enumeration, spill writer, and WPA2-PSK replay.
+//! Background capture workers, adapter enumeration, ring writer, and WPA2-PSK replay.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -168,17 +168,11 @@ impl RadAirState {
         self.last_file_metadata = None;
         self.status_notice = None;
         self.dropped_raw_packets = 0;
-        self.spilled_raw_packets = 0;
-        self.spill_failed = false;
-        self.spill_writer = None;
         if let Some(mut w) = self.ring_writer.take() {
             let _ = w.flush();
         }
         self.ring_recorded_packets = 0;
         self.ring_record_failed = false;
-        if let Some(old_path) = self.spill_file_path.take() {
-            let _ = std::fs::remove_file(old_path);
-        }
         self.raw_buffer_bytes = 0;
         self.reinit_analyzer_preserving_psk(self.fcs_mode);
         self.raw_packets.clear();
@@ -220,9 +214,6 @@ impl RadAirState {
     }
 
     fn flush_capture_writers(&mut self) {
-        if let Some(ref mut w) = self.spill_writer {
-            let _ = w.flush();
-        }
         if let Some(ref mut w) = self.ring_writer {
             let _ = w.flush();
         }
@@ -537,37 +528,25 @@ impl RadAirState {
     }
 
     /// Appends one packet into `raw_packets`, keeping memory within `MAX_RAW_PACKETS` and
-    /// `MAX_RAW_BUFFER_BYTES` without spilling evicted packets to disk.
+    /// `MAX_RAW_BUFFER_BYTES`.
     pub(crate) fn push_raw_packet_in_memory(
         &mut self,
         ts_us: u64,
         data: Vec<u8>,
         meta: Option<PacketFilterMeta>,
     ) {
-        self.push_raw_packet_inner(ts_us, data, meta, MAX_RAW_PACKETS, false);
+        self.push_raw_packet_capped(ts_us, data, meta, MAX_RAW_PACKETS);
     }
 
-    /// Appends one packet into `raw_packets`, streaming oldest evicted frames into a rolling
-    /// `.pcapng` spill file when `cap` (`MAX_RAW_PACKETS`) or `MAX_RAW_BUFFER_BYTES` is reached.
-    pub fn push_raw_packet_with_spill_at(
-        &mut self,
-        ts_us: u64,
-        data: Vec<u8>,
-        meta: Option<PacketFilterMeta>,
-        cap: usize,
-    ) {
-        self.push_raw_packet_inner(ts_us, data, meta, cap, true);
-    }
-
-    fn push_raw_packet_inner(
+    /// Appends one packet into `raw_packets`, evicting the oldest entries once `cap` or
+    /// `MAX_RAW_BUFFER_BYTES` is reached.
+    pub fn push_raw_packet_capped(
         &mut self,
         ts_us: u64,
         mut data: Vec<u8>,
         meta: Option<PacketFilterMeta>,
         cap: usize,
-        allow_spill: bool,
     ) {
-        const MAX_SPILL_BYTES: u64 = 512 * 1024 * 1024;
         let cap = cap.max(1);
         if data.len() > MAX_PACKET_BYTES {
             data.truncate(MAX_PACKET_BYTES);
@@ -577,7 +556,7 @@ impl RadAirState {
             && (self.raw_packets.len() >= cap
                 || self.raw_buffer_bytes.saturating_add(data.len()) > MAX_RAW_BUFFER_BYTES)
         {
-            let Some((ev_ts, ev_data)) = self.raw_packets.pop_front() else {
+            let Some((_ev_ts, ev_data)) = self.raw_packets.pop_front() else {
                 break;
             };
             self.selected_packet_idx = match self.selected_packet_idx {
@@ -588,56 +567,6 @@ impl RadAirState {
             self.raw_buffer_bytes = self.raw_buffer_bytes.saturating_sub(ev_data.len());
             self.raw_packet_meta.pop_front();
             self.dropped_raw_packets = self.dropped_raw_packets.saturating_add(1);
-            if allow_spill && !self.spill_failed && self.spill_writer.is_none() {
-                let path = self.spill_file_path.get_or_insert_with(|| {
-                    let nanos = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_nanos())
-                        .unwrap_or(0);
-                    std::env::temp_dir().join(format!(
-                        "radair_spill_{}_{nanos}.pcapng",
-                        std::process::id()
-                    ))
-                });
-                match offline::PcapNgSpillWriter::create(path) {
-                    Ok(writer) => self.spill_writer = Some(writer),
-                    Err(err) => {
-                        self.spill_failed = true;
-                        let _ = self.spill_file_path.take();
-                        if self.status_notice.is_none() {
-                            self.status_notice =
-                                Some(format!("Spill file disabled: {}", err.what_happened));
-                        }
-                    }
-                }
-            }
-            if !self.spill_failed
-                && let Some(ref mut writer) = self.spill_writer
-            {
-                if writer.bytes_written() >= MAX_SPILL_BYTES {
-                    let _ = writer.flush();
-                    self.spill_writer = None;
-                    self.spill_failed = true;
-                    self.status_notice = Some(
-                        "Spill file reached 512 MiB cap; further evicted packets remain in analytics only."
-                            .into(),
-                    );
-                } else {
-                    match writer.append_packet(ev_ts, &ev_data) {
-                        Ok(()) => {
-                            self.spilled_raw_packets = self.spilled_raw_packets.saturating_add(1);
-                        }
-                        Err(err) => {
-                            self.spill_writer = None;
-                            self.spill_failed = true;
-                            if self.status_notice.is_none() {
-                                self.status_notice =
-                                    Some(format!("Spill write stopped: {}", err.what_happened));
-                            }
-                        }
-                    }
-                }
-            }
         }
         self.raw_buffer_bytes = self.raw_buffer_bytes.saturating_add(data.len());
         self.raw_packets.push_back((ts_us, data));
@@ -906,7 +835,7 @@ impl RadAirState {
                     }
                 }
             }
-            self.push_raw_packet_with_spill_at(ts_us, data, meta, MAX_RAW_PACKETS);
+            self.push_raw_packet_in_memory(ts_us, data, meta);
         }
         if ring_wrote_any
             && self.ring_last_flush.elapsed() >= std::time::Duration::from_secs(2)
