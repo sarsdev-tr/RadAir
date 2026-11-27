@@ -2,7 +2,7 @@
 //! GUI-free unattended 802.11 sensor daemon, trend aggregator, live capture, multi-adapter merge,
 //! and synthetic trace generator. Must NEVER depend on `eframe`, `egui`, or `rfd`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write as _};
@@ -18,8 +18,8 @@ use wifi_core::synth_pcap::{
     write_sample_pcapng, write_vendor_ie_fp_pair, write_what_if_validation_pair,
 };
 use wifi_core::{
-    CaptureAnalyzer, FcsFilterMode, FilterQuery, ObservationPolicy, confidence_for_channel,
-    confidence_for_trace, escape_json_string,
+    CaptureAnalyzer, FcsFilterMode, FilterQuery, MacAddr, ObservationPolicy, ObservationSeverity,
+    RfPolicyProfile, confidence_for_channel, confidence_for_trace, escape_json_string,
     json_min::{JsonVal, finite_f32, finite_f64, parse_json},
 };
 
@@ -30,8 +30,8 @@ pub fn usage_lines(bin: &str) -> String {
          \x20 {bin} capture-multi --spec IFACE:PLAN [--spec IFACE2:PLAN2 ...] [--duration SECS] --out PATH [--dedup-window-us US] [--format md|json]\n\
          \x20 {bin} merge <IN1> <IN2> [...] --out PATH [--dedup-window-us US] [--format md|json]\n\
          \x20 {bin} bench-gen [--frames N --out PATH] [--sample-out PATH] [--multi-phy-out PATH] [--vendor-ie-pair STATIC MUTATING] [--whatif-pair BEFORE AFTER]\n\
-         \x20 {bin} sensor --iface IFACE [--channel N[/WIDTH] | --hop all|2.4g|5g|6g] [--interval SECS] [--max-intervals N] [--max-days DAYS] --out DIR [--deterministic]\n\
-         \x20 {bin} sensor --replay <TRACE|--sample> [--interval SECS] [--max-intervals N] [--max-days DAYS] --out DIR [--deterministic]\n\
+         \x20 {bin} sensor --iface IFACE [--channel N[/WIDTH] | --hop all|2.4g|5g|6g] [--policy default|enterprise|campus|wids_strict] [--interval SECS] [--max-intervals N] [--max-days DAYS] --out DIR [--deterministic]\n\
+         \x20 {bin} sensor --replay <TRACE|--sample> [--policy default|enterprise|campus|wids_strict] [--interval SECS] [--max-intervals N] [--max-days DAYS] --out DIR [--deterministic]\n\
          \x20 {bin} trend <DIR> [--period daily|weekly] [--format md|csv|json] [--out PATH] [--deterministic]\n"
     )
 }
@@ -52,7 +52,7 @@ pub fn subcommand_help(bin: &str, cmd: &str) -> Option<String> {
             "USAGE:\n  {bin} bench-gen [--frames N --out PATH] [--sample-out PATH] [--multi-phy-out PATH] [--vendor-ie-pair STATIC MUTATING] [--whatif-pair BEFORE AFTER]\n"
         ),
         "sensor" => format!(
-            "USAGE:\n  {bin} sensor --iface IFACE [--channel N[/WIDTH] | --hop all|2.4g|5g|6g] [--interval SECS] [--max-intervals N] [--max-days DAYS] --out DIR [--deterministic]\n  {bin} sensor --replay <TRACE|--sample> [--interval SECS] [--max-intervals N] [--max-days DAYS] --out DIR [--deterministic]\n"
+            "USAGE:\n  {bin} sensor --iface IFACE [--channel N[/WIDTH] | --hop all|2.4g|5g|6g] [--policy default|enterprise|campus|wids_strict] [--interval SECS] [--max-intervals N] [--max-days DAYS] --out DIR [--deterministic]\n  {bin} sensor --replay <TRACE|--sample> [--policy default|enterprise|campus|wids_strict] [--interval SECS] [--max-intervals N] [--max-days DAYS] --out DIR [--deterministic]\n"
         ),
         "trend" => format!(
             "USAGE:\n  {bin} trend <DIR> [--period daily|weekly] [--format md|csv|json] [--out PATH] [--deterministic]\n"
@@ -95,6 +95,7 @@ fn write_text_output_file(path: &Path, label: &str, content: &str) -> Result<(),
 pub struct SensorCliArgs {
     pub iface: String,
     pub plan: LiveChannelPlan,
+    pub policy: RfPolicyProfile,
     pub interval_s: u64,
     pub max_intervals: Option<u64>,
     pub max_days: u64,
@@ -164,6 +165,7 @@ pub struct BenchGenCliArgs {
 pub fn parse_sensor_args(args: &[String]) -> Result<SensorCliArgs, String> {
     let mut iface: Option<String> = None;
     let mut plan = LiveChannelPlan::Hopper;
+    let mut policy = RfPolicyProfile::Default;
     let mut interval_s = 60u64;
     let mut max_intervals: Option<u64> = None;
     let mut max_days = 30u64;
@@ -182,6 +184,14 @@ pub fn parse_sensor_args(args: &[String]) -> Result<SensorCliArgs, String> {
             "--channel" | "-c" | "--hop" => {
                 let val = next_arg(args, &mut i, "channel/hop option requires a value")?;
                 plan = LiveChannelPlan::parse_user_arg(val)?;
+            }
+            "--policy" => {
+                let val = next_arg(
+                    args,
+                    &mut i,
+                    "--policy requires default, enterprise, campus, or wids_strict",
+                )?;
+                policy = RfPolicyProfile::try_from_slug(val)?;
             }
             "--interval" => {
                 let val = next_arg(args, &mut i, "--interval requires seconds")?;
@@ -240,6 +250,7 @@ pub fn parse_sensor_args(args: &[String]) -> Result<SensorCliArgs, String> {
     Ok(SensorCliArgs {
         iface,
         plan,
+        policy,
         interval_s,
         max_intervals,
         max_days,
@@ -409,9 +420,50 @@ fn append_sensor_summary_jsonl(
     }
     ch_arr.push(']');
 
+    let mut bssids: BTreeSet<MacAddr> = BTreeSet::new();
+    let mut stations: BTreeSet<MacAddr> = BTreeSet::new();
+    for ch in &snap.tree.channels {
+        for ap in &ch.physical_aps {
+            for b in &ap.bssids {
+                bssids.insert(b.meta.bssid);
+                for c in &b.clients {
+                    stations.insert(c.mac);
+                }
+            }
+        }
+    }
+    let mut wids_alert_count = 0usize;
+    let mut critical_alert_count = 0usize;
+    let mut warning_alert_count = 0usize;
+    let mut wids_kinds: BTreeSet<&'static str> = BTreeSet::new();
+    for obs in &snap.observations {
+        match obs.severity {
+            ObservationSeverity::Critical => critical_alert_count += 1,
+            ObservationSeverity::Warning => warning_alert_count += 1,
+            ObservationSeverity::Info => {}
+        }
+        if obs.kind.is_wids() {
+            wids_alert_count += 1;
+            wids_kinds.insert(obs.kind.code());
+        }
+    }
+    let vendor_ie_anomaly_count = analyzer
+        .vendor_tracker
+        .records()
+        .filter(|r| r.has_mutating_bytes() && bssids.contains(&r.key.bssid))
+        .count();
+    let wids_kinds_json = format!(
+        "[{}]",
+        wids_kinds
+            .into_iter()
+            .map(|k| format!("\"{}\"", escape_json_string(k)))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+
     writeln!(
         file,
-        "{{\"window_start_unix_s\":{},\"interval_s\":{},\"total_packets\":{},\"busiest_channel\":{},\"busiest_band\":\"{}\",\"busiest_util_pct\":{:.2},\"overall_retry_pct\":{:.2},\"overall_mgmt_pct\":{:.2},\"coverage_pct\":{:.2},\"est_loss_pct\":{:.2},\"confidence\":\"{}\",\"channels\":{}}}",
+        "{{\"window_start_unix_s\":{},\"interval_s\":{},\"total_packets\":{},\"busiest_channel\":{},\"busiest_band\":\"{}\",\"busiest_util_pct\":{:.2},\"overall_retry_pct\":{:.2},\"overall_mgmt_pct\":{:.2},\"coverage_pct\":{:.2},\"est_loss_pct\":{:.2},\"confidence\":\"{}\",\"channels\":{},\"policy\":\"{}\",\"bssid_count\":{},\"station_count\":{},\"wids_alert_count\":{},\"critical_alert_count\":{},\"warning_alert_count\":{},\"vendor_ie_anomaly_count\":{},\"wids_kinds\":{}}}",
         win_start_s,
         interval_s,
         snap.tree.total_packets,
@@ -424,6 +476,14 @@ fn append_sensor_summary_jsonl(
         finite_f32(snap.quality.est_loss_pct),
         trace_conf.label,
         ch_arr,
+        escape_json_string(analyzer.policy.profile.slug()),
+        bssids.len(),
+        stations.len(),
+        wids_alert_count,
+        critical_alert_count,
+        warning_alert_count,
+        vendor_ie_anomaly_count,
+        wids_kinds_json,
     )
     .map_err(|e| format!("Failed writing sensor JSONL '{}': {e}", log_path.display()))?;
     file.flush()
@@ -452,7 +512,7 @@ pub fn execute_sensor(args: &SensorCliArgs) -> Result<String, String> {
 
     if let Some(ref src) = args.replay_trace {
         let mut analyzer = CaptureAnalyzer::new(FcsFilterMode::AcceptValidOnly);
-        analyzer.policy = ObservationPolicy::default();
+        analyzer.policy = ObservationPolicy::from_profile(args.policy);
         if src == "--sample" {
             let bytes = generate_sample_pcapng_bytes();
             let _ = analyzer
@@ -504,6 +564,7 @@ pub fn execute_sensor(args: &SensorCliArgs) -> Result<String, String> {
         args.max_intervals,
         FcsFilterMode::AcceptValidOnly,
         |idx, analyzer, elapsed_s| {
+            analyzer.policy = ObservationPolicy::from_profile(args.policy);
             let win_start = if args.deterministic {
                 live_base_ts.saturating_add(idx.saturating_mul(args.interval_s))
             } else {
@@ -610,6 +671,7 @@ struct TrendBucket {
     sum_retry: f64,
     sum_cov: f64,
     sum_loss: f64,
+    total_wids_alerts: u64,
 }
 
 fn json_num(obj: &BTreeMap<String, JsonVal>, key: &str) -> Option<f64> {
@@ -635,6 +697,7 @@ pub fn execute_trend(args: &TrendCliArgs) -> Result<String, String> {
     files.sort();
 
     let mut buckets: BTreeMap<String, TrendBucket> = BTreeMap::new();
+    let mut skipped_lines = 0u64;
     for file_path in &files {
         let f = File::open(file_path)
             .map_err(|e| format!("Failed opening '{}': {e}", file_path.display()))?;
@@ -646,9 +709,11 @@ pub fn execute_trend(args: &TrendCliArgs) -> Result<String, String> {
                 continue;
             }
             let Ok(val) = parse_json(trimmed) else {
+                skipped_lines += 1;
                 continue;
             };
             let Some(obj) = val.as_obj() else {
+                skipped_lines += 1;
                 continue;
             };
             let ts = json_num(obj, "window_start_unix_s").unwrap_or(0.0).max(0.0) as u64;
@@ -657,6 +722,7 @@ pub fn execute_trend(args: &TrendCliArgs) -> Result<String, String> {
             let retry = json_num(obj, "overall_retry_pct").unwrap_or(0.0);
             let cov = json_num(obj, "coverage_pct").unwrap_or(0.0);
             let loss = json_num(obj, "est_loss_pct").unwrap_or(0.0);
+            let wids_alerts = json_num(obj, "wids_alert_count").unwrap_or(0.0).max(0.0) as u64;
 
             let key = match args.period {
                 TrendPeriod::Daily => {
@@ -679,6 +745,7 @@ pub fn execute_trend(args: &TrendCliArgs) -> Result<String, String> {
             b.sum_retry += retry;
             b.sum_cov += cov;
             b.sum_loss += loss;
+            b.total_wids_alerts = b.total_wids_alerts.saturating_add(wids_alerts);
         }
     }
 
@@ -691,13 +758,13 @@ pub fn execute_trend(args: &TrendCliArgs) -> Result<String, String> {
         TrendFormat::Csv => {
             let mut csv = prov.to_csv_comment_header();
             csv.push_str(
-                "period,windows,total_packets,mean_busiest_util_pct,min_busiest_util_pct,max_busiest_util_pct,mean_retry_pct,mean_coverage_pct,mean_est_loss_pct\n",
+                "period,windows,total_packets,mean_busiest_util_pct,min_busiest_util_pct,max_busiest_util_pct,mean_retry_pct,mean_coverage_pct,mean_est_loss_pct,total_wids_alerts\n",
             );
             for (period_key, b) in &buckets {
                 let n = b.windows.max(1) as f64;
                 let _ = writeln!(
                     csv,
-                    "{},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}",
+                    "{},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{}",
                     escape_csv_cell(period_key),
                     b.windows,
                     b.total_packets,
@@ -707,6 +774,7 @@ pub fn execute_trend(args: &TrendCliArgs) -> Result<String, String> {
                     b.sum_retry / n,
                     b.sum_cov / n,
                     b.sum_loss / n,
+                    b.total_wids_alerts,
                 );
             }
             csv
@@ -716,7 +784,7 @@ pub fn execute_trend(args: &TrendCliArgs) -> Result<String, String> {
             for (period_key, b) in &buckets {
                 let n = b.windows.max(1) as f64;
                 rows.push(format!(
-                    "{{\"period\":\"{}\",\"windows\":{},\"total_packets\":{},\"mean_busiest_util_pct\":{:.2},\"min_busiest_util_pct\":{:.2},\"max_busiest_util_pct\":{:.2},\"mean_retry_pct\":{:.2},\"mean_coverage_pct\":{:.2},\"mean_est_loss_pct\":{:.2}}}",
+                    "{{\"period\":\"{}\",\"windows\":{},\"total_packets\":{},\"mean_busiest_util_pct\":{:.2},\"min_busiest_util_pct\":{:.2},\"max_busiest_util_pct\":{:.2},\"mean_retry_pct\":{:.2},\"mean_coverage_pct\":{:.2},\"mean_est_loss_pct\":{:.2},\"total_wids_alerts\":{}}}",
                     escape_json_string(period_key),
                     b.windows,
                     b.total_packets,
@@ -726,11 +794,13 @@ pub fn execute_trend(args: &TrendCliArgs) -> Result<String, String> {
                     finite_f64(b.sum_retry / n),
                     finite_f64(b.sum_cov / n),
                     finite_f64(b.sum_loss / n),
+                    b.total_wids_alerts,
                 ));
             }
             format!(
-                "{{\n  \"provenance\": {},\n  \"buckets\": [{}]\n}}\n",
+                "{{\n  \"provenance\": {},\n  \"skipped_lines\": {},\n  \"buckets\": [{}]\n}}\n",
                 prov.to_json_object(),
+                skipped_lines,
                 rows.join(",")
             )
         }
@@ -743,13 +813,13 @@ pub fn execute_trend(args: &TrendCliArgs) -> Result<String, String> {
             } else {
                 let _ = writeln!(
                     md,
-                    "\n| Period | Windows | Frames | Mean Busy % | Min..Max Busy % | Mean Retry % | Mean Cov % | Mean Loss % |\n| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: |"
+                    "\n| Period | Windows | Frames | Mean Busy % | Min..Max Busy % | Mean Retry % | Mean Cov % | Mean Loss % | WIDS Alerts |\n| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |"
                 );
                 for (period_key, b) in &buckets {
                     let n = b.windows.max(1) as f64;
                     let _ = writeln!(
                         md,
-                        "| {} | {} | {} | {:.1}% | {:.1}..{:.1}% | {:.1}% | {:.1}% | {:.1}% |",
+                        "| {} | {} | {} | {:.1}% | {:.1}..{:.1}% | {:.1}% | {:.1}% | {:.1}% | {} |",
                         period_key,
                         b.windows,
                         b.total_packets,
@@ -759,8 +829,12 @@ pub fn execute_trend(args: &TrendCliArgs) -> Result<String, String> {
                         b.sum_retry / n,
                         b.sum_cov / n,
                         b.sum_loss / n,
+                        b.total_wids_alerts,
                     );
                 }
+            }
+            if skipped_lines > 0 {
+                let _ = writeln!(md, "\n> Skipped {skipped_lines} malformed JSONL line(s).\n");
             }
             md
         }
@@ -1321,6 +1395,72 @@ mod tests {
             !expired.exists(),
             "expired sensor log must be pruned during --replay"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sensor_policy_flag_wids_jsonl_and_trend_skipped_lines() {
+        assert!(
+            parse_sensor_args(&[
+                "--replay".into(),
+                "--sample".into(),
+                "--policy".into(),
+                "nonexistent".into(),
+                "--out".into(),
+                "/tmp".into(),
+            ])
+            .is_err()
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("radair_sensor_wids_policy_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let args = parse_sensor_args(&[
+            "--replay".into(),
+            "--sample".into(),
+            "--policy".into(),
+            "wids_strict".into(),
+            "--interval".into(),
+            "30".into(),
+            "--max-intervals".into(),
+            "1".into(),
+            "--out".into(),
+            dir.to_string_lossy().into_owned(),
+            "--deterministic".into(),
+        ])
+        .expect("parse wids_strict policy");
+        assert_eq!(args.policy, RfPolicyProfile::WidsStrict);
+        let _ = execute_sensor(&args).expect("execute sensor replay with policy");
+
+        let log_path = dir.join("radair_sensor_1970-01-01.jsonl");
+        let content = std::fs::read_to_string(&log_path).expect("read jsonl");
+        assert!(content.contains("\"policy\":\"wids_strict\""));
+        assert!(content.contains("\"bssid_count\":"));
+        assert!(content.contains("\"station_count\":"));
+        assert!(content.contains("\"wids_alert_count\":"));
+        assert!(content.contains("\"wids_kinds\":["));
+
+        let mut with_corrupt = content;
+        with_corrupt.push_str("{broken json line\n");
+        std::fs::write(&log_path, with_corrupt).unwrap();
+
+        let trend_json = execute_trend(
+            &parse_trend_args(&[
+                dir.to_string_lossy().into_owned(),
+                "--period".into(),
+                "daily".into(),
+                "--format".into(),
+                "json".into(),
+                "--deterministic".into(),
+            ])
+            .unwrap(),
+        )
+        .expect("trend json");
+        assert!(trend_json.contains("\"skipped_lines\": 1"));
+        assert!(trend_json.contains("\"total_wids_alerts\":"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

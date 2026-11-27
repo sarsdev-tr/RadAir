@@ -1208,7 +1208,7 @@ pub fn run_headless_sensor_stream(
     interval: Duration,
     max_intervals: Option<u64>,
     fcs_mode: wifi_core::FcsFilterMode,
-    on_interval: impl FnMut(u64, &CaptureAnalyzer, u64) -> Result<bool, String>,
+    on_interval: impl FnMut(u64, &mut CaptureAnalyzer, u64) -> Result<bool, String>,
 ) -> Result<(), ActionableCaptureError> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1255,7 +1255,7 @@ pub(crate) fn run_sensor_stream_from_receiver(
     interval: Duration,
     max_intervals: Option<u64>,
     fcs_mode: wifi_core::FcsFilterMode,
-    mut on_interval: impl FnMut(u64, &CaptureAnalyzer, u64) -> Result<bool, String>,
+    mut on_interval: impl FnMut(u64, &mut CaptureAnalyzer, u64) -> Result<bool, String>,
 ) -> Result<(), ActionableCaptureError> {
     use std::sync::atomic::Ordering;
 
@@ -1360,16 +1360,17 @@ pub(crate) fn run_sensor_stream_from_receiver(
             analyzer.finish_pending_dwell(end_ts);
         }
         let elapsed_s = started.map_or(1, |s| s.elapsed().as_secs().max(1));
-        let should_continue = on_interval(interval_idx, &analyzer, elapsed_s).map_err(|msg| {
-            ActionableCaptureError {
-                what_happened: "Sensor interval handler failed.".into(),
-                why_it_happened: msg,
-                what_to_do_next: "Verify sensor output directory permissions and disk space."
-                    .into(),
-                can_fallback_to_offline: false,
-                requires_elevation: false,
-            }
-        })?;
+        let should_continue =
+            on_interval(interval_idx, &mut analyzer, elapsed_s).map_err(|msg| {
+                ActionableCaptureError {
+                    what_happened: "Sensor interval handler failed.".into(),
+                    why_it_happened: msg,
+                    what_to_do_next: "Verify sensor output directory permissions and disk space."
+                        .into(),
+                    can_fallback_to_offline: false,
+                    requires_elevation: false,
+                }
+            })?;
         interval_idx += 1;
 
         if !should_continue
