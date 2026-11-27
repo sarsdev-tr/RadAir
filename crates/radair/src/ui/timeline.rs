@@ -13,7 +13,10 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     if bucket_count == 0 {
         return;
     }
-    let alert_buckets = state.analyzer.store.all_alert_buckets();
+    let alert_buckets = state
+        .analyzer
+        .store
+        .all_alert_buckets_with_policy(&state.analyzer.policy);
 
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
