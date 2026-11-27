@@ -74,9 +74,15 @@ impl std::fmt::Debug for SessionTk {
 
 impl SessionTk {
     fn try_decrypt_mpdu(&self, mpdu: &[u8]) -> Option<Vec<u8>> {
+        self.try_decrypt_mpdu_with_cipher(mpdu).map(|(pt, _)| pt)
+    }
+
+    fn try_decrypt_mpdu_with_cipher(&self, mpdu: &[u8]) -> Option<(Vec<u8>, &'static str)> {
         match self {
-            Self::Key128(k) => decrypt_ccmp_mpdu(mpdu, k).or_else(|| decrypt_gcmp_mpdu(mpdu, k)),
-            Self::Key256(k) => decrypt_gcmp_mpdu(mpdu, k),
+            Self::Key128(k) => decrypt_ccmp_mpdu(mpdu, k)
+                .map(|pt| (pt, "CCMP-128"))
+                .or_else(|| decrypt_gcmp_mpdu(mpdu, k).map(|pt| (pt, "GCMP-128"))),
+            Self::Key256(k) => decrypt_gcmp_mpdu(mpdu, k).map(|pt| (pt, "GCMP-256")),
         }
     }
 
@@ -694,6 +700,16 @@ impl Wpa2Decryptor {
 
     /// Attempts to decrypt a protected raw Radiotap frame using active PTK (CCMP/GCMP-128/GCMP-256) or BSSID GTK.
     pub fn try_decrypt_frame(&self, raw_radiotap_frame: &[u8]) -> Option<(Vec<u8>, String)> {
+        self.try_decrypt_frame_with_cipher(raw_radiotap_frame)
+            .map(|(pt, summary, _)| (pt, summary))
+    }
+
+    /// Attempts to decrypt a protected raw Radiotap frame, also returning the cipher suite label
+    /// (`CCMP-128`, `GCMP-128`, or `GCMP-256`).
+    pub fn try_decrypt_frame_with_cipher(
+        &self,
+        raw_radiotap_frame: &[u8],
+    ) -> Option<(Vec<u8>, String, &'static str)> {
         if self.active_tks.is_empty() && self.active_gtks.is_empty() {
             return None;
         }
@@ -725,44 +741,44 @@ impl Wpa2Decryptor {
         if is_group_frame && let Some(bss) = frame.bssid {
             if let Some(kid) = mpdu_key_id
                 && let Some(gtk) = self.active_gtks.get(&(bss, kid))
-                && let Some(pt) = gtk.try_decrypt_mpdu(mpdu)
+                && let Some((pt, cipher)) = gtk.try_decrypt_mpdu_with_cipher(mpdu)
             {
                 let summary = summarize_llc_payload(&pt);
-                return Some((pt, summary));
+                return Some((pt, summary, cipher));
             }
             for ((b, _kid), gtk) in &self.active_gtks {
                 if *b == bss
-                    && let Some(pt) = gtk.try_decrypt_mpdu(mpdu)
+                    && let Some((pt, cipher)) = gtk.try_decrypt_mpdu_with_cipher(mpdu)
                 {
                     let summary = summarize_llc_payload(&pt);
-                    return Some((pt, summary));
+                    return Some((pt, summary, cipher));
                 }
             }
         }
 
         if let (Some(bss), Some(sta)) = (frame.bssid, frame.station_mac)
             && let Some(tk) = self.active_tks.get(&(bss, sta))
-            && let Some(pt) = tk.try_decrypt_mpdu(mpdu)
+            && let Some((pt, cipher)) = tk.try_decrypt_mpdu_with_cipher(mpdu)
         {
             let summary = summarize_llc_payload(&pt);
-            return Some((pt, summary));
+            return Some((pt, summary, cipher));
         }
 
         for ((bss, _), tk) in &self.active_tks {
             if frame.bssid.is_none_or(|fb| fb == *bss)
-                && let Some(pt) = tk.try_decrypt_mpdu(mpdu)
+                && let Some((pt, cipher)) = tk.try_decrypt_mpdu_with_cipher(mpdu)
             {
                 let summary = summarize_llc_payload(&pt);
-                return Some((pt, summary));
+                return Some((pt, summary, cipher));
             }
         }
         if is_group_frame {
             for ((bss, _kid), gtk) in &self.active_gtks {
                 if frame.bssid.is_none_or(|fb| fb == *bss)
-                    && let Some(pt) = gtk.try_decrypt_mpdu(mpdu)
+                    && let Some((pt, cipher)) = gtk.try_decrypt_mpdu_with_cipher(mpdu)
                 {
                     let summary = summarize_llc_payload(&pt);
-                    return Some((pt, summary));
+                    return Some((pt, summary, cipher));
                 }
             }
         }

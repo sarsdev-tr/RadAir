@@ -511,11 +511,18 @@ impl RadAirState {
 
     pub fn compare_against_file(&mut self, path: &std::path::Path) {
         self.cancel_diff_worker();
-        let fallback_label = path
+        let mut fallback_label = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("after.pcapng")
             .to_owned();
+        if self.time_range_start_us.is_some() || self.time_range_end_us.is_some() {
+            fallback_label.push_str(" (vs time-sliced baseline)");
+            self.status_notice = Some(
+                "Note: Before/After Diff compares the active time-sliced baseline against the full target trace."
+                    .into(),
+            );
+        }
         let path_owned = path.to_path_buf();
         let baseline = self.snapshot.clone();
         let mut analyzer = self.make_configured_analyzer(self.fcs_mode);
@@ -552,6 +559,11 @@ impl RadAirState {
                 }
                 let out = match res {
                     Ok(_) => {
+                        if let Ok(segs) =
+                            offline::read_dwell_csv(&offline::dwell_sidecar_path(&path_owned))
+                        {
+                            analyzer.set_dwell_segments(segs);
+                        }
                         let other_snap =
                             analyzer.snapshot(None, None, &FilterQuery::parse(&filter_text));
                         Ok((label_bg, wifi_core::diff_snapshots(&baseline, &other_snap)))
