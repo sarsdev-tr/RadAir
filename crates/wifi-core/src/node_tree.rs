@@ -37,6 +37,9 @@ pub struct BssidMetadata {
     pub has_confirmed_security: bool,
     pub max_phy: PhyMode,
     pub bss_color: Option<u8>,
+    pub mld_mac: Option<MacAddr>,
+    pub mld_link_id: Option<u8>,
+    pub eht_disabled_subchannel_bitmap: Option<u16>,
     pub qbss_station_count: Option<u16>,
     pub qbss_util_pct: Option<f32>,
     pub amendments: AmendmentFlags,
@@ -77,6 +80,9 @@ impl BssidMetadata {
             has_confirmed_security: false,
             max_phy: PhyMode::Dsss11b,
             bss_color: None,
+            mld_mac: None,
+            mld_link_id: None,
+            eht_disabled_subchannel_bitmap: None,
             qbss_station_count: None,
             qbss_util_pct: None,
             amendments: AmendmentFlags::default(),
@@ -211,6 +217,15 @@ impl BssidMetadata {
         }
         if ies.bss_color.is_some() {
             self.bss_color = ies.bss_color;
+        }
+        if ies.mld_mac.is_some() {
+            self.mld_mac = ies.mld_mac;
+        }
+        if ies.mld_link_id.is_some() {
+            self.mld_link_id = ies.mld_link_id;
+        }
+        if ies.eht_disabled_subchannel_bitmap.is_some() {
+            self.eht_disabled_subchannel_bitmap = ies.eht_disabled_subchannel_bitmap;
         }
         if let Some(qbss) = ies.qbss_load {
             self.qbss_station_count = Some(qbss.station_count);

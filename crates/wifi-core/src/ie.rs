@@ -344,6 +344,10 @@ pub struct ParsedIeList {
     pub amendments: AmendmentFlags,
     pub ap_hostname: Option<String>,
     pub bss_color: Option<u8>,
+    pub mld_mac: Option<MacAddr>,
+    pub mld_link_id: Option<u8>,
+    pub mld_emlsr_capable: bool,
+    pub eht_disabled_subchannel_bitmap: Option<u16>,
     pub non_transmitted_bssids: Vec<NonTransmittedBssidProfile>,
     pub ies: Vec<DecodedIe>,
     pub vendor_ies: Vec<DecodedVendorIe>,
@@ -796,8 +800,11 @@ pub fn parse_ies(ie_bytes: &[u8], privacy_bit: bool) -> ParsedIeList {
                                     .map_or(PhyMode::He11ax, |p| p.max(PhyMode::He11ax)),
                             );
                             if ext_body.len() >= 4 {
+                                let bss_color_disabled = (ext_body[3] & 0x80) != 0;
                                 let bss_color = ext_body[3] & 0x3F;
-                                out.bss_color = Some(bss_color);
+                                if !bss_color_disabled {
+                                    out.bss_color = Some(bss_color);
+                                }
                                 // Check 6 GHz Operation Info present bit (bit 17 of HE Op Params = byte 2 bit 1),
                                 // stepping past optional VHT Operation Info (+3B) and Max Co-Hosted BSSID (+1B).
                                 let mut off_6g = 6usize;
@@ -821,20 +828,67 @@ pub fn parse_ies(ie_bytes: &[u8], privacy_bit: bool) -> ParsedIeList {
                                     };
                                     out.channel_width_mhz = out.channel_width_mhz.max(w6);
                                 }
-                                summary = format!("BSS Color {bss_color}");
+                                summary = if bss_color_disabled {
+                                    "BSS Color disabled".into()
+                                } else {
+                                    format!("BSS Color {bss_color}")
+                                };
                             } else {
                                 summary = "HE Operation".into();
                             }
                         }
-                        IeExtId::EhtCapabilities | IeExtId::MultiLink => {
+                        IeExtId::EhtCapabilities => {
                             out.max_phy = Some(PhyMode::Eht11be);
-                            summary = format!("Wi-Fi 7 Ext 0x{ext_id:02X}");
+                            summary = format!("Wi-Fi 7 EHT Caps ({}B)", ext_body.len());
+                        }
+                        IeExtId::MultiLink => {
+                            out.max_phy = Some(PhyMode::Eht11be);
+                            // IEEE 802.11be §9.4.2.322 Basic Multi-Link Element:
+                            // ML Control(2B) + Common Info Len(1B) + MLD MAC(6B) + optional fields.
+                            if ext_body.len() >= 9 {
+                                let ml_ctrl = u16::from_le_bytes([ext_body[0], ext_body[1]]);
+                                let ml_type = ml_ctrl & 0x0007;
+                                if ml_type == 0 {
+                                    let common_len = usize::from(ext_body[2]);
+                                    let common_end = (2usize).saturating_add(common_len);
+                                    if common_len >= 7 && common_end <= ext_body.len() {
+                                        out.mld_mac = ext_body[3..9].try_into().ok().map(MacAddr);
+                                        let presence = (ml_ctrl >> 4) & 0x0FFF;
+                                        let mut off = 9usize;
+                                        if (presence & 0x0001) != 0 && off < common_end {
+                                            out.mld_link_id = Some(ext_body[off] & 0x0F);
+                                            off += 1;
+                                        }
+                                        if (presence & 0x0002) != 0 {
+                                            off = off.saturating_add(1);
+                                        }
+                                        if (presence & 0x0004) != 0 {
+                                            off = off.saturating_add(2);
+                                        }
+                                        if (presence & 0x0008) != 0 && off + 2 <= common_end {
+                                            let eml = u16::from_le_bytes([
+                                                ext_body[off],
+                                                ext_body[off + 1],
+                                            ]);
+                                            out.mld_emlsr_capable = (eml & 0x0001) != 0;
+                                        }
+                                    }
+                                }
+                            }
+                            summary = match (out.mld_mac, out.mld_link_id) {
+                                (Some(mld), Some(link)) => {
+                                    format!("MLO Basic MLD={mld} link={link}")
+                                }
+                                (Some(mld), None) => format!("MLO Basic MLD={mld}"),
+                                _ => format!("Wi-Fi 7 MLO ({}B)", ext_body.len()),
+                            };
                         }
                         IeExtId::EhtOperation => {
                             out.max_phy = Some(PhyMode::Eht11be);
-                            // EHT Op Params = ext_body[0] (bit 0: EHT Op Info Present),
+                            // EHT Op Params = ext_body[0] (bit 0: EHT Op Info Present, bit 1: Disabled Subchannel Bitmap Present),
                             // Basic EHT-MCS & Nss Set = ext_body[1..5],
-                            // EHT Op Info Control = ext_body[5] (bits 0..2: Channel Width)
+                            // EHT Op Info Control = ext_body[5], CCFS0/1 = ext_body[6..8],
+                            // Disabled Subchannel Bitmap = ext_body[8..10].
                             if ext_body.len() >= 6 && (ext_body[0] & 0x01) != 0 {
                                 let w_eht = match ext_body[5] & 0x07 {
                                     0 => 20,
@@ -845,7 +899,19 @@ pub fn parse_ies(ie_bytes: &[u8], privacy_bit: bool) -> ParsedIeList {
                                     _ => out.channel_width_mhz,
                                 };
                                 out.channel_width_mhz = out.channel_width_mhz.max(w_eht);
-                                summary = format!("EHT Operation width={w_eht} MHz");
+                                if (ext_body[0] & 0x02) != 0 && ext_body.len() >= 10 {
+                                    let bm = u16::from_le_bytes([ext_body[8], ext_body[9]]);
+                                    out.eht_disabled_subchannel_bitmap = Some(bm);
+                                    if bm != 0 {
+                                        summary = format!(
+                                            "EHT Operation width={w_eht} MHz, punctured=0x{bm:04X}"
+                                        );
+                                    } else {
+                                        summary = format!("EHT Operation width={w_eht} MHz");
+                                    }
+                                } else {
+                                    summary = format!("EHT Operation width={w_eht} MHz");
+                                }
                             } else {
                                 summary = format!("EHT Operation ({}B)", ext_body.len());
                             }
@@ -989,5 +1055,51 @@ mod tests {
         let parsed = parse_ies(&raw, true);
         assert!(parsed.security.has_wpa1);
         assert_eq!(parsed.security.level, Some(SecurityLevel::Wpa1Tkip));
+    }
+
+    #[test]
+    fn parses_wifi7_mlo_eht_puncturing_and_disabled_bss_color() {
+        let mut ies = Vec::new();
+        // HE Operation (ext 36) with BSS Color Disabled (bit 7 = 0x80)
+        ies.extend_from_slice(&[0xFF, 0x07, 36, 0x00, 0x00, 0x00, 0x80 | 17, 0x00, 0x00]);
+        // Basic Multi-Link Element (ext 107):
+        // ML Control: Basic (0) | Link ID present (bit 4=0x0010) | EML Caps present (bit 7=0x0080) => 0x0090
+        // Common Info len = 1 + 6(MLD MAC) + 1(Link ID) + 2(EML Caps) = 10
+        let ml_body = [
+            0x90, 0x00, // ML Control
+            10,   // Common Info Length
+            0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x00, // MLD MAC
+            0x02, // Link ID = 2
+            0x01, 0x00, // EML Capabilities: EMLSR Support = 1
+        ];
+        ies.push(0xFF);
+        ies.push((1 + ml_body.len()) as u8);
+        ies.push(107);
+        ies.extend_from_slice(&ml_body);
+
+        // EHT Operation (ext 106) with Info Present (0x01) + Disabled Subchannel Bitmap Present (0x02) = 0x03
+        let eht_op = [
+            0x03, // EHT Op Params
+            0, 0, 0, 0,    // Basic EHT-MCS & NSS set
+            0x04, // Control: 320 MHz
+            31, 63, // CCFS0, CCFS1
+            0x0C, 0x00, // Disabled Subchannel Bitmap = 0x000C
+        ];
+        ies.push(0xFF);
+        ies.push((1 + eht_op.len()) as u8);
+        ies.push(106);
+        ies.extend_from_slice(&eht_op);
+
+        let parsed = parse_ies(&ies, true);
+        assert_eq!(parsed.max_phy, Some(PhyMode::Eht11be));
+        assert_eq!(parsed.bss_color, None);
+        assert_eq!(
+            parsed.mld_mac,
+            Some(MacAddr([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x00]))
+        );
+        assert_eq!(parsed.mld_link_id, Some(2));
+        assert!(parsed.mld_emlsr_capable);
+        assert_eq!(parsed.channel_width_mhz, 320);
+        assert_eq!(parsed.eht_disabled_subchannel_bitmap, Some(0x000C));
     }
 }
