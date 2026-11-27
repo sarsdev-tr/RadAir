@@ -37,9 +37,9 @@ pub const MAX_PCAPNG_INTERFACES: usize = 256;
 
 use pcap_file::DataLink;
 use pcap_file::pcap::PcapReader;
-use pcap_file::pcapng::blocks::interface_description::{
-    InterfaceDescriptionBlock, InterfaceDescriptionOption,
-};
+pub use pcap_file::pcapng::blocks::interface_description::InterfaceDescriptionBlock;
+use pcap_file::pcapng::blocks::interface_description::InterfaceDescriptionOption;
+pub use pcap_file::pcapng::blocks::section_header::SectionHeaderBlock;
 use pcap_file::pcapng::{Block, PcapNgReader};
 
 pub use airtime::{AirtimeResult, calculate_frame_airtime};
@@ -698,31 +698,57 @@ impl PcapNgIfaceMeta {
     }
 }
 
-/// Streams every 802.11 Radiotap frame from a `.pcap` or `.pcapng` reader, enforcing
-/// [`MAX_PCAPNG_INTERFACES`] and `DataLink::IEEE802_11_RADIOTAP`.
-pub fn visit_capture_reader<R: Read>(
+/// Visitor callbacks and early-stop controls for [`visit_capture_reader_controlled`].
+pub trait CaptureVisitor {
+    fn on_shb(&mut self, _shb: &SectionHeaderBlock<'_>) {}
+    fn on_idb(&mut self, _idb: &InterfaceDescriptionBlock<'_>) {}
+    fn on_frame(&mut self, ts_us: u64, data: &[u8]) -> std::ops::ControlFlow<()>;
+    fn should_stop(&self) -> bool {
+        false
+    }
+}
+
+/// Streams 802.11 Radiotap frames from a `.pcap` or `.pcapng` reader with stop control and
+/// optional SHB/IDB metadata callbacks, returning `(frame_count, stopped_early)`.
+pub fn visit_capture_reader_controlled<R: Read>(
     mut raw_reader: R,
-    mut on_frame: impl FnMut(u64, &[u8]),
-) -> Result<usize, CoreError> {
+    visitor: &mut impl CaptureVisitor,
+) -> Result<(usize, bool), CoreError> {
     let mut peek = [0u8; 4];
-    raw_reader.read_exact(&mut peek).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+    if let Err(e) = raw_reader.read_exact(&mut peek) {
+        if visitor.should_stop() {
+            return Ok((0, true));
+        }
+        return Err(if e.kind() == std::io::ErrorKind::UnexpectedEof {
             CoreError::CaptureFormat("Capture stream is too short (< 4 bytes).".into())
         } else {
             CoreError::Io(e)
-        }
-    })?;
+        });
+    }
     let chained = Cursor::new(peek).chain(raw_reader);
 
     // Detect PCAPNG Section Header Block magic (0x0A0D0D0A) vs classic PCAP.
     if peek == [0x0A, 0x0D, 0x0D, 0x0A] {
-        let mut reader =
-            PcapNgReader::new(chained).map_err(|e| CoreError::CaptureFormat(e.to_string()))?;
+        let mut reader = match PcapNgReader::new(chained) {
+            Ok(r) => r,
+            Err(_) if visitor.should_stop() => return Ok((0, true)),
+            Err(e) => return Err(CoreError::CaptureFormat(e.to_string())),
+        };
+        visitor.on_shb(reader.section());
         let mut interfaces: Vec<PcapNgIfaceMeta> = Vec::new();
         let mut count = 0usize;
-        while let Some(block) = reader.next_block() {
-            match block.map_err(|e| CoreError::CaptureFormat(e.to_string()))? {
-                Block::SectionHeader(_) => {
+        while !visitor.should_stop() {
+            let Some(block_res) = reader.next_block() else {
+                return Ok((count, false));
+            };
+            let block = match block_res {
+                Ok(b) => b,
+                Err(_) if visitor.should_stop() => return Ok((count, true)),
+                Err(e) => return Err(CoreError::CaptureFormat(e.to_string())),
+            };
+            match block {
+                Block::SectionHeader(shb) => {
+                    visitor.on_shb(&shb);
                     interfaces.clear();
                 }
                 Block::InterfaceDescription(idb) => {
@@ -731,6 +757,7 @@ pub fn visit_capture_reader<R: Read>(
                             "PCAPNG exceeds maximum supported interfaces ({MAX_PCAPNG_INTERFACES})."
                         )));
                     }
+                    visitor.on_idb(&idb);
                     interfaces.push(PcapNgIfaceMeta::from_idb(&idb));
                 }
                 Block::EnhancedPacket(epb) => {
@@ -753,8 +780,10 @@ pub fn visit_capture_reader<R: Read>(
                     }
                     let raw_ticks = epb.timestamp.as_nanos().min(u128::from(u64::MAX)) as u64;
                     let ts_us = iface.epb_ts_us(raw_ticks);
-                    on_frame(ts_us, &epb.data);
                     count += 1;
+                    if visitor.on_frame(ts_us, &epb.data).is_break() {
+                        return Ok((count, true));
+                    }
                 }
                 Block::SimplePacket(spb) => {
                     let link = interfaces
@@ -764,29 +793,60 @@ pub fn visit_capture_reader<R: Read>(
                     if link != DataLink::IEEE802_11_RADIOTAP {
                         return Err(CoreError::UnsupportedDatalink(link));
                     }
-                    on_frame(0, &spb.data);
                     count += 1;
+                    if visitor.on_frame(0, &spb.data).is_break() {
+                        return Ok((count, true));
+                    }
                 }
                 _ => {}
             }
         }
-        Ok(count)
+        Ok((count, true))
     } else {
-        let mut reader =
-            PcapReader::new(chained).map_err(|e| CoreError::CaptureFormat(e.to_string()))?;
+        let mut reader = match PcapReader::new(chained) {
+            Ok(r) => r,
+            Err(_) if visitor.should_stop() => return Ok((0, true)),
+            Err(e) => return Err(CoreError::CaptureFormat(e.to_string())),
+        };
         let link = reader.header().datalink;
         if link != DataLink::IEEE802_11_RADIOTAP {
             return Err(CoreError::UnsupportedDatalink(link));
         }
         let mut count = 0usize;
-        while let Some(pkt) = reader.next_packet() {
-            let pkt = pkt.map_err(|e| CoreError::CaptureFormat(e.to_string()))?;
+        while !visitor.should_stop() {
+            let Some(pkt_res) = reader.next_packet() else {
+                return Ok((count, false));
+            };
+            let pkt = match pkt_res {
+                Ok(p) => p,
+                Err(_) if visitor.should_stop() => return Ok((count, true)),
+                Err(e) => return Err(CoreError::CaptureFormat(e.to_string())),
+            };
             let ts_us = pkt.timestamp.as_micros().min((u64::MAX / 2) as u128) as u64;
-            on_frame(ts_us, &pkt.data);
             count += 1;
+            if visitor.on_frame(ts_us, &pkt.data).is_break() {
+                return Ok((count, true));
+            }
         }
-        Ok(count)
+        Ok((count, true))
     }
+}
+
+/// Streams every 802.11 Radiotap frame from a `.pcap` or `.pcapng` reader, enforcing
+/// [`MAX_PCAPNG_INTERFACES`] and `DataLink::IEEE802_11_RADIOTAP`.
+pub fn visit_capture_reader<R: Read>(
+    raw_reader: R,
+    mut on_frame: impl FnMut(u64, &[u8]),
+) -> Result<usize, CoreError> {
+    struct FnVisitor<F>(F);
+    impl<F: FnMut(u64, &[u8])> CaptureVisitor for FnVisitor<F> {
+        fn on_frame(&mut self, ts_us: u64, data: &[u8]) -> std::ops::ControlFlow<()> {
+            (self.0)(ts_us, data);
+            std::ops::ControlFlow::Continue(())
+        }
+    }
+    let (count, _) = visit_capture_reader_controlled(raw_reader, &mut FnVisitor(&mut on_frame))?;
+    Ok(count)
 }
 
 fn visit_capture_frames(

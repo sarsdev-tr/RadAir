@@ -442,11 +442,12 @@ fn find_guid(
     })
 }
 
-/// Switches the selected Windows Wi-Fi interface between Normal and Monitor modes.
-pub fn set_monitor_mode(
+fn with_wlan_interface_u32(
     adapter_guid: &str,
-    mode: CaptureMode,
-) -> Result<(), ActionableCaptureError> {
+    open_err_what: &str,
+    opcode: u32,
+    val: u32,
+) -> Result<u32, ActionableCaptureError> {
     let api = WlanApi::load()?;
     let mut negotiated = 0u32;
     let mut client: isize = 0;
@@ -461,7 +462,7 @@ pub fn set_monitor_mode(
     };
     if open_rc != ERROR_SUCCESS {
         return Err(ActionableCaptureError {
-            what_happened: "Failed to open WLAN control session.".into(),
+            what_happened: open_err_what.into(),
             why_it_happened: format!("WlanOpenHandle error code: {open_rc}"),
             what_to_do_next: "Check the WLAN AutoConfig service.".into(),
             can_fallback_to_offline: true,
@@ -469,8 +470,7 @@ pub fn set_monitor_mode(
         });
     }
 
-    let guid_res = find_guid(&api, client, adapter_guid);
-    let guid = match guid_res {
+    let guid = match find_guid(&api, client, adapter_guid) {
         Ok(g) => g,
         Err(e) => {
             // SAFETY: `client` is an open WLAN handle from `WlanOpenHandle`.
@@ -481,19 +481,14 @@ pub fn set_monitor_mode(
         }
     };
 
-    let op_mode: u32 = match mode {
-        CaptureMode::Monitor => DOT11_OPERATION_MODE_NETWORK_MONITOR,
-        CaptureMode::Normal => DOT11_OPERATION_MODE_EXTENSIBLE_STATION,
-    };
-
-    // SAFETY: `client` is open, `&guid` is a valid `Guid`, and `&op_mode` points to a 4-byte `u32`.
+    // SAFETY: `client` is open, `&guid` is a valid `Guid`, and `&val` points to a 4-byte `u32`.
     let set_rc = unsafe {
         (api.set_interface)(
             client,
             &guid,
-            WLAN_INTF_OPCODE_CURRENT_OPERATION_MODE,
+            opcode,
             std::mem::size_of::<u32>() as u32,
-            &op_mode as *const u32 as *const c_void,
+            &val as *const u32 as *const c_void,
             null_mut(),
         )
     };
@@ -501,6 +496,24 @@ pub fn set_monitor_mode(
     unsafe {
         let _ = (api.close_handle)(client, null_mut());
     }
+    Ok(set_rc)
+}
+
+/// Switches the selected Windows Wi-Fi interface between Normal and Monitor modes.
+pub fn set_monitor_mode(
+    adapter_guid: &str,
+    mode: CaptureMode,
+) -> Result<(), ActionableCaptureError> {
+    let op_mode: u32 = match mode {
+        CaptureMode::Monitor => DOT11_OPERATION_MODE_NETWORK_MONITOR,
+        CaptureMode::Normal => DOT11_OPERATION_MODE_EXTENSIBLE_STATION,
+    };
+    let set_rc = with_wlan_interface_u32(
+        adapter_guid,
+        "Failed to open WLAN control session.",
+        WLAN_INTF_OPCODE_CURRENT_OPERATION_MODE,
+        op_mode,
+    )?;
 
     if set_rc == ERROR_SUCCESS {
         Ok(())
@@ -541,54 +554,12 @@ pub fn set_channel(adapter_guid: &str, channel: u32) -> Result<(), ActionableCap
         });
     }
 
-    let api = WlanApi::load()?;
-    let mut negotiated = 0u32;
-    let mut client: isize = 0;
-    // SAFETY: `negotiated` and `client` are valid stack out-pointers for `WlanOpenHandle`.
-    let open_rc = unsafe {
-        (api.open_handle)(
-            WLAN_CLIENT_VERSION_VISTA,
-            null_mut(),
-            &mut negotiated,
-            &mut client,
-        )
-    };
-    if open_rc != ERROR_SUCCESS {
-        return Err(ActionableCaptureError {
-            what_happened: "Failed to open channel control session.".into(),
-            why_it_happened: format!("WlanOpenHandle error code: {open_rc}"),
-            what_to_do_next: "Check the WLAN AutoConfig service.".into(),
-            can_fallback_to_offline: true,
-            requires_elevation: false,
-        });
-    }
-
-    let guid = match find_guid(&api, client, adapter_guid) {
-        Ok(g) => g,
-        Err(e) => {
-            // SAFETY: `client` is an open WLAN handle from `WlanOpenHandle`.
-            unsafe {
-                let _ = (api.close_handle)(client, null_mut());
-            }
-            return Err(e);
-        }
-    };
-
-    // SAFETY: `client` is open, `&guid` is a valid `Guid`, and `&channel` points to a 4-byte `u32`.
-    let set_rc = unsafe {
-        (api.set_interface)(
-            client,
-            &guid,
-            WLAN_INTF_OPCODE_CHANNEL_NUMBER,
-            std::mem::size_of::<u32>() as u32,
-            &channel as *const u32 as *const c_void,
-            null_mut(),
-        )
-    };
-    // SAFETY: `client` is an open WLAN handle from `WlanOpenHandle`.
-    unsafe {
-        let _ = (api.close_handle)(client, null_mut());
-    }
+    let set_rc = with_wlan_interface_u32(
+        adapter_guid,
+        "Failed to open channel control session.",
+        WLAN_INTF_OPCODE_CHANNEL_NUMBER,
+        channel,
+    )?;
 
     if set_rc == ERROR_SUCCESS {
         Ok(())

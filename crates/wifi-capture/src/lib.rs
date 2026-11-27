@@ -18,6 +18,31 @@ pub use live::{ChannelWidth, LiveChannelPlan};
 pub use offline::CaptureFileMetadata;
 pub use wifi_core;
 
+pub(crate) fn now_us() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn spawn_bounded_stderr_reader(
+    stderr: Option<std::process::ChildStderr>,
+) -> Option<std::thread::JoinHandle<String>> {
+    use std::io::Read as _;
+    stderr.map(|mut err_pipe| {
+        std::thread::spawn(move || {
+            const MAX_STDERR: usize = 65_536;
+            let mut buf = Vec::new();
+            let _ = err_pipe
+                .by_ref()
+                .take(MAX_STDERR as u64)
+                .read_to_end(&mut buf);
+            let _ = std::io::copy(&mut err_pipe, &mut std::io::sink());
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    })
+}
+
 /// Operating mode of a wireless capture interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureMode {

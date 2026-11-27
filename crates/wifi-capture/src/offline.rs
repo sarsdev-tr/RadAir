@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use pcap_file::DataLink;
-use pcap_file::pcap::PcapReader;
 use pcap_file::pcapng::blocks::enhanced_packet::EnhancedPacketBlock;
 use pcap_file::pcapng::blocks::interface_description::{
     InterfaceDescriptionBlock, InterfaceDescriptionOption,
@@ -115,8 +114,8 @@ pub fn read_file_packets(
 /// Reads packets from a `.pcap` or `.pcapng` file while optionally computing SHA-256 and SHB/IDB provenance.
 pub fn read_file_packets_with_meta(
     path: &Path,
-    mut on_packet: impl FnMut(u64, Vec<u8>) -> bool,
-    mut on_progress: impl FnMut(CaptureProgress),
+    on_packet: impl FnMut(u64, Vec<u8>) -> bool,
+    on_progress: impl FnMut(CaptureProgress),
     compute_metadata: bool,
 ) -> Result<(u64, u64, CaptureFileMetadata), ActionableCaptureError> {
     let started = Instant::now();
@@ -131,178 +130,95 @@ pub fn read_file_packets_with_meta(
         requires_elevation: false,
     })?;
 
-    let mut peek = [0u8; 4];
-    let mut raw_reader = BufReader::new(file);
-    if let Err(e) = raw_reader.read_exact(&mut peek) {
-        let is_short = e.kind() == std::io::ErrorKind::UnexpectedEof;
-        return Err(ActionableCaptureError {
-            what_happened: if is_short {
-                "Capture file is too short or empty.".into()
-            } else {
-                "Failed to read capture file.".into()
-            },
-            why_it_happened: if is_short {
-                "No valid PCAP/PCAPNG header found (< 4 bytes).".into()
-            } else {
-                e.to_string()
-            },
-            what_to_do_next: "Select a valid .pcap or .pcapng trace.".into(),
-            can_fallback_to_offline: true,
-            requires_elevation: false,
-        });
-    }
-
-    let is_pcapng = peek == [0x0A, 0x0D, 0x0D, 0x0A];
-    let chained = std::io::Cursor::new(peek).chain(raw_reader);
+    let raw_reader = BufReader::new(file);
     let bytes_counter = Cell::new(0u64);
     let mut hasher = compute_metadata.then(Sha256Hasher::new);
-    let mut meta = CaptureFileMetadata::default();
     let mut reader = CountingReader {
-        inner: chained,
+        inner: raw_reader,
         bytes_read: &bytes_counter,
         hasher: hasher.as_mut(),
     };
 
-    let mut packet_count = 0u64;
-    let mut stopped_early = false;
-    if is_pcapng {
-        let mut ng = PcapNgReader::new(&mut reader).map_err(|e| ActionableCaptureError {
-            what_happened: "Failed to parse PCAPNG stream.".into(),
-            why_it_happened: e.to_string(),
-            what_to_do_next: "Inspect the file in Wireshark or re-save it as standard PCAP.".into(),
-            can_fallback_to_offline: true,
-            requires_elevation: false,
-        })?;
-        record_shb_options(ng.section(), &mut meta);
-        let mut interfaces: Vec<wifi_core::PcapNgIfaceMeta> = Vec::new();
-        while let Some(block_res) = ng.next_block() {
-            let block = block_res.map_err(|e| ActionableCaptureError {
-                what_happened: "Error while reading PCAPNG block.".into(),
+    struct OfflineVisitor<'a, F, P> {
+        on_packet: F,
+        on_progress: P,
+        bytes_counter: &'a Cell<u64>,
+        total_bytes: u64,
+        meta: CaptureFileMetadata,
+        packet_count: u64,
+    }
+
+    impl<F, P> wifi_core::CaptureVisitor for OfflineVisitor<'_, F, P>
+    where
+        F: FnMut(u64, Vec<u8>) -> bool,
+        P: FnMut(CaptureProgress),
+    {
+        fn on_shb(&mut self, shb: &SectionHeaderBlock<'_>) {
+            record_shb_options(shb, &mut self.meta);
+        }
+
+        fn on_idb(&mut self, idb: &InterfaceDescriptionBlock<'_>) {
+            record_idb_options(idb, &mut self.meta);
+        }
+
+        fn on_frame(&mut self, ts_us: u64, data: &[u8]) -> std::ops::ControlFlow<()> {
+            if !(self.on_packet)(ts_us, bounded_packet_vec(data)) {
+                return std::ops::ControlFlow::Break(());
+            }
+            self.packet_count += 1;
+            if self.packet_count.is_multiple_of(250) {
+                (self.on_progress)(CaptureProgress {
+                    bytes_read: self.bytes_counter.get(),
+                    total_bytes: self.total_bytes,
+                    packets_read: self.packet_count,
+                });
+            }
+            std::ops::ControlFlow::Continue(())
+        }
+    }
+
+    let mut visitor = OfflineVisitor {
+        on_packet,
+        on_progress,
+        bytes_counter: &bytes_counter,
+        total_bytes,
+        meta: CaptureFileMetadata::default(),
+        packet_count: 0,
+    };
+
+    let (_, stopped_early) = wifi_core::visit_capture_reader_controlled(&mut reader, &mut visitor)
+        .map_err(|err| match err {
+            wifi_core::CoreError::UnsupportedDatalink(link) => {
+                ensure_radiotap(link, path).unwrap_err()
+            }
+            wifi_core::CoreError::Io(e) => ActionableCaptureError {
+                what_happened: "Failed to read capture file.".into(),
                 why_it_happened: e.to_string(),
-                what_to_do_next: "The trace may be truncated; try another valid capture file."
+                what_to_do_next: "Select a valid .pcap or .pcapng trace.".into(),
+                can_fallback_to_offline: true,
+                requires_elevation: false,
+            },
+            wifi_core::CoreError::CaptureFormat(msg) => ActionableCaptureError {
+                what_happened: msg,
+                why_it_happened: "Capture stream failed PCAP/PCAPNG validation.".into(),
+                what_to_do_next: "Inspect the file in Wireshark or re-save it as standard PCAP."
                     .into(),
                 can_fallback_to_offline: true,
                 requires_elevation: false,
-            })?;
-            match block {
-                Block::SectionHeader(shb) => {
-                    record_shb_options(&shb, &mut meta);
-                    interfaces.clear();
-                }
-                Block::InterfaceDescription(idb) => {
-                    if interfaces.len() >= MAX_PCAPNG_INTERFACES {
-                        return Err(ActionableCaptureError {
-                            what_happened: format!(
-                                "PCAPNG exceeds maximum supported interfaces ({MAX_PCAPNG_INTERFACES})."
-                            ),
-                            why_it_happened:
-                                "Too many InterfaceDescriptionBlocks in a single PCAPNG section."
-                                    .into(),
-                            what_to_do_next:
-                                "Split the trace or export a subset before opening in RadAir."
-                                    .into(),
-                            can_fallback_to_offline: true,
-                            requires_elevation: false,
-                        });
-                    }
-                    record_idb_options(&idb, &mut meta);
-                    interfaces.push(wifi_core::PcapNgIfaceMeta::from_idb(&idb));
-                }
-                Block::EnhancedPacket(epb) => {
-                    let iface = if interfaces.is_empty() {
-                        wifi_core::PcapNgIfaceMeta {
-                            linktype: DataLink::IEEE802_11_RADIOTAP,
-                            tsresol: None,
-                            tsoffset_s: 0,
-                        }
-                    } else {
-                        *interfaces
-                            .get(epb.interface_id as usize)
-                            .ok_or_else(|| ActionableCaptureError {
-                                what_happened: format!(
-                                    "PCAPNG packet references unknown interface_id {}.",
-                                    epb.interface_id
-                                ),
-                                why_it_happened:
-                                    "EnhancedPacketBlock interface_id exceeds declared InterfaceDescriptionBlocks."
-                                        .into(),
-                                what_to_do_next:
-                                    "Re-save the capture in Wireshark or check PCAPNG section integrity."
-                                        .into(),
-                                can_fallback_to_offline: true,
-                                requires_elevation: false,
-                            })?
-                    };
-                    ensure_radiotap(iface.linktype, path)?;
-                    let raw_ticks = epb.timestamp.as_nanos().min(u128::from(u64::MAX)) as u64;
-                    let ts_us = iface.epb_ts_us(raw_ticks);
-                    if !on_packet(ts_us, bounded_packet_vec(epb.data.as_ref())) {
-                        stopped_early = true;
-                        break;
-                    }
-                    packet_count += 1;
-                    if packet_count.is_multiple_of(250) {
-                        on_progress(CaptureProgress {
-                            bytes_read: bytes_counter.get(),
-                            total_bytes,
-                            packets_read: packet_count,
-                        });
-                    }
-                }
-                Block::SimplePacket(spb) => {
-                    let link = interfaces
-                        .first()
-                        .map(|m| m.linktype)
-                        .unwrap_or(DataLink::IEEE802_11_RADIOTAP);
-                    ensure_radiotap(link, path)?;
-                    if !on_packet(0, bounded_packet_vec(spb.data.as_ref())) {
-                        stopped_early = true;
-                        break;
-                    }
-                    packet_count += 1;
-                    if packet_count.is_multiple_of(250) {
-                        on_progress(CaptureProgress {
-                            bytes_read: bytes_counter.get(),
-                            total_bytes,
-                            packets_read: packet_count,
-                        });
-                    }
-                }
-                _ => {}
-            }
-        }
-    } else {
-        let mut pcap = PcapReader::new(&mut reader).map_err(|e| ActionableCaptureError {
-            what_happened: "Invalid PCAP header.".into(),
-            why_it_happened: e.to_string(),
-            what_to_do_next: "Verify that the file is in .pcap or .pcapng format.".into(),
-            can_fallback_to_offline: true,
-            requires_elevation: false,
-        })?;
-        ensure_radiotap(pcap.header().datalink, path)?;
-        while let Some(pkt_res) = pcap.next_packet() {
-            let pkt = pkt_res.map_err(|e| ActionableCaptureError {
-                what_happened: "Error while reading PCAP packet.".into(),
-                why_it_happened: e.to_string(),
-                what_to_do_next: "The end of the trace file may be truncated.".into(),
+            },
+            other => ActionableCaptureError {
+                what_happened: "Failed to parse capture stream.".into(),
+                why_it_happened: other.to_string(),
+                what_to_do_next: "Inspect the file in Wireshark or re-save it as standard PCAP."
+                    .into(),
                 can_fallback_to_offline: true,
                 requires_elevation: false,
-            })?;
-            let ts_us = pkt.timestamp.as_micros().min((u64::MAX / 2) as u128) as u64;
-            if !on_packet(ts_us, bounded_packet_vec(pkt.data.as_ref())) {
-                stopped_early = true;
-                break;
-            }
-            packet_count += 1;
-            if packet_count.is_multiple_of(250) {
-                on_progress(CaptureProgress {
-                    bytes_read: bytes_counter.get(),
-                    total_bytes,
-                    packets_read: packet_count,
-                });
-            }
-        }
-    }
+            },
+        })?;
+
+    let packet_count = visitor.packet_count;
+    let mut meta = visitor.meta;
+    let mut on_progress = visitor.on_progress;
 
     if stopped_early {
         return Ok((packet_count, started.elapsed().as_millis() as u64, meta));
@@ -500,22 +416,45 @@ pub fn build_write_metadata(adapter_iface: Option<&str>) -> PcapNgWriteMetadata 
     }
 }
 
-/// Computes streaming SHA-256 + byte length and reads PCAPNG SHB/IDB provenance options.
+/// Computes streaming SHA-256 + byte length and reads PCAPNG SHB/IDB provenance options
+/// in a single file pass.
 pub fn read_pcapng_capture_metadata(
     path: &Path,
 ) -> Result<CaptureFileMetadata, ActionableCaptureError> {
-    let mut f = File::open(path).map_err(|e| ActionableCaptureError {
+    let f = File::open(path).map_err(|e| ActionableCaptureError {
         what_happened: format!("Failed to open capture file for digest: {}", path.display()),
         why_it_happened: e.to_string(),
         what_to_do_next: "Verify file path and read permissions.".into(),
         can_fallback_to_offline: true,
         requires_elevation: false,
     })?;
+    let bytes_counter = Cell::new(0u64);
     let mut hasher = Sha256Hasher::new();
-    let mut buf = vec![0u8; 65_536];
-    let mut file_bytes = 0u64;
+    let mut reader = CountingReader {
+        inner: BufReader::new(f),
+        bytes_read: &bytes_counter,
+        hasher: Some(&mut hasher),
+    };
+    let mut meta = CaptureFileMetadata::default();
+
+    let mut peek = [0u8; 4];
+    if reader.read_exact(&mut peek).is_ok() && peek == [0x0A, 0x0D, 0x0D, 0x0A] {
+        let chained = std::io::Cursor::new(peek).chain(&mut reader);
+        if let Ok(mut ng) = PcapNgReader::new(chained) {
+            record_shb_options(ng.section(), &mut meta);
+            while let Some(Ok(block)) = ng.next_block() {
+                match block {
+                    Block::InterfaceDescription(idb) => record_idb_options(&idb, &mut meta),
+                    Block::EnhancedPacket(_) | Block::SimplePacket(_) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut buf = [0u8; 65_536];
     loop {
-        let n = f.read(&mut buf).map_err(|e| ActionableCaptureError {
+        let n = reader.read(&mut buf).map_err(|e| ActionableCaptureError {
             what_happened: format!("Failed while hashing capture file: {}", path.display()),
             why_it_happened: e.to_string(),
             what_to_do_next: "Check storage health and retry.".into(),
@@ -525,62 +464,10 @@ pub fn read_pcapng_capture_metadata(
         if n == 0 {
             break;
         }
-        hasher.update(&buf[..n]);
-        file_bytes = file_bytes.saturating_add(n as u64);
     }
-    let file_sha256 = to_lower_hex(&hasher.finalize());
-    let mut meta = CaptureFileMetadata {
-        file_bytes,
-        file_sha256,
-        ..Default::default()
-    };
 
-    if let Ok(mut hdr_file) = File::open(path) {
-        let mut peek = [0u8; 4];
-        if hdr_file.read_exact(&mut peek).is_ok()
-            && peek == [0x0A, 0x0D, 0x0D, 0x0A]
-            && let Ok(reopened) = File::open(path)
-            && let Ok(mut ng) = PcapNgReader::new(BufReader::new(reopened))
-        {
-            for opt in &ng.section().options {
-                match opt {
-                    SectionHeaderOption::Hardware(s) if !s.is_empty() => {
-                        meta.shb_hardware = Some(s.as_ref().to_owned());
-                    }
-                    SectionHeaderOption::OS(s) if !s.is_empty() => {
-                        meta.shb_os = Some(s.as_ref().to_owned());
-                    }
-                    SectionHeaderOption::UserApplication(s) if !s.is_empty() => {
-                        meta.shb_userappl = Some(s.as_ref().to_owned());
-                    }
-                    _ => {}
-                }
-            }
-            while let Some(Ok(block)) = ng.next_block() {
-                match block {
-                    Block::InterfaceDescription(idb) => {
-                        for opt in &idb.options {
-                            match opt {
-                                InterfaceDescriptionOption::IfName(s)
-                                    if !s.is_empty() && meta.if_name.is_none() =>
-                                {
-                                    meta.if_name = Some(s.as_ref().to_owned());
-                                }
-                                InterfaceDescriptionOption::IfDescription(s)
-                                    if !s.is_empty() && meta.if_description.is_none() =>
-                                {
-                                    meta.if_description = Some(s.as_ref().to_owned());
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    Block::EnhancedPacket(_) | Block::SimplePacket(_) => break,
-                    _ => {}
-                }
-            }
-        }
-    }
+    meta.file_bytes = bytes_counter.get();
+    meta.file_sha256 = to_lower_hex(&hasher.finalize());
     Ok(meta)
 }
 
@@ -1172,13 +1059,6 @@ fn resolve_headless_adapter_pair(
     (trimmed.to_owned(), trimmed.to_owned())
 }
 
-fn system_now_us() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_micros() as u64)
-        .unwrap_or(0)
-}
-
 /// Captures live 802.11 Radiotap frames headlessly on `iface` for `duration`, saving `<out_path>`
 /// and its paired `<out_path>.dwell.csv` sidecar.
 pub fn run_headless_capture_to_file(
@@ -1284,7 +1164,7 @@ pub(crate) fn run_headless_capture_to_file_internal(
         write_err.get_or_insert(e);
     }
 
-    let end_ts = system_now_us().max(last_pkt_ts);
+    let end_ts = crate::now_us().max(last_pkt_ts);
     if end_ts > 0 {
         analyzer.finish_pending_dwell(end_ts);
     }
@@ -1301,92 +1181,6 @@ pub(crate) fn run_headless_capture_to_file_internal(
         return Err(err);
     }
     Ok((written, dwells.len()))
-}
-
-/// Captures live 802.11 Radiotap frames directly into an in-memory [`CaptureAnalyzer`]
-/// without writing temporary files to disk.
-pub fn run_headless_capture_to_analyzer(
-    iface: &str,
-    plan: crate::LiveChannelPlan,
-    duration: Duration,
-    fcs_mode: wifi_core::FcsFilterMode,
-) -> Result<CaptureAnalyzer, ActionableCaptureError> {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    crate::live::reset_signal_stop();
-    let adapters = crate::enumerate_wireless_adapters();
-    let (guid_owned, dev_owned) = resolve_headless_adapter_pair(iface, &adapters);
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let sig_guard = crate::live::install_signal_stop_watcher(&stop_flag);
-    let stop_worker = Arc::clone(&stop_flag);
-    let (tx, rx) = crossbeam_channel::bounded::<CaptureEvent>(4_096);
-
-    let worker = std::thread::spawn(move || {
-        crate::live::run_live_capture_loop_with_channel(
-            &guid_owned,
-            &dev_owned,
-            plan,
-            &stop_worker,
-            &tx,
-        );
-    });
-
-    let effective_dur = duration.max(Duration::from_millis(200));
-    let mut deadline: Option<Instant> = None;
-    let mut analyzer = CaptureAnalyzer::new(fcs_mode);
-    let mut written = 0u64;
-    let mut last_pkt_ts = 0u64;
-    let mut capture_err: Option<ActionableCaptureError> = None;
-
-    loop {
-        if crate::live::signal_stop_requested() || deadline.is_some_and(|d| Instant::now() >= d) {
-            stop_flag.store(true, Ordering::Relaxed);
-        }
-        match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(CaptureEvent::Packet { ts_us, data }) => {
-                deadline.get_or_insert_with(|| Instant::now() + effective_dur);
-                last_pkt_ts = last_pkt_ts.max(ts_us);
-                let _ = analyzer.ingest_radiotap_packet(&data, ts_us);
-                written += 1;
-            }
-            Ok(CaptureEvent::ChannelSwitch {
-                ts_us,
-                channel,
-                width_mhz,
-                ok,
-            }) => {
-                deadline.get_or_insert_with(|| Instant::now() + effective_dur);
-                analyzer.record_channel_switch(ts_us, channel, width_mhz, ok);
-            }
-            Ok(CaptureEvent::Completed { .. }) => break,
-            Ok(CaptureEvent::Error(e)) => {
-                capture_err = Some(e);
-                break;
-            }
-            Ok(CaptureEvent::Progress(_)) | Ok(CaptureEvent::FileMetadata(_)) => {}
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-        }
-    }
-
-    stop_flag.store(true, Ordering::Relaxed);
-    drop(rx);
-    let _ = worker.join();
-    if let Some(h) = sig_guard {
-        let _ = h.join();
-    }
-
-    let end_ts = system_now_us().max(last_pkt_ts);
-    if end_ts > 0 {
-        analyzer.finish_pending_dwell(end_ts);
-    }
-    if let Some(err) = capture_err
-        && written == 0
-    {
-        return Err(err);
-    }
-    Ok(analyzer)
 }
 
 /// Continuously streams live 802.11 frames across rolling sensor intervals while holding
@@ -1542,7 +1336,7 @@ pub(crate) fn run_sensor_stream_from_receiver(
             break;
         }
 
-        let end_ts = system_now_us().max(last_pkt_ts);
+        let end_ts = crate::now_us().max(last_pkt_ts);
         if end_ts > 0 {
             analyzer.finish_pending_dwell(end_ts);
         }
