@@ -929,6 +929,23 @@ pub fn execute_frames_to_writer<W: Write>(
         .as_deref()
         .map(FilterQuery::parse)
         .unwrap_or_default();
+    let unsupported: Vec<&'static str> = query
+        .predicates
+        .iter()
+        .filter_map(|p| match p {
+            FilterPredicate::MinRetryPct(_) => Some("retry>"),
+            FilterPredicate::MinAirtimePct(_) => Some("airtime>"),
+            FilterPredicate::HasWarning => Some("warn:"),
+            FilterPredicate::HasWids => Some("wids:"),
+            _ => None,
+        })
+        .collect();
+    if !unsupported.is_empty() {
+        return Err(format!(
+            "Filter predicate(s) [{}] require full-trace aggregation and are not supported in streaming `frames` mode; use `analyze --filter` or frame-level predicates (ch:, band:, bssid:, ssid:, type:, subtype:, rssi>, ie:, oui:, decrypted:true).",
+            unsupported.join(", ")
+        ));
+    }
     let pseudo = args
         .anonymize_key
         .as_deref()
@@ -1662,5 +1679,41 @@ mod tests {
         assert!(csv_with_hdr.lines().any(|l| l.starts_with('#')));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn execute_frames_rejects_aggregate_only_filter_predicates() {
+        for expr in ["wids:any", "warn:any", "retry>40", "airtime>50"] {
+            let args = FramesCliArgs {
+                input: "--sample".into(),
+                jsonl: false,
+                out_path: None,
+                filter: Some(expr.to_owned()),
+                psk: None,
+                anonymize_key: None,
+                keep_oui: false,
+                deterministic: true,
+                no_header_comments: true,
+            };
+            let mut buf = Vec::new();
+            let err = execute_frames_to_writer(&args, &mut buf)
+                .expect_err("expected aggregate filter rejection");
+            assert!(err.contains("streaming"));
+        }
+
+        let ok_args = FramesCliArgs {
+            input: "--sample".into(),
+            jsonl: false,
+            out_path: None,
+            filter: Some("type:mgmt".into()),
+            psk: None,
+            anonymize_key: None,
+            keep_oui: false,
+            deterministic: true,
+            no_header_comments: true,
+        };
+        let mut ok_buf = Vec::new();
+        let count = execute_frames_to_writer(&ok_args, &mut ok_buf).expect("frame filter succeeds");
+        assert!(count > 0);
     }
 }
