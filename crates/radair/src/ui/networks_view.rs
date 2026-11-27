@@ -10,7 +10,9 @@ use crate::state::{
 };
 use crate::theme::ThemeTokens;
 use crate::ui::help_text::MetricHelpKey;
-use crate::ui::widgets::{explain_banner, industrial_button, status_badge};
+use crate::ui::widgets::{
+    compact_copy_button, copy_text_with_notice, explain_banner, industrial_button, status_badge,
+};
 
 pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     explain_banner(ui, state.config.explain_mode, MetricHelpKey::ViewNetworks);
@@ -165,11 +167,12 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         _ => None,
     };
 
-    let clicked_bssid = egui::ScrollArea::vertical()
+    let (clicked_bssid, copy_action) = egui::ScrollArea::vertical()
         .id_salt("networks_scroll")
         .auto_shrink([false, false])
         .show_rows(ui, 44.0, rows.len(), |ui, row_range| {
             let mut clicked: Option<wifi_core::MacAddr> = None;
+            let mut copy_req: Option<(&'static str, String)> = None;
             for vis_idx in row_range {
                 let Some(row) = rows.get(vis_idx).copied() else {
                     continue;
@@ -219,22 +222,30 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                     } => {
                         if let Some(node) =
                             resolve_bssid_row(&state.snapshot.tree, ch_idx, ap_idx, bssid_idx)
-                            && draw_bssid_row(
+                        {
+                            let (row_clicked, row_copy) = draw_bssid_row(
                                 ui,
                                 node,
                                 selected_bssid == Some(node.meta.bssid),
                                 critical_bssids.contains(&node.meta.bssid),
-                            )
-                        {
-                            clicked = Some(node.meta.bssid);
+                            );
+                            if row_clicked {
+                                clicked = Some(node.meta.bssid);
+                            }
+                            if row_copy.is_some() {
+                                copy_req = row_copy;
+                            }
                         }
                     }
                 }
             }
-            clicked
+            (clicked, copy_req)
         })
         .inner;
 
+    if let Some((label, value)) = copy_action {
+        copy_text_with_notice(ui.ctx(), &mut state.status_notice, label, &value);
+    }
     if let Some(mac) = clicked_bssid {
         state.select_entity(SelectedEntity::Bssid(mac), false);
     }
@@ -268,7 +279,14 @@ fn hdr(ui: &mut Ui, state: &mut RadAirState, col: NetworkSortColumn, text: &str)
     }
 }
 
-fn draw_bssid_row(ui: &mut Ui, b: &BssidNode, is_selected: bool, has_critical_obs: bool) -> bool {
+fn draw_bssid_row(
+    ui: &mut Ui,
+    b: &BssidNode,
+    is_selected: bool,
+    has_critical_obs: bool,
+) -> (bool, Option<(&'static str, String)>) {
+    let mut copy_req: Option<(&'static str, String)> = None;
+    let bssid_str = b.meta.bssid.to_string();
     let row_rect =
         egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 44.0));
     let row_resp = ui.interact(
@@ -276,6 +294,20 @@ fn draw_bssid_row(ui: &mut Ui, b: &BssidNode, is_selected: bool, has_critical_ob
         ui.make_persistent_id(("bssid_row", b.meta.bssid)),
         Sense::click(),
     );
+    row_resp.context_menu(|ui| {
+        if ui.button("Copy BSSID").clicked() {
+            copy_req = Some(("BSSID", bssid_str.clone()));
+            ui.close_menu();
+        }
+        if ui.button("Copy SSID").clicked() {
+            copy_req = Some(("SSID", b.meta.ssid.clone()));
+            ui.close_menu();
+        }
+        if ui.button("Copy Vendor (OUI)").clicked() {
+            copy_req = Some(("Vendor (OUI)", b.meta.vendor_short.clone()));
+            ui.close_menu();
+        }
+    });
     let fill = if is_selected {
         ThemeTokens::ACCENT_PRIMARY.gamma_multiply(0.14)
     } else if row_resp.hovered() {
@@ -334,15 +366,20 @@ fn draw_bssid_row(ui: &mut Ui, b: &BssidNode, is_selected: bool, has_critical_ob
                 // 3. BSSID & Vendor
                 cols[2].vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(b.meta.bssid.to_string())
-                                .monospace()
-                                .size(11.0)
-                                .color(ThemeTokens::TEXT_SECONDARY),
-                        )
-                        .truncate(),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&bssid_str)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(ThemeTokens::TEXT_SECONDARY),
+                            )
+                            .truncate(),
+                        );
+                        if compact_copy_button(ui, "Copy BSSID to clipboard") {
+                            copy_req = Some(("BSSID", bssid_str.clone()));
+                        }
+                    });
                     ui.add(
                         egui::Label::new(
                             RichText::new(&b.meta.vendor_short)
@@ -473,7 +510,7 @@ fn draw_bssid_row(ui: &mut Ui, b: &BssidNode, is_selected: bool, has_critical_ob
             });
         });
 
-    row_resp.clicked()
+    (row_resp.clicked(), copy_req)
 }
 
 fn show_stations_and_clusters(ui: &mut Ui, state: &mut RadAirState) {

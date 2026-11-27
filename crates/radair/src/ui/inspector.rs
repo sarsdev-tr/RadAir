@@ -7,7 +7,10 @@ use wifi_core::{ByteRole, DecodedIe, MacAddr, VendorIeKey, confidence_for_channe
 use crate::state::{InspectorTab, RadAirState, SelectedEntity};
 use crate::theme::ThemeTokens;
 use crate::ui::help_text::{MetricHelpKey, help_text};
-use crate::ui::widgets::{confidence_badge, explain_banner, industrial_button, status_badge};
+use crate::ui::widgets::{
+    compact_copy_button, confidence_badge, copy_text_with_notice, explain_banner,
+    industrial_button, status_badge,
+};
 
 fn active_tree(state: &RadAirState) -> &wifi_core::NodeTree {
     if state.what_if_enabled
@@ -277,8 +280,19 @@ fn show_bssid_inspector(ui: &mut Ui, state: &mut RadAirState, bssid: MacAddr) {
 
     match state.inspector_tab {
         InspectorTab::OverviewHealth => {
-            kv_row(ui, "BSSID", &node.meta.bssid.to_string());
-            kv_row(ui, "Vendor (OUI)", &node.meta.vendor_short);
+            kv_row_copyable(ui, &mut state.status_notice, "SSID", &node.meta.ssid);
+            kv_row_copyable(
+                ui,
+                &mut state.status_notice,
+                "BSSID",
+                &node.meta.bssid.to_string(),
+            );
+            kv_row_copyable(
+                ui,
+                &mut state.status_notice,
+                "Vendor (OUI)",
+                &node.meta.vendor_short,
+            );
             if let Some(ref host) = node.meta.ap_hostname {
                 kv_row(ui, "AP Hostname", host);
             }
@@ -457,7 +471,7 @@ fn show_bssid_inspector(ui: &mut Ui, state: &mut RadAirState, bssid: MacAddr) {
             );
             ui.add_space(4.0);
             for (idx, ie) in node.meta.latest_ies.iter().enumerate() {
-                render_ie_entry(ui, bssid, ie, idx);
+                render_ie_entry(ui, &mut state.status_notice, bssid, ie, idx);
             }
 
             // Also list tracked 0xDD records for this BSSID with mutation highlights
@@ -505,7 +519,12 @@ fn show_client_inspector(
     }
 
     let Some(cl) = cl else {
-        kv_row(ui, "Station MAC", &client_mac.to_string());
+        kv_row_copyable(
+            ui,
+            &mut state.status_notice,
+            "Station MAC",
+            &client_mac.to_string(),
+        );
         ui.add_space(4.0);
         ui.add(
             egui::Label::new(
@@ -524,8 +543,13 @@ fn show_client_inspector(
 
     match state.inspector_tab {
         InspectorTab::OverviewHealth => {
-            kv_row(ui, "Station MAC", &cl.mac.to_string());
-            kv_row(ui, "Vendor", &cl.vendor_short);
+            kv_row_copyable(
+                ui,
+                &mut state.status_notice,
+                "Station MAC",
+                &cl.mac.to_string(),
+            );
+            kv_row_copyable(ui, &mut state.status_notice, "Vendor", &cl.vendor_short);
             kv_row(
                 ui,
                 "Channel Share",
@@ -559,8 +583,12 @@ fn render_station_mac_badge(ui: &mut Ui, is_randomized_mac: bool) {
     }
 }
 
-fn render_station_identity_rows(ui: &mut Ui, profile: &wifi_core::StationProfile) {
-    kv_row(ui, "OUI / Identity", &profile.vendor_short);
+fn render_station_identity_rows(
+    ui: &mut Ui,
+    status_notice: &mut Option<String>,
+    profile: &wifi_core::StationProfile,
+) {
+    kv_row_copyable(ui, status_notice, "OUI / Identity", &profile.vendor_short);
     kv_row(
         ui,
         "Probe Requests",
@@ -578,7 +606,7 @@ fn render_station_ie_details(
     peers: &[MacAddr],
 ) {
     if let Some(ref fp) = profile.ie_fingerprint {
-        kv_row(ui, "IE Fingerprint", fp);
+        kv_row_copyable(ui, &mut state.status_notice, "IE Fingerprint", fp);
     }
     if let Some(ref sig) = profile.ie_signature_summary {
         kv_row(ui, "IE Signature", sig);
@@ -587,7 +615,12 @@ fn render_station_ie_details(
 }
 
 fn show_probe_station_inspector(ui: &mut Ui, state: &mut RadAirState, client_mac: MacAddr) {
-    kv_row(ui, "Station MAC", &client_mac.to_string());
+    kv_row_copyable(
+        ui,
+        &mut state.status_notice,
+        "Station MAC",
+        &client_mac.to_string(),
+    );
     let Some(profile) = state.analyzer.station_tracker.get(&client_mac).cloned() else {
         ui.add_space(4.0);
         ui.add(
@@ -607,7 +640,7 @@ fn show_probe_station_inspector(ui: &mut Ui, state: &mut RadAirState, client_mac
                 render_station_mac_badge(ui, profile.is_randomized_mac);
             });
             ui.add_space(4.0);
-            render_station_identity_rows(ui, &profile);
+            render_station_identity_rows(ui, &mut state.status_notice, &profile);
             render_station_probed_ssids(ui, &profile);
             ui.add_space(8.0);
             show_matching_observations(ui, state, None, None, Some(client_mac));
@@ -681,7 +714,7 @@ fn show_station_forensics_block(ui: &mut Ui, state: &mut RadAirState, client_mac
         );
         render_station_mac_badge(ui, profile.is_randomized_mac);
     });
-    render_station_identity_rows(ui, &profile);
+    render_station_identity_rows(ui, &mut state.status_notice, &profile);
     render_station_ie_details(ui, state, &profile, &peers);
     render_station_probed_ssids(ui, &profile);
     render_station_associated_bssids(ui, state, &profile, false);
@@ -842,7 +875,12 @@ fn render_station_associated_bssids(
 
 fn show_vendor_ie_inspector(ui: &mut Ui, state: &mut RadAirState, key: VendorIeKey) {
     let Some(rec) = state.analyzer.vendor_tracker.get(&key).cloned() else {
-        kv_row(ui, "BSSID", &key.bssid.to_string());
+        kv_row_copyable(
+            ui,
+            &mut state.status_notice,
+            "BSSID",
+            &key.bssid.to_string(),
+        );
         ui.add_space(4.0);
         ui.add(
             egui::Label::new(
@@ -857,19 +895,19 @@ fn show_vendor_ie_inspector(ui: &mut Ui, state: &mut RadAirState, key: VendorIeK
 
     match state.inspector_tab {
         InspectorTab::OverviewHealth => {
-            kv_row(ui, "BSSID", &rec.key.bssid.to_string());
-            kv_row(
+            kv_row_copyable(
                 ui,
-                "OUI / Type",
-                &format!(
-                    "{:02X}:{:02X}:{:02X} · Type {}",
-                    rec.key.oui[0],
-                    rec.key.oui[1],
-                    rec.key.oui[2],
-                    rec.key.vendor_type_label()
-                ),
+                &mut state.status_notice,
+                "BSSID",
+                &rec.key.bssid.to_string(),
             );
-            kv_row(ui, "Vendor", &rec.vendor_name);
+            let oui_hex = format!(
+                "{:02X}:{:02X}:{:02X}",
+                rec.key.oui[0], rec.key.oui[1], rec.key.oui[2]
+            );
+            kv_row_copyable(ui, &mut state.status_notice, "OUI", &oui_hex);
+            kv_row(ui, "Vendor Type", &rec.key.vendor_type_label());
+            kv_row_copyable(ui, &mut state.status_notice, "Vendor", &rec.vendor_name);
             if let Some(ref sig) = rec.signature_name {
                 kv_row(ui, "Signature", sig);
             }
@@ -941,7 +979,13 @@ fn show_vendor_ie_inspector(ui: &mut Ui, state: &mut RadAirState, key: VendorIeK
     }
 }
 
-fn render_ie_entry(ui: &mut Ui, bssid: MacAddr, ie: &DecodedIe, idx: usize) {
+fn render_ie_entry(
+    ui: &mut Ui,
+    status_notice: &mut Option<String>,
+    bssid: MacAddr,
+    ie: &DecodedIe,
+    idx: usize,
+) {
     let summary_trunc = if ie.summary.chars().count() > 36 {
         let prefix: String = ie.summary.chars().take(35).collect();
         format!("{prefix}…")
@@ -966,10 +1010,25 @@ fn render_ie_entry(ui: &mut Ui, bssid: MacAddr, ie: &DecodedIe, idx: usize) {
                 );
                 ui.add_space(4.0);
             }
-            let hex: Vec<String> = ie.raw_payload.iter().map(|b| format!("{b:02X}")).collect();
+            let hex_str = ie
+                .raw_payload
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Hex:")
+                        .size(10.5)
+                        .color(ThemeTokens::TEXT_MUTED),
+                );
+                if compact_copy_button(ui, "Copy IE hex payload to clipboard") {
+                    copy_text_with_notice(ui.ctx(), status_notice, "IE hex", &hex_str);
+                }
+            });
             ui.add(
                 egui::Label::new(
-                    RichText::new(hex.join(" "))
+                    RichText::new(hex_str)
                         .monospace()
                         .size(11.0)
                         .color(ThemeTokens::TEXT_SECONDARY),
@@ -1168,5 +1227,27 @@ fn kv_row(ui: &mut Ui, key: &str, val: &str) {
             )
             .wrap(),
         );
+    });
+}
+
+fn kv_row_copyable(ui: &mut Ui, status_notice: &mut Option<String>, key: &str, val: &str) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(format!("{key}:"))
+                .size(11.5)
+                .color(ThemeTokens::TEXT_SECONDARY),
+        );
+        ui.add(
+            egui::Label::new(
+                RichText::new(val)
+                    .monospace()
+                    .size(12.0)
+                    .color(ThemeTokens::TEXT_PRIMARY),
+            )
+            .wrap(),
+        );
+        if compact_copy_button(ui, &format!("Copy {key} to clipboard")) {
+            copy_text_with_notice(ui.ctx(), status_notice, key, val);
+        }
     });
 }

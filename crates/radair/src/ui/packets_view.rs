@@ -7,7 +7,9 @@ use wifi_core::{FrameKind, FrameSubtype, ParsedFrame, parse_80211_frame};
 use crate::state::{RadAirState, SelectedEntity};
 use crate::theme::ThemeTokens;
 use crate::ui::help_text::MetricHelpKey;
-use crate::ui::widgets::{explain_banner, industrial_button, status_badge};
+use crate::ui::widgets::{
+    compact_copy_button, copy_text_with_notice, explain_banner, industrial_button, status_badge,
+};
 
 pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     explain_banner(ui, state.config.explain_mode, MetricHelpKey::ViewPackets);
@@ -352,12 +354,66 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
                     );
 
                     if let Some(bssid) = f.bssid {
+                        let bssid_str = bssid.to_string();
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if industrial_button(ui, "Inspect BSSID", false).clicked() {
                                 state.select_entity(SelectedEntity::Bssid(bssid), true);
                             }
+                            if industrial_button(ui, "Copy BSSID", false)
+                                .on_hover_text("Copy frame BSSID to clipboard")
+                                .clicked()
+                            {
+                                copy_text_with_notice(
+                                    ui.ctx(),
+                                    &mut state.status_notice,
+                                    "BSSID",
+                                    &bssid_str,
+                                );
+                            }
+                            if industrial_button(ui, "Copy Hex", false)
+                                .on_hover_text("Copy raw frame hex dump to clipboard")
+                                .clicked()
+                            {
+                                let hex_dump = format_hex_bytes(&data);
+                                copy_text_with_notice(
+                                    ui.ctx(),
+                                    &mut state.status_notice,
+                                    "frame hex",
+                                    &hex_dump,
+                                );
+                            }
+                        });
+                    } else {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if industrial_button(ui, "Copy Hex", false)
+                                .on_hover_text("Copy raw frame hex dump to clipboard")
+                                .clicked()
+                            {
+                                let hex_dump = format_hex_bytes(&data);
+                                copy_text_with_notice(
+                                    ui.ctx(),
+                                    &mut state.status_notice,
+                                    "frame hex",
+                                    &hex_dump,
+                                );
+                            }
                         });
                     }
+                } else {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if industrial_button(ui, "Copy Hex", false)
+                            .on_hover_text("Copy raw frame hex dump to clipboard")
+                            .clicked()
+                        {
+                            let hex_dump = format_hex_bytes(&data);
+                            copy_text_with_notice(
+                                ui.ctx(),
+                                &mut state.status_notice,
+                                "frame hex",
+                                &hex_dump,
+                            );
+                        }
+                    });
                 }
             });
 
@@ -421,6 +477,15 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
                             .size(11.5)
                             .color(ThemeTokens::TEXT_PRIMARY),
                     );
+                    if compact_copy_button(ui, "Copy decrypted plaintext hex to clipboard") {
+                        let pt_hex = format_hex_bytes(pt_bytes);
+                        copy_text_with_notice(
+                            ui.ctx(),
+                            &mut state.status_notice,
+                            "decrypted hex",
+                            &pt_hex,
+                        );
+                    }
                 });
                 let preview_len = pt_bytes.len().min(96);
                 let hex_preview: Vec<String> = pt_bytes[..preview_len]
@@ -596,4 +661,12 @@ fn byte_region(
             "4-byte FCS (CRC-32)",
         )
     }
+}
+
+fn format_hex_bytes(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }

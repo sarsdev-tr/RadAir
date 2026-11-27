@@ -7,7 +7,9 @@ use wifi_core::VendorIeTimelineRecord;
 use crate::state::{RadAirState, SelectedEntity};
 use crate::theme::ThemeTokens;
 use crate::ui::help_text::{MetricHelpKey, help_text};
-use crate::ui::widgets::{explain_banner, industrial_button, status_badge};
+use crate::ui::widgets::{
+    compact_copy_button, copy_text_with_notice, explain_banner, industrial_button, status_badge,
+};
 
 pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     explain_banner(ui, state.config.explain_mode, MetricHelpKey::ViewVendorIe);
@@ -109,6 +111,8 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             });
         });
 
+    let mut selected_vendor_click: Option<wifi_core::VendorIeKey> = None;
+    let mut copy_action: Option<(&'static str, String)> = None;
     egui::ScrollArea::vertical()
         .id_salt("vendor_ie_scroll")
         .auto_shrink([false, false])
@@ -120,6 +124,11 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                 let Some(rec) = state.analyzer.vendor_tracker.get(&key) else {
                     continue;
                 };
+                let bssid_str = rec.key.bssid.to_string();
+                let oui_hex = format!(
+                    "{:02X}:{:02X}:{:02X}",
+                    rec.key.oui[0], rec.key.oui[1], rec.key.oui[2]
+                );
                 let is_selected = matches!(state.selected, SelectedEntity::VendorIe(k) if k == key);
                 let fill = if is_selected {
                     ThemeTokens::ACCENT_PRIMARY.gamma_multiply(0.14)
@@ -157,23 +166,46 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                                 .get(&rec.key.bssid)
                                 .map(|m| m.ssid.as_str())
                                 .unwrap_or("—");
-                            cols[1].label(
-                                RichText::new(format!("{}\n{ssid}", rec.key.bssid))
-                                    .monospace()
-                                    .size(11.5)
-                                    .color(ThemeTokens::TEXT_PRIMARY),
-                            );
+                            cols[1].vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&bssid_str)
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(ThemeTokens::TEXT_PRIMARY),
+                                    );
+                                    if compact_copy_button(ui, "Copy BSSID to clipboard") {
+                                        copy_action = Some(("BSSID", bssid_str.clone()));
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(ssid)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(ThemeTokens::TEXT_SECONDARY),
+                                );
+                            });
 
                             // 3. OUI & Vendor
-                            cols[2].label(
-                                RichText::new(format!(
-                                    "{:02X}:{:02X}:{:02X}\n{}",
-                                    rec.key.oui[0], rec.key.oui[1], rec.key.oui[2], rec.vendor_name
-                                ))
-                                .monospace()
-                                .size(11.5)
-                                .color(ThemeTokens::TEXT_PRIMARY),
-                            );
+                            cols[2].vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&oui_hex)
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(ThemeTokens::TEXT_PRIMARY),
+                                    );
+                                    if compact_copy_button(ui, "Copy OUI prefix to clipboard") {
+                                        copy_action = Some(("OUI", oui_hex.clone()));
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(&rec.vendor_name)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(ThemeTokens::TEXT_SECONDARY),
+                                );
+                            });
 
                             // 4. Signature & Type
                             cols[3].label(
@@ -234,11 +266,34 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                             );
                         });
                     })
-                    .response;
+                    .response
+                    .interact(Sense::click());
 
-                if resp.interact(Sense::click()).clicked() {
-                    state.select_entity(SelectedEntity::VendorIe(key), true);
+                let vendor_name_copy = rec.vendor_name.clone();
+                resp.context_menu(|ui| {
+                    if ui.button("Copy BSSID").clicked() {
+                        copy_action = Some(("BSSID", bssid_str.clone()));
+                        ui.close_menu();
+                    }
+                    if ui.button("Copy OUI").clicked() {
+                        copy_action = Some(("OUI", oui_hex.clone()));
+                        ui.close_menu();
+                    }
+                    if ui.button("Copy Vendor Name").clicked() {
+                        copy_action = Some(("Vendor", vendor_name_copy.clone()));
+                        ui.close_menu();
+                    }
+                });
+
+                if resp.clicked() {
+                    selected_vendor_click = Some(key);
                 }
             }
         });
+    if let Some((label, value)) = copy_action {
+        copy_text_with_notice(ui.ctx(), &mut state.status_notice, label, &value);
+    }
+    if let Some(key) = selected_vendor_click {
+        state.select_entity(SelectedEntity::VendorIe(key), true);
+    }
 }
