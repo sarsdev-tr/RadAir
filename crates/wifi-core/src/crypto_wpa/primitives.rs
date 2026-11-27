@@ -541,26 +541,38 @@ fn ccmp_aad_and_nonce(mpdu: &[u8], iv: &[u8]) -> Option<(Vec<u8>, [u8; 13], usiz
     }
     let hdr_len = crate::ieee80211::mac_header_len(mpdu)?;
     let fc = u16::from_le_bytes([mpdu[0], mpdu[1]]);
-    if ((fc >> 2) & 0x03) != 2 || mpdu.len() < hdr_len {
+    let frame_type = (fc >> 2) & 0x03;
+    if (frame_type != 0 && frame_type != 2) || mpdu.len() < hdr_len {
         return None;
     }
     let to_ds = (fc & 0x0100) != 0;
     let from_ds = (fc & 0x0200) != 0;
-    let is_qos = ((fc >> 4) & 0x08) != 0;
+    let is_qos = frame_type == 2 && ((fc >> 4) & 0x08) != 0;
     let qos_off = 24 + if to_ds && from_ds { 6 } else { 0 };
 
-    // IEEE 802.11i CCMP AAD rules: mask subtype/retry/pwrmgt/moredata (and Order/+HTC on QoS); force Protected=1.
-    let fc1_mask = if is_qos { 0x47 } else { 0xC7 };
     let mut aad = Vec::with_capacity(30);
-    aad.push(mpdu[0] & 0x8F);
-    aad.push((mpdu[1] & fc1_mask) | 0x40);
-    aad.extend_from_slice(&mpdu[4..22]); // Addr1..Addr3
-    aad.push(mpdu[22] & 0x0F); // FragNum preserved, SeqNum zeroed
-    aad.push(0x00);
-    if to_ds && from_ds {
-        aad.extend_from_slice(&mpdu[24..30]); // Addr4
+    if frame_type == 0 {
+        // IEEE 802.11w §12.5.3.3.3: Management AAD preserves Subtype in FC0 and masks Retry/PwrMgt/MoreData in FC1.
+        aad.push(mpdu[0]);
+        aad.push((mpdu[1] & 0xC7) | 0x40);
+        aad.extend_from_slice(&mpdu[4..22]); // Addr1..Addr3
+        aad.push(mpdu[22] & 0x0F); // FragNum preserved, SeqNum zeroed
+        aad.push(0x00);
+    } else {
+        // IEEE 802.11i CCMP Data AAD rules: mask subtype/retry/pwrmgt/moredata (and Order/+HTC on QoS); force Protected=1.
+        let fc1_mask = if is_qos { 0x47 } else { 0xC7 };
+        aad.push(mpdu[0] & 0x8F);
+        aad.push((mpdu[1] & fc1_mask) | 0x40);
+        aad.extend_from_slice(&mpdu[4..22]); // Addr1..Addr3
+        aad.push(mpdu[22] & 0x0F); // FragNum preserved, SeqNum zeroed
+        aad.push(0x00);
+        if to_ds && from_ds {
+            aad.extend_from_slice(&mpdu[24..30]); // Addr4
+        }
     }
-    let priority = if is_qos {
+    let nonce_flags = if frame_type == 0 {
+        0x10 // Management bit 4 per IEEE 802.11-2020 §12.5.3.3.4
+    } else if is_qos {
         let tid = mpdu[qos_off] & 0x0F;
         aad.push(tid);
         aad.push(0x00);
@@ -571,7 +583,7 @@ fn ccmp_aad_and_nonce(mpdu: &[u8], iv: &[u8]) -> Option<(Vec<u8>, [u8; 13], usiz
 
     // PN5..PN0 per IEEE 802.11 Table 12-5
     let mut nonce = [0u8; 13];
-    nonce[0] = priority;
+    nonce[0] = nonce_flags;
     nonce[1..7].copy_from_slice(&mpdu[10..16]); // Addr2
     nonce[7] = iv[7];
     nonce[8] = iv[6];
@@ -583,14 +595,21 @@ fn ccmp_aad_and_nonce(mpdu: &[u8], iv: &[u8]) -> Option<(Vec<u8>, [u8; 13], usiz
     Some((aad, nonce, hdr_len))
 }
 
-fn ccmp_cbc_mac_with_rk(rk: &[[u8; 16]; 11], nonce: &[u8; 13], aad: &[u8], pt: &[u8]) -> [u8; 8] {
+fn ccmp_cbc_mac(
+    exp: &AesExpandedKey,
+    nonce: &[u8; 13],
+    aad: &[u8],
+    pt: &[u8],
+    mic_len: usize,
+) -> [u8; 16] {
     let mut b0 = [0u8; 16];
-    b0[0] = 0x59; // Adata=1 (0x40) | ((M-2)/2 << 3 = 0x18) | (L-1 = 0x01)
+    // Adata=1 (0x40) | ((M-2)/2 << 3) | (L-1 = 1) => 0x59 for 8B MIC, 0x79 for 16B MIC
+    b0[0] = if mic_len == 16 { 0x79 } else { 0x59 };
     b0[1..14].copy_from_slice(nonce);
     let pt_len = pt.len() as u16;
     b0[14] = (pt_len >> 8) as u8;
     b0[15] = pt_len as u8;
-    let mut x = aes_encrypt_with_rk(rk, &b0);
+    let mut x = exp.encrypt_block(&b0);
 
     // Encode 2-byte big-endian AAD length + AAD + zero padding to 16B boundary.
     let aad_len = aad.len() as u16;
@@ -611,15 +630,12 @@ fn ccmp_cbc_mac_with_rk(rk: &[[u8; 16]; 11], nonce: &[u8; 13], aad: &[u8], pt: &
         for (idx, (&xi, &bi)) in x.iter().zip(blk.iter()).enumerate() {
             inp[idx] = xi ^ bi;
         }
-        x = aes_encrypt_with_rk(rk, &inp);
+        x = exp.encrypt_block(&inp);
     }
-
-    let mut mic = [0u8; 8];
-    mic.copy_from_slice(&x[..8]);
-    mic
+    x
 }
 
-fn ccmp_ctr_crypt_with_rk(rk: &[[u8; 16]; 11], nonce: &[u8; 13], buf: &mut [u8]) {
+fn ccmp_ctr_crypt(exp: &AesExpandedKey, nonce: &[u8; 13], buf: &mut [u8]) {
     let mut a = [0u8; 16];
     a[0] = 0x01; // L-1 = 1
     a[1..14].copy_from_slice(nonce);
@@ -628,16 +644,15 @@ fn ccmp_ctr_crypt_with_rk(rk: &[[u8; 16]; 11], nonce: &[u8; 13], buf: &mut [u8])
         let ctr = (blk_idx + 1) as u16;
         a[14] = (ctr >> 8) as u8;
         a[15] = ctr as u8;
-        let keystream = aes_encrypt_with_rk(rk, &a);
+        let keystream = exp.encrypt_block(&a);
         for (b, ks) in chunk.iter_mut().zip(keystream.iter()) {
             *b ^= *ks;
         }
     }
 }
 
-/// Decrypts an IEEE 802.11i CCMP-protected Data MPDU (without FCS) and verifies its 8-byte MIC.
-pub fn decrypt_ccmp_mpdu(mpdu: &[u8], tk: &[u8; 16]) -> Option<Vec<u8>> {
-    if mpdu.len() < 32 {
+fn decrypt_ccmp_inner(mpdu: &[u8], exp: &AesExpandedKey, mic_len: usize) -> Option<Vec<u8>> {
+    if mpdu.len() < 24 + 8 + mic_len {
         return None;
     }
     let fc = u16::from_le_bytes([mpdu[0], mpdu[1]]);
@@ -646,8 +661,8 @@ pub fn decrypt_ccmp_mpdu(mpdu: &[u8], tk: &[u8; 16]) -> Option<Vec<u8>> {
     }
 
     let (aad, nonce, hdr_len) = ccmp_aad_and_nonce(mpdu, mpdu.get(mpdu_hdr_probe(mpdu)?)?)?;
-    // Ensure CCMP ExtIV bit (bit 5 of IV[3]) is set and at least 8B IV + 8B MIC exist.
-    if mpdu.len() < hdr_len + 16 {
+    // Ensure CCMP ExtIV bit (bit 5 of IV[3]) is set and at least 8B IV + mic_len exist.
+    if mpdu.len() < hdr_len + 8 + mic_len {
         return None;
     }
     let iv = &mpdu[hdr_len..hdr_len + 8];
@@ -656,32 +671,69 @@ pub fn decrypt_ccmp_mpdu(mpdu: &[u8], tk: &[u8; 16]) -> Option<Vec<u8>> {
     }
 
     let enc_and_mic = &mpdu[hdr_len + 8..];
-    if enc_and_mic.len() < 8 {
+    if enc_and_mic.len() < mic_len {
         return None;
     }
-    let payload_len = enc_and_mic.len() - 8;
+    let payload_len = enc_and_mic.len() - mic_len;
     if payload_len > 65_535 {
         return None;
     }
-    let rk = ZeroizeRk(aes128_key_schedule(tk));
     let mut pt = enc_and_mic[..payload_len].to_vec();
-    ccmp_ctr_crypt_with_rk(&rk.0, &nonce, &mut pt);
+    ccmp_ctr_crypt(exp, &nonce, &mut pt);
 
     let mut a0 = [0u8; 16];
     a0[0] = 0x01;
     a0[1..14].copy_from_slice(&nonce);
-    let s0 = aes_encrypt_with_rk(&rk.0, &a0);
-    let mut rx_mic = [0u8; 8];
-    for (i, (&ct_m, &s0_i)) in enc_and_mic[payload_len..].iter().zip(s0.iter()).enumerate() {
-        rx_mic[i] = ct_m ^ s0_i;
+    let s0 = exp.encrypt_block(&a0);
+    let expected_mic = ccmp_cbc_mac(exp, &nonce, &aad, &pt, mic_len);
+    for (i, (&ct_m, &s0_i)) in enc_and_mic[payload_len..]
+        .iter()
+        .zip(s0[..mic_len].iter())
+        .enumerate()
+    {
+        if (ct_m ^ s0_i) != expected_mic[i] {
+            return None;
+        }
     }
+    Some(pt)
+}
 
-    let expected_mic = ccmp_cbc_mac_with_rk(&rk.0, &nonce, &aad, &pt);
-    if rx_mic == expected_mic {
-        Some(pt)
-    } else {
-        None
+/// Decrypts an IEEE 802.11i CCMP-128 protected Data or 802.11w Management MPDU (without FCS).
+pub fn decrypt_ccmp_mpdu(mpdu: &[u8], tk: &[u8; 16]) -> Option<Vec<u8>> {
+    let exp = AesExpandedKey::from_key(tk)?;
+    decrypt_ccmp_inner(mpdu, &exp, 8)
+}
+
+/// Decrypts an IEEE 802.11 CCMP-256 protected Data or 802.11w Management MPDU (without FCS).
+pub fn decrypt_ccmp256_mpdu(mpdu: &[u8], tk: &[u8; 32]) -> Option<Vec<u8>> {
+    let exp = AesExpandedKey::from_key(tk)?;
+    decrypt_ccmp_inner(mpdu, &exp, 16)
+}
+
+/// Verifies an IEEE 802.11w BIP-CMAC-128 MMIE integrity tag on a broadcast/multicast Management MPDU (without FCS).
+pub fn verify_bip_cmac128_mmie(mpdu: &[u8], igtk: &[u8; 16]) -> bool {
+    if mpdu.len() < 24 + 18 {
+        return false;
     }
+    let fc = u16::from_le_bytes([mpdu[0], mpdu[1]]);
+    // BIP covers unprotected Management frames (type 0, Protected=0) carrying a trailing 18B MMIE (0x4C).
+    if ((fc >> 2) & 0x03) != 0 || (fc & 0x4000) != 0 {
+        return false;
+    }
+    let Some(hdr_len) = crate::ieee80211::mac_header_len(mpdu) else {
+        return false;
+    };
+    let mmie_start = mpdu.len() - 18;
+    if mmie_start < hdr_len || mpdu[mmie_start] != 0x4C || mpdu[mmie_start + 1] != 16 {
+        return false;
+    }
+    let mut bip_msg = Vec::with_capacity(20 + (mpdu.len() - hdr_len));
+    bip_msg.push(mpdu[0]);
+    bip_msg.push(mpdu[1] & 0xC7);
+    bip_msg.extend_from_slice(&mpdu[4..22]); // Addr1..Addr3
+    bip_msg.extend_from_slice(&mpdu[hdr_len..mpdu.len() - 8]);
+    bip_msg.extend_from_slice(&[0u8; 8]);
+    aes128_cmac(igtk, &bip_msg)[..8] == mpdu[mpdu.len() - 8..]
 }
 
 const SHA256_K: [u32; 64] = [
@@ -1183,17 +1235,17 @@ pub(super) fn mpdu_hdr_probe(mpdu: &[u8]) -> Option<std::ops::Range<usize>> {
     Some(hdr_len..hdr_len + 8)
 }
 
-/// Encrypts a plaintext payload into an IEEE 802.11i CCMP Data MPDU (header + 8B CCMP IV + ciphertext + 8B MIC).
-pub fn encrypt_ccmp_mpdu(
+fn encrypt_ccmp_inner(
     mac_header: &[u8],
     iv: [u8; 8],
     plaintext: &[u8],
-    tk: &[u8; 16],
+    exp: &AesExpandedKey,
+    mic_len: usize,
 ) -> Option<Vec<u8>> {
     if plaintext.len() > 65_535 {
         return None;
     }
-    let mut synthetic = Vec::with_capacity(mac_header.len() + 8 + plaintext.len() + 8);
+    let mut synthetic = Vec::with_capacity(mac_header.len() + 8 + plaintext.len() + mic_len);
     synthetic.extend_from_slice(mac_header);
     if synthetic.len() < 24 {
         return None;
@@ -1203,22 +1255,44 @@ pub fn encrypt_ccmp_mpdu(
     ccmp_iv[3] |= 0x20; // Set ExtIV
     let (aad, nonce, _) = ccmp_aad_and_nonce(&synthetic, &ccmp_iv)?;
 
-    let rk = ZeroizeRk(aes128_key_schedule(tk));
-    let mic = ccmp_cbc_mac_with_rk(&rk.0, &nonce, &aad, plaintext);
+    let mic = ccmp_cbc_mac(exp, &nonce, &aad, plaintext, mic_len);
     let mut ct = plaintext.to_vec();
-    ccmp_ctr_crypt_with_rk(&rk.0, &nonce, &mut ct);
+    ccmp_ctr_crypt(exp, &nonce, &mut ct);
 
     let mut a0 = [0u8; 16];
     a0[0] = 0x01;
     a0[1..14].copy_from_slice(&nonce);
-    let s0 = aes_encrypt_with_rk(&rk.0, &a0);
+    let s0 = exp.encrypt_block(&a0);
 
     synthetic.extend_from_slice(&ccmp_iv);
     synthetic.extend_from_slice(&ct);
-    for i in 0..8 {
+    for i in 0..mic_len {
         synthetic.push(mic[i] ^ s0[i]);
     }
     Some(synthetic)
+}
+
+/// Encrypts a plaintext payload into an IEEE 802.11i CCMP-128 Data or Management MPDU.
+pub fn encrypt_ccmp_mpdu(
+    mac_header: &[u8],
+    iv: [u8; 8],
+    plaintext: &[u8],
+    tk: &[u8; 16],
+) -> Option<Vec<u8>> {
+    let exp = AesExpandedKey::from_key(tk)?;
+    encrypt_ccmp_inner(mac_header, iv, plaintext, &exp, 8)
+}
+
+/// Encrypts a plaintext payload into an IEEE 802.11 CCMP-256 Data or Management MPDU.
+#[cfg(test)]
+pub fn encrypt_ccmp256_mpdu(
+    mac_header: &[u8],
+    iv: [u8; 8],
+    plaintext: &[u8],
+    tk: &[u8; 32],
+) -> Option<Vec<u8>> {
+    let exp = AesExpandedKey::from_key(tk)?;
+    encrypt_ccmp_inner(mac_header, iv, plaintext, &exp, 16)
 }
 
 /// Summarizes decrypted LLC/SNAP payload protocols (IPv4/TCP/UDP/ICMP, IPv6, ARP, EAPOL).

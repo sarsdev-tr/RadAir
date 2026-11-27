@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use super::primitives::{
-    aes_key_unwrap, aes128_cmac, decrypt_ccmp_mpdu, decrypt_gcmp_mpdu, derive_ptk,
-    derive_ptk_sha256, derive_ptk_sha256_512, hmac_sha1, hmac_sha256, mpdu_hdr_probe,
+    aes_key_unwrap, aes128_cmac, decrypt_ccmp_mpdu, decrypt_ccmp256_mpdu, decrypt_gcmp_mpdu,
+    derive_ptk, derive_ptk_sha256, derive_ptk_sha256_512, hmac_sha1, hmac_sha256, mpdu_hdr_probe,
     parse_hex_bytes, pbkdf2_hmac_sha1, summarize_llc_payload, zeroize_slice,
 };
 use super::{MAX_ACTIVE_EAPOL_TKS, MAX_PENDING_EAPOL_HANDSHAKES};
@@ -56,7 +56,7 @@ impl std::fmt::Debug for SessionPtKeys {
     }
 }
 
-/// Active temporal key supporting CCMP-128 / GCMP-128 (`16B`) or GCMP-256 (`32B`).
+/// Active temporal key supporting CCMP-128 / GCMP-128 (`16B`) or GCMP-256 / CCMP-256 (`32B`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SessionTk {
     Key128([u8; 16]),
@@ -82,7 +82,9 @@ impl SessionTk {
             Self::Key128(k) => decrypt_ccmp_mpdu(mpdu, k)
                 .map(|pt| (pt, "CCMP-128"))
                 .or_else(|| decrypt_gcmp_mpdu(mpdu, k).map(|pt| (pt, "GCMP-128"))),
-            Self::Key256(k) => decrypt_gcmp_mpdu(mpdu, k).map(|pt| (pt, "GCMP-256")),
+            Self::Key256(k) => decrypt_gcmp_mpdu(mpdu, k)
+                .map(|pt| (pt, "GCMP-256"))
+                .or_else(|| decrypt_ccmp256_mpdu(mpdu, k).map(|pt| (pt, "CCMP-256"))),
         }
     }
 
@@ -94,7 +96,14 @@ impl SessionTk {
     }
 }
 
-fn parse_gtk_with_id_from_key_data(unwrapped: &[u8], allow_256: bool) -> Option<(u8, SessionTk)> {
+#[derive(Default)]
+pub(super) struct KeyDataKdes {
+    pub(super) gtk: Option<(u8, SessionTk)>,
+    pub(super) igtk: Option<(u16, SessionTk)>,
+}
+
+pub(super) fn parse_kdes_from_key_data(unwrapped: &[u8], allow_256: bool) -> KeyDataKdes {
+    let mut out = KeyDataKdes::default();
     let mut pos = 0usize;
     while pos + 2 <= unwrapped.len() {
         let tag = unwrapped[pos];
@@ -111,31 +120,49 @@ fn parse_gtk_with_id_from_key_data(unwrapped: &[u8], allow_256: bool) -> Option<
             break;
         }
         let body = &unwrapped[body_start..body_end];
-        // IEEE 802.11-2020 §12.7.2 Table 12-6: GTK KDE = OUI 00:0F:AC, Data Type 0x01, [KeyID/Tx, Reserved, GTK...]
-        if tag == 0xDD && body.len() >= 22 && body[0..4] == [0x00, 0x0F, 0xAC, 0x01] {
-            let key_id = body[4] & 0x03;
-            let gtk_bytes = &body[6..];
-            if gtk_bytes.len() >= 32 {
-                if !allow_256 {
-                    // Reject 32-byte TKIP group keys under 16-byte CCMP/GCMP-128 pairwise sessions.
-                    return None;
+        if tag == 0xDD && body.len() >= 4 && body[0..3] == [0x00, 0x0F, 0xAC] {
+            match body[3] {
+                // GTK KDE: [KeyID/Tx, Reserved, GTK(16 or 32B)]
+                0x01 if out.gtk.is_none() && body.len() >= 22 => {
+                    let key_id = body[4] & 0x03;
+                    let gtk_bytes = &body[6..];
+                    if gtk_bytes.len() >= 32 {
+                        if allow_256 && let Ok(tk) = gtk_bytes[..32].try_into() {
+                            out.gtk = Some((key_id, SessionTk::Key256(tk)));
+                        }
+                    } else if gtk_bytes.len() >= 16
+                        && let Ok(tk) = gtk_bytes[..16].try_into()
+                    {
+                        out.gtk = Some((key_id, SessionTk::Key128(tk)));
+                    }
                 }
-                let tk: [u8; 32] = gtk_bytes[..32].try_into().ok()?;
-                return Some((key_id, SessionTk::Key256(tk)));
-            }
-            if gtk_bytes.len() >= 16 {
-                let tk: [u8; 16] = gtk_bytes[..16].try_into().ok()?;
-                return Some((key_id, SessionTk::Key128(tk)));
+                // IGTK (0x09) or BIGTK (0x0E): [KeyID(2B LE), IPN(6B), Key(16 or 32B)]
+                0x09 | 0x0E if out.igtk.is_none() && body.len() >= 28 => {
+                    let key_id = u16::from_le_bytes([body[4], body[5]]);
+                    let key_bytes = &body[12..];
+                    if key_bytes.len() >= 32 {
+                        if allow_256 && let Ok(tk) = key_bytes[..32].try_into() {
+                            out.igtk = Some((key_id, SessionTk::Key256(tk)));
+                        }
+                    } else if key_bytes.len() >= 16
+                        && let Ok(tk) = key_bytes[..16].try_into()
+                    {
+                        out.igtk = Some((key_id, SessionTk::Key128(tk)));
+                    }
+                }
+                _ => {}
             }
         }
         pos = body_end;
     }
-    None
+    out
 }
 
 #[cfg(test)]
 pub(super) fn parse_gtk_from_key_data(unwrapped: &[u8], allow_256: bool) -> Option<SessionTk> {
-    parse_gtk_with_id_from_key_data(unwrapped, allow_256).map(|(_, gtk)| gtk)
+    parse_kdes_from_key_data(unwrapped, allow_256)
+        .gtk
+        .map(|(_, gtk)| gtk)
 }
 
 struct EapolM2Context<'a> {
@@ -304,6 +331,8 @@ pub struct Wpa2Decryptor {
     ptk_key_order: VecDeque<(MacAddr, MacAddr)>,
     active_gtks: BTreeMap<(MacAddr, u8), SessionTk>,
     gtk_order: VecDeque<(MacAddr, u8)>,
+    active_igtks: BTreeMap<(MacAddr, u16), SessionTk>,
+    igtk_order: VecDeque<(MacAddr, u16)>,
     pub handshakes_captured: u64,
 }
 
@@ -370,6 +399,9 @@ impl Wpa2Decryptor {
         });
         clear_bounded_map(&mut self.active_gtks, &mut self.gtk_order, |gtk| {
             gtk.zeroize();
+        });
+        clear_bounded_map(&mut self.active_igtks, &mut self.igtk_order, |igtk| {
+            igtk.zeroize();
         });
         self.handshakes_captured = 0;
     }
@@ -441,6 +473,17 @@ impl Wpa2Decryptor {
         );
     }
 
+    fn insert_active_igtk(&mut self, bssid: MacAddr, key_id: u16, igtk: SessionTk) {
+        insert_bounded_fifo(
+            &mut self.active_igtks,
+            &mut self.igtk_order,
+            MAX_ACTIVE_EAPOL_TKS,
+            (bssid, key_id),
+            igtk,
+            |old| old.zeroize(),
+        );
+    }
+
     /// Replaces the keyring with a single WPA2-PSK `SSID:passphrase` entry.
     pub fn set_passphrase(&mut self, ssid: &str, passphrase: &str) {
         self.clear_keys();
@@ -495,6 +538,10 @@ impl Wpa2Decryptor {
 
     pub fn active_gtk_count(&self) -> usize {
         self.active_gtks.len()
+    }
+
+    pub fn active_igtk_count(&self) -> usize {
+        self.active_igtks.len()
     }
 
     pub fn configured_summary(&self) -> Option<String> {
@@ -661,10 +708,12 @@ impl Wpa2Decryptor {
                     && let Some(mut unwrapped) =
                         aes_key_unwrap(&pt_keys.kek, &eapol[99..99 + key_data_len])
                 {
-                    if let Some((key_id, gtk)) =
-                        parse_gtk_with_id_from_key_data(&unwrapped, allow_256_gtk)
-                    {
+                    let kdes = parse_kdes_from_key_data(&unwrapped, allow_256_gtk);
+                    if let Some((key_id, gtk)) = kdes.gtk {
                         self.insert_active_gtk(ap_mac, key_id, gtk);
+                    }
+                    if let Some((key_id, igtk)) = kdes.igtk {
+                        self.insert_active_igtk(ap_mac, key_id, igtk);
                     }
                     zeroize_slice(&mut unwrapped);
                 }
@@ -728,9 +777,21 @@ impl Wpa2Decryptor {
         let frame =
             crate::ieee80211::parse_80211_frame_with_radiotap(raw_radiotap_frame, rt, 0, None)
                 .ok()?;
-        if !frame.protected || frame.kind != crate::model::FrameKind::Data {
+        if !frame.protected
+            || !matches!(
+                frame.kind,
+                crate::model::FrameKind::Data | crate::model::FrameKind::Management
+            )
+        {
             return None;
         }
+        let format_summary = |pt: &[u8]| -> String {
+            if frame.kind == crate::model::FrameKind::Management {
+                format!("Protected {} ({}B)", frame.subtype.label(), pt.len())
+            } else {
+                summarize_llc_payload(pt)
+            }
+        };
 
         let is_group_frame = frame
             .receiver
@@ -738,19 +799,22 @@ impl Wpa2Decryptor {
         let mpdu_key_id = mpdu_hdr_probe(mpdu)
             .and_then(|r| mpdu.get(r.start + 3))
             .map(|b| (b >> 6) & 0x03);
-        if is_group_frame && let Some(bss) = frame.bssid {
+        if is_group_frame
+            && frame.kind == crate::model::FrameKind::Data
+            && let Some(bss) = frame.bssid
+        {
             if let Some(kid) = mpdu_key_id
                 && let Some(gtk) = self.active_gtks.get(&(bss, kid))
                 && let Some((pt, cipher)) = gtk.try_decrypt_mpdu_with_cipher(mpdu)
             {
-                let summary = summarize_llc_payload(&pt);
+                let summary = format_summary(&pt);
                 return Some((pt, summary, cipher));
             }
             for ((b, _kid), gtk) in &self.active_gtks {
                 if *b == bss
                     && let Some((pt, cipher)) = gtk.try_decrypt_mpdu_with_cipher(mpdu)
                 {
-                    let summary = summarize_llc_payload(&pt);
+                    let summary = format_summary(&pt);
                     return Some((pt, summary, cipher));
                 }
             }
@@ -760,7 +824,7 @@ impl Wpa2Decryptor {
             && let Some(tk) = self.active_tks.get(&(bss, sta))
             && let Some((pt, cipher)) = tk.try_decrypt_mpdu_with_cipher(mpdu)
         {
-            let summary = summarize_llc_payload(&pt);
+            let summary = format_summary(&pt);
             return Some((pt, summary, cipher));
         }
 
@@ -768,16 +832,16 @@ impl Wpa2Decryptor {
             if frame.bssid.is_none_or(|fb| fb == *bss)
                 && let Some((pt, cipher)) = tk.try_decrypt_mpdu_with_cipher(mpdu)
             {
-                let summary = summarize_llc_payload(&pt);
+                let summary = format_summary(&pt);
                 return Some((pt, summary, cipher));
             }
         }
-        if is_group_frame {
+        if is_group_frame && frame.kind == crate::model::FrameKind::Data {
             for ((bss, _kid), gtk) in &self.active_gtks {
                 if frame.bssid.is_none_or(|fb| fb == *bss)
                     && let Some((pt, cipher)) = gtk.try_decrypt_mpdu_with_cipher(mpdu)
                 {
-                    let summary = summarize_llc_payload(&pt);
+                    let summary = format_summary(&pt);
                     return Some((pt, summary, cipher));
                 }
             }
