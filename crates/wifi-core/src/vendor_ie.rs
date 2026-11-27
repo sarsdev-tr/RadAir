@@ -270,7 +270,7 @@ pub fn decode_vendor_ie(ie_payload: &[u8]) -> DecodedVendorIe {
     let sig = dict.lookup_opt(oui, vendor_type);
     let vendor_name = sig
         .map(|s| s.vendor.clone())
-        .or_else(|| oui_db.lookup(oui).map(|e| e.short_name.clone()))
+        .or_else(|| oui_db.lookup(oui).map(|e| e.short_name.to_owned()))
         .unwrap_or_else(|| format!("Unknown ({oui_hex})"));
 
     let mut fields = Vec::new();

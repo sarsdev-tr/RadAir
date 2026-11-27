@@ -1,21 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use std::sync::OnceLock;
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
 
 const EMBEDDED_OUI_TSV: &str = include_str!("../../../assets/oui_core.tsv");
 const EMBEDDED_OUI_BIN: &[u8] = include_bytes!("../../../assets/oui_compact.bin");
 
 /// Single IEEE Organizationally Unique Identifier (3-byte OUI) record.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OuiEntry {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OuiEntry<'a> {
     pub oui: [u8; 3],
-    pub short_name: String,
-    pub full_name: String,
+    pub short_name: &'a str,
+    pub full_name: &'a str,
 }
 
 /// Sorted, zero-network offline IEEE OUI lookup table (32,500+ MA-L entries + curated overrides).
+///
+/// Backed by shared `Arc` slices so cloning into analyzers and snapshots is O(1).
 #[derive(Debug, Clone)]
 pub struct OuiDatabase {
-    entries: Vec<OuiEntry>,
+    entries: Arc<[([u8; 3], u16)]>,
+    vendors: Arc<[(String, String)]>,
 }
 
 impl OuiDatabase {
@@ -73,29 +77,31 @@ impl OuiDatabase {
             vendors.push((short.to_owned(), full.to_owned()));
         }
 
-        let mut entries = Vec::with_capacity(entry_count);
+        let mut entries: Vec<([u8; 3], u16)> = Vec::with_capacity(entry_count);
         for i in 0..entry_count {
             let pos = entries_start + i * 5;
             let oui = [raw[pos], raw[pos + 1], raw[pos + 2]];
-            let vid = u16::from_le_bytes([raw[pos + 3], raw[pos + 4]]) as usize;
-            let (short, full) = vendors.get(vid)?;
-            entries.push(OuiEntry {
-                oui,
-                short_name: short.clone(),
-                full_name: full.clone(),
-            });
+            let vid = u16::from_le_bytes([raw[pos + 3], raw[pos + 4]]);
+            if usize::from(vid) >= vendors.len() {
+                return None;
+            }
+            entries.push((oui, vid));
         }
 
-        entries.sort_by_key(|e| e.oui);
-        entries.dedup_by_key(|e| e.oui);
-        Some(Self { entries })
+        entries.sort_by_key(|&(oui, _)| oui);
+        entries.dedup_by_key(|e| e.0);
+        Some(Self {
+            entries: Arc::from(entries),
+            vendors: Arc::from(vendors),
+        })
     }
 
     /// Parses a tab-separated (`OUI\tSHORT\tFULL`) registry string and sorts entries
     /// by `[u8; 3]` for deterministic binary search.
     pub fn from_tsv(raw: &str) -> Self {
         let mut db = Self {
-            entries: Vec::new(),
+            entries: Arc::from([]),
+            vendors: Arc::from([]),
         };
         db.merge_tsv(raw);
         db
@@ -104,7 +110,7 @@ impl OuiDatabase {
     /// Merges override entries from a tab-separated (`OUI\tSHORT[\tFULL]`) string,
     /// replacing any existing entries sharing the same 3-byte OUI prefix.
     pub fn merge_tsv(&mut self, raw: &str) {
-        let mut overrides = Vec::new();
+        let mut overrides: BTreeMap<[u8; 3], (String, String)> = BTreeMap::new();
         for line in raw.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -117,22 +123,63 @@ impl OuiDatabase {
             };
             let full_name = parts.next().unwrap_or(short_name);
             if let Some(oui) = parse_oui_hex(hex) {
-                overrides.push(OuiEntry {
+                overrides.insert(
                     oui,
-                    short_name: short_name.trim().to_owned(),
-                    full_name: full_name.trim().to_owned(),
-                });
+                    (short_name.trim().to_owned(), full_name.trim().to_owned()),
+                );
             }
         }
         if overrides.is_empty() {
             return;
         }
-        for entry in overrides {
-            match self.entries.binary_search_by_key(&entry.oui, |e| e.oui) {
-                Ok(idx) => self.entries[idx] = entry,
-                Err(idx) => self.entries.insert(idx, entry),
+
+        let mut next_vendors: Vec<(String, String)> = self.vendors.to_vec();
+        let mut vendor_ids: BTreeMap<(String, String), u16> = next_vendors
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, pair)| u16::try_from(idx).ok().map(|id| (pair.clone(), id)))
+            .collect();
+
+        let mut resolved_overrides: Vec<([u8; 3], u16)> = Vec::with_capacity(overrides.len());
+        for (oui, pair) in overrides {
+            let vid = if let Some(&existing) = vendor_ids.get(&pair) {
+                existing
+            } else {
+                let Ok(new_id) = u16::try_from(next_vendors.len()) else {
+                    continue;
+                };
+                vendor_ids.insert(pair.clone(), new_id);
+                next_vendors.push(pair);
+                new_id
+            };
+            resolved_overrides.push((oui, vid));
+        }
+
+        let existing = self.entries.as_ref();
+        let mut merged = Vec::with_capacity(existing.len() + resolved_overrides.len());
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < existing.len() && j < resolved_overrides.len() {
+            match existing[i].0.cmp(&resolved_overrides[j].0) {
+                std::cmp::Ordering::Less => {
+                    merged.push(existing[i]);
+                    i += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    merged.push(resolved_overrides[j]);
+                    i += 1;
+                    j += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    merged.push(resolved_overrides[j]);
+                    j += 1;
+                }
             }
         }
+        merged.extend_from_slice(&existing[i..]);
+        merged.extend_from_slice(&resolved_overrides[j..]);
+
+        self.entries = Arc::from(merged);
+        self.vendors = Arc::from(next_vendors);
     }
 
     /// Returns the total number of indexed OUIs.
@@ -146,21 +193,28 @@ impl OuiDatabase {
     }
 
     /// Looks up a 3-byte OUI prefix in O(log N) time.
-    pub fn lookup(&self, oui: [u8; 3]) -> Option<&OuiEntry> {
-        let idx = self.entries.binary_search_by_key(&oui, |e| e.oui).ok()?;
-        self.entries.get(idx)
+    pub fn lookup(&self, oui: [u8; 3]) -> Option<OuiEntry<'_>> {
+        let idx = self.entries.binary_search_by_key(&oui, |&(k, _)| k).ok()?;
+        let (_, vid) = self.entries[idx];
+        let (short_name, full_name) = self.vendors.get(usize::from(vid))?;
+        Some(OuiEntry {
+            oui,
+            short_name: short_name.as_str(),
+            full_name: full_name.as_str(),
+        })
     }
 
     /// Looks up the OUI for a full 6-byte IEEE 802 MAC address.
     ///
     /// Clearing the locally-administered bit is intentionally avoided so randomized
     /// client MACs remain distinguishable from vendor OUIs.
-    pub fn lookup_mac(&self, mac: [u8; 6]) -> Option<&OuiEntry> {
+    pub fn lookup_mac(&self, mac: [u8; 6]) -> Option<OuiEntry<'_>> {
         self.lookup([mac[0], mac[1], mac[2]])
     }
 
     /// Formats a 6-byte MAC address using the vendor short name when known
     /// (e.g. `MediaTek_b6:a5:40`), or uppercase colon hex (`90:DE:80:B6:A5:40`).
+    #[cfg(test)]
     pub fn format_mac_vendor(&self, mac: [u8; 6]) -> String {
         if let Some(entry) = self.lookup_mac(mac) {
             format!(
