@@ -110,7 +110,9 @@ jobs:
             libxcb-shape0-dev \
             libxcb-xfixes0-dev \
             libxkbcommon-dev \
-            libssl-dev
+            libssl-dev \
+            gcc-aarch64-linux-gnu
+          rustup target add aarch64-unknown-linux-gnu
           cargo install cargo-bundle --locked
 
       - name: Install cargo-bundle on macOS
@@ -156,7 +158,7 @@ jobs:
           Compress-Archive -Path dist/windows/stage/* -DestinationPath dist/windows/radair-windows-x86_64.zip -Force
           Remove-Item -Recurse -Force dist/windows/stage
 
-      - name: Build Linux .deb & portable tarball
+      - name: Build Linux .deb, portable tarball & ARM64 sensor
         if: runner.os == 'Linux'
         run: |
           cargo build --locked --release -p radair --bin radair
@@ -172,9 +174,39 @@ jobs:
           cp start_radair.sh dist/linux/bundle/start_radair.sh
           chmod +x dist/linux/bundle/start_radair.sh
           cp assets/sample_capture.pcapng dist/linux/bundle/assets/sample_capture.pcapng
-          cp target/release/bundle/deb/*.deb dist/linux/
+          DEB_SRC="$(ls target/release/bundle/deb/*.deb | head -n 1)"
+          DEB_NAME="$(basename "$DEB_SRC")"
+          rm -rf target/release/deb_repack
+          dpkg-deb -R "$DEB_SRC" target/release/deb_repack
+          install -d \
+            target/release/deb_repack/usr/bin \
+            target/release/deb_repack/lib/systemd/system \
+            target/release/deb_repack/usr/share/applications \
+            target/release/deb_repack/usr/share/icons/hicolor/256x256/apps
+          install -m 0755 target/release/radair-sensor target/release/deb_repack/usr/bin/radair-sensor
+          install -m 0644 packaging/radair-sensor.service target/release/deb_repack/lib/systemd/system/radair-sensor.service
+          install -m 0644 packaging/radair.desktop target/release/deb_repack/usr/share/applications/radair.desktop
+          install -m 0644 assets/radair_icon.png target/release/deb_repack/usr/share/icons/hicolor/256x256/apps/radair.png
+          if [ -d target/release/deb_repack/DEBIAN ]; then
+            chmod 0755 target/release/deb_repack/DEBIAN
+            (cd target/release/deb_repack && find usr lib -type f -print0 | xargs -0 md5sum > DEBIAN/md5sums)
+          fi
+          dpkg-deb --root-owner-group -b target/release/deb_repack "dist/linux/${DEB_NAME}"
+          dpkg-deb -c "dist/linux/${DEB_NAME}"
+          rm -rf target/release/deb_repack
           tar -czf dist/linux/radair-linux-x86_64.tar.gz -C dist/linux/bundle .
           rm -rf dist/linux/bundle
+
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+            cargo build --locked --release -p radair --no-default-features --bin radair-sensor --target aarch64-unknown-linux-gnu
+          mkdir -p dist/linux/arm64_bundle
+          cp target/aarch64-unknown-linux-gnu/release/radair-sensor dist/linux/arm64_bundle/radair-sensor
+          cp packaging/radair-sensor.service dist/linux/arm64_bundle/radair-sensor.service
+          cp README.md dist/linux/arm64_bundle/README.md
+          cp LICENSE dist/linux/arm64_bundle/LICENSE
+          cp THIRD_PARTY_NOTICES.md dist/linux/arm64_bundle/THIRD_PARTY_NOTICES.md
+          tar -czf dist/linux/radair-sensor-linux-aarch64.tar.gz -C dist/linux/arm64_bundle .
+          rm -rf dist/linux/arm64_bundle
 
       - name: Build macOS Universal .app, sign/notarize (if secrets set) & .dmg bundle
         if: runner.os == 'macOS'
@@ -283,6 +315,7 @@ jobs:
           cp artifacts/radair-windows-x86_64/windows/radair-windows-x86_64.zip release/
           cp artifacts/radair-linux-x86_64/linux/*.deb release/
           cp artifacts/radair-linux-x86_64/linux/radair-linux-x86_64.tar.gz release/
+          cp artifacts/radair-linux-x86_64/linux/radair-sensor-linux-aarch64.tar.gz release/
           cp artifacts/radair-macos-universal/macos/RadAir-macos-universal.dmg release/
           cp docs/TEST_REPORT.md release/TEST_REPORT.md
           (cd release && sha256sum * > SHA256SUMS.txt)
@@ -317,6 +350,7 @@ jobs:
             release/radair-windows-x86_64.zip
             release/*.deb
             release/radair-linux-x86_64.tar.gz
+            release/radair-sensor-linux-aarch64.tar.gz
             release/RadAir-macos-universal.dmg
             release/TEST_REPORT.md
             release/SHA256SUMS.txt

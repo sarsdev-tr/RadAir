@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=RadAir
+GenericName=802.11 Wi-Fi PHY Analyzer
+Comment=Offline IEEE 802.11 PHY airtime analyzer and Vendor-IE inspector
+Exec=radair %f
+Icon=radair
+Terminal=false
+Categories=Network;Monitor;Utility;
+MimeType=application/vnd.tcpdump.pcap;application/x-pcapng;
+Keywords=wifi;802.11;pcap;pcapng;radiotap;airtime;rf;
