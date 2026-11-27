@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::AnalysisSnapshot;
-use crate::json_min::finite_f32;
+use crate::json_min::{escape_json_string, finite_f32};
 use crate::model::{Band, MacAddr};
 use crate::provenance::{
     MacPseudonymizer, ProvenanceMetadata, anonymize_macs_in_text, format_mac_opt,
@@ -196,25 +196,6 @@ pub fn diff_snapshots(before: &AnalysisSnapshot, after: &AnalysisSnapshot) -> Tr
     }
 }
 
-fn escape_json(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 impl TraceDiffReport {
     pub fn to_markdown(&self, before_label: &str, after_label: &str) -> String {
         self.to_markdown_with_opts(before_label, after_label, None, None)
@@ -325,8 +306,8 @@ impl TraceDiffReport {
         let _ = writeln!(
             out,
             "  \"before\": \"{}\",\n  \"after\": \"{}\",\n  \"before_packets\": {},\n  \"after_packets\": {},\n  \"delta_retry_pct\": {:.2},\n  \"delta_mgmt_pct\": {:.2},",
-            escape_json(before_label),
-            escape_json(after_label),
+            escape_json_string(before_label),
+            escape_json_string(after_label),
             self.before_packets,
             self.after_packets,
             finite_f32(self.delta_retry_pct),
@@ -339,7 +320,7 @@ impl TraceDiffReport {
                 out,
                 "    {{\"channel\": {}, \"band\": \"{}\", \"before_util_pct\": {:.2}, \"after_util_pct\": {:.2}, \"delta_util_pct\": {:.2}, \"delta_retry_pct\": {:.2}}}{comma}",
                 c.channel,
-                escape_json(c.band.label()),
+                escape_json_string(c.band.label()),
                 finite_f32(c.before_util_pct),
                 finite_f32(c.after_util_pct),
                 finite_f32(c.delta_util_pct),
@@ -353,8 +334,8 @@ impl TraceDiffReport {
             .map(|(m, ssid)| {
                 format!(
                     "{{\"bssid\":\"{}\",\"ssid\":\"{}\"}}",
-                    escape_json(&format_mac_opt(*m, pseudo)),
-                    escape_json(ssid)
+                    escape_json_string(&format_mac_opt(*m, pseudo)),
+                    escape_json_string(ssid)
                 )
             })
             .collect();
@@ -364,8 +345,8 @@ impl TraceDiffReport {
             .map(|(m, ssid)| {
                 format!(
                     "{{\"bssid\":\"{}\",\"ssid\":\"{}\"}}",
-                    escape_json(&format_mac_opt(*m, pseudo)),
-                    escape_json(ssid)
+                    escape_json_string(&format_mac_opt(*m, pseudo)),
+                    escape_json_string(ssid)
                 )
             })
             .collect();

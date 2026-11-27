@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Hierarchical `NodeTree` (`Channel -> PhysicalAP (10-nibble) -> BSSID -> Client`) built from time-slices.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use wifi_oui::OuiDatabase;
 
@@ -34,11 +34,7 @@ pub struct BssidMetadata {
     pub country_code: Option<String>,
     pub security: SecurityLevel,
     pub mfp_required: bool,
-    pub observed_securities: BTreeSet<SecurityLevel>,
-    pub security_flap_detected: bool,
-    pub last_beacon_channel: Option<(Band, u8)>,
-    pub seen_beacon_channels: BTreeSet<(Band, u8)>,
-    pub channel_oscillation_detected: bool,
+    pub has_confirmed_security: bool,
     pub max_phy: PhyMode,
     pub bss_color: Option<u8>,
     pub qbss_station_count: Option<u16>,
@@ -78,11 +74,7 @@ impl BssidMetadata {
             country_code: None,
             security: SecurityLevel::Unknown,
             mfp_required: false,
-            observed_securities: BTreeSet::new(),
-            security_flap_detected: false,
-            last_beacon_channel: None,
-            seen_beacon_channels: BTreeSet::new(),
-            channel_oscillation_detected: false,
+            has_confirmed_security: false,
             max_phy: PhyMode::Dsss11b,
             bss_color: None,
             qbss_station_count: None,
@@ -120,19 +112,6 @@ impl BssidMetadata {
             && frame.band != Band::Unknown
             && frame.ies.as_ref().is_none_or(|ies| !ies.ie_truncated)
         {
-            let ch_key = (frame.band, beacon_ch);
-            if self
-                .last_beacon_channel
-                .is_some_and(|(lb, lch)| lb == frame.band && lch != beacon_ch)
-                && self.seen_beacon_channels.contains(&ch_key)
-            {
-                self.channel_oscillation_detected = true;
-            }
-            if self.seen_beacon_channels.len() < 16 {
-                self.seen_beacon_channels.insert(ch_key);
-            }
-            self.last_beacon_channel = Some(ch_key);
-
             if let Some(bi) = frame.beacon_interval_tu
                 && bi > 0
             {
@@ -239,13 +218,10 @@ impl BssidMetadata {
         }
         let resolved_sec = ies.security.resolved_level();
         if !ies.ie_truncated {
-            self.observed_securities.insert(resolved_sec);
-            if self.observed_securities.len() > 1 {
-                self.security_flap_detected = true;
-            }
+            self.has_confirmed_security = true;
             self.security = resolved_sec;
             self.mfp_required = ies.security.mfp_required;
-        } else if self.observed_securities.is_empty() {
+        } else if !self.has_confirmed_security {
             // Preserve previously confirmed security when a clipped frame drops RSN; only use
             // best-effort fallback when no untruncated beacon/probe has been seen yet.
             self.security = resolved_sec;
@@ -328,30 +304,13 @@ impl NodeTree {
         filter: &FilterQuery,
         warning_counts_by_bssid: &BTreeMap<MacAddr, usize>,
     ) -> Self {
-        Self::build_with_wids(
-            slice,
-            catalog,
-            filter,
-            warning_counts_by_bssid,
-            &std::collections::BTreeSet::new(),
-        )
-    }
-
-    pub fn build_with_wids(
-        slice: &TimeSliceSummary,
-        catalog: &BTreeMap<MacAddr, BssidMetadata>,
-        filter: &FilterQuery,
-        warning_counts_by_bssid: &BTreeMap<MacAddr, usize>,
-        wids_bssids: &std::collections::BTreeSet<MacAddr>,
-    ) -> Self {
-        let oui_db = OuiDatabase::embedded();
         Self::build_with_wids_and_oui(
             slice,
             catalog,
             filter,
             warning_counts_by_bssid,
-            wids_bssids,
-            oui_db,
+            &std::collections::BTreeSet::new(),
+            OuiDatabase::embedded(),
         )
     }
 

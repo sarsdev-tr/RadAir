@@ -35,12 +35,17 @@ pub struct DecodedVendorIe {
     pub summary: String,
     /// Raw bytes AFTER the 3-byte OUI (so `raw_after_oui[0]` == `vendor_type`).
     pub raw_after_oui: Vec<u8>,
-    /// Payload bytes AFTER `(OUI, vendor_type)`.
-    pub body: Vec<u8>,
     pub fields: Vec<DecodedVendorField>,
     pub ascii_strings: Vec<String>,
     pub entropy_bits: f32,
     pub tlv_candidates: Vec<String>,
+}
+
+impl DecodedVendorIe {
+    /// Payload bytes AFTER `(OUI, vendor_type)`.
+    pub fn body(&self) -> &[u8] {
+        self.raw_after_oui.get(1..).unwrap_or(&[])
+    }
 }
 
 /// Key uniquely identifying a `(BSSID, OUI, vendor_type)` stream for mutation tracking.
@@ -130,7 +135,8 @@ impl VendorIeMutationTracker {
             oui: ie.oui,
             vendor_type: ie.vendor_type,
         };
-        let bounded_body = &ie.body[..ie.body.len().min(MAX_VENDOR_IE_BODY_BYTES)];
+        let body = ie.body();
+        let bounded_body = &body[..body.len().min(MAX_VENDOR_IE_BODY_BYTES)];
         match self.records.get_mut(&key) {
             Some(rec) => {
                 self.seq_index.remove(&(rec.last_seen_seq, key));
@@ -176,12 +182,14 @@ impl VendorIeMutationTracker {
                 rec.tlv_candidates.clone_from(&ie.tlv_candidates);
             }
             None => {
-                if self.records.len() >= MAX_VENDOR_IE_KEYS
-                    && let Some((_, lru_key)) = self.seq_index.pop_first()
-                {
-                    self.records.remove(&lru_key);
-                }
-                self.seq_index.insert((self.seq, key));
+                crate::touch_lru_map(
+                    &mut self.records,
+                    &mut self.seq_index,
+                    MAX_VENDOR_IE_KEYS,
+                    key,
+                    None,
+                    self.seq,
+                );
                 let byte_roles = bounded_body
                     .iter()
                     .map(|&b| {
@@ -245,7 +253,6 @@ pub fn decode_vendor_ie(ie_payload: &[u8]) -> DecodedVendorIe {
             category: String::from("Malformed"),
             summary: format!("Truncated 0xDD payload ({} bytes < 3)", ie_payload.len()),
             raw_after_oui: Vec::new(),
-            body: Vec::new(),
             fields: Vec::new(),
             ascii_strings: Vec::new(),
             entropy_bits: 0.0,
@@ -257,11 +264,7 @@ pub fn decode_vendor_ie(ie_payload: &[u8]) -> DecodedVendorIe {
     let oui_hex = format!("{:02X}:{:02X}:{:02X}", oui[0], oui[1], oui[2]);
     let raw_after_oui = ie_payload[3..].to_vec();
     let vendor_type = raw_after_oui.first().copied();
-    let body = if raw_after_oui.len() > 1 {
-        raw_after_oui[1..].to_vec()
-    } else {
-        Vec::new()
-    };
+    let body = raw_after_oui.get(1..).unwrap_or(&[]);
 
     let oui_db = OuiDatabase::embedded();
     let dict = VendorIeDictionary::embedded();
@@ -323,14 +326,14 @@ pub fn decode_vendor_ie(ie_payload: &[u8]) -> DecodedVendorIe {
     if oui == [0x00, 0x50, 0xF2] {
         match vendor_type {
             Some(0x02) => decode_ms_wmm(&raw_after_oui, &mut fields),
-            Some(0x04) => decode_wps_tlvs(&body, &mut fields),
+            Some(0x04) => decode_wps_tlvs(body, &mut fields),
             _ => {}
         }
     }
 
-    let ascii_strings = extract_ascii_runs(&body, 4);
-    let entropy_bits = shannon_entropy(&body);
-    let tlv_candidates = detect_tlv_chains(&body);
+    let ascii_strings = extract_ascii_runs(body, 4);
+    let entropy_bits = shannon_entropy(body);
+    let tlv_candidates = detect_tlv_chains(body);
 
     let summary = if !fields.is_empty() {
         fields
@@ -362,7 +365,6 @@ pub fn decode_vendor_ie(ie_payload: &[u8]) -> DecodedVendorIe {
             .unwrap_or_else(|| String::from("Proprietary / Unknown")),
         summary,
         raw_after_oui,
-        body,
         fields,
         ascii_strings,
         entropy_bits,

@@ -44,19 +44,6 @@ pub enum FilterExpr {
 }
 
 impl FilterExpr {
-    /// Evaluates the boolean AST with two-valued logic.
-    pub fn eval_with<F>(&self, eval_pred: &mut F) -> bool
-    where
-        F: FnMut(&FilterPredicate) -> bool,
-    {
-        match self {
-            Self::Atom(pred) => eval_pred(pred),
-            Self::Not(inner) => !inner.eval_with(eval_pred),
-            Self::And(items) => items.iter().all(|item| item.eval_with(eval_pred)),
-            Self::Or(items) => items.iter().any(|item| item.eval_with(eval_pred)),
-        }
-    }
-
     /// Evaluates the boolean AST under Strong Kleene 3-valued logic (`None` = not applicable at this layer).
     pub fn eval_kleene<F>(&self, eval_pred: &mut F) -> Option<bool>
     where
@@ -623,17 +610,6 @@ impl FilterQuery {
 
     pub fn is_empty(&self) -> bool {
         self.expr.is_none()
-    }
-
-    /// Evaluates the full recursive boolean AST (`AND`, `OR`, `NOT`, and parentheses).
-    pub fn eval_with<F>(&self, mut eval_pred: F) -> bool
-    where
-        F: FnMut(&FilterPredicate) -> bool,
-    {
-        match &self.expr {
-            Some(expr) => expr.eval_with(&mut eval_pred),
-            None => true,
-        }
     }
 
     /// Evaluates the boolean AST under Strong Kleene 3-valued logic (`None` = inapplicable at this layer).

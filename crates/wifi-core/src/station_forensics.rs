@@ -226,16 +226,18 @@ impl StationForensicsTracker {
         frame: &ParsedFrame,
         ingest_seq: u64,
     ) -> &mut StationProfile {
-        if let Some(existing) = self.profiles.get(&mac) {
-            let old_seq = existing.last_seen_seq;
-            self.seq_index.remove(&(old_seq, mac));
-        } else if self.profiles.len() >= MAX_TRACKED_STATIONS
-            && let Some((_, lru_mac)) = self.seq_index.pop_first()
-        {
-            self.profiles.remove(&lru_mac);
-        }
-
-        self.seq_index.insert((ingest_seq, mac));
+        let old_seq = self
+            .profiles
+            .get(&mac)
+            .map(|existing| existing.last_seen_seq);
+        crate::touch_lru_map(
+            &mut self.profiles,
+            &mut self.seq_index,
+            MAX_TRACKED_STATIONS,
+            mac,
+            old_seq,
+            ingest_seq,
+        );
         let profile = self
             .profiles
             .entry(mac)

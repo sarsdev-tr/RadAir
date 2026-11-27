@@ -276,6 +276,28 @@ struct BeaconConfig<'a> {
     unknown_0xdd_counter: Option<u8>,
 }
 
+impl Default for BeaconConfig<'_> {
+    fn default() -> Self {
+        Self {
+            bssid: [0; 6],
+            ssid: "",
+            channel: 1,
+            seq: 1,
+            cap_info: 0x0411,
+            bw_40mhz_24g: false,
+            vht_80mhz: false,
+            he_wifi6: false,
+            security: BeaconSec::Wpa2Psk,
+            qbss_stations: None,
+            ap_name: None,
+            wps_model: None,
+            aruba_health_flags: None,
+            multi_ap_flags: None,
+            unknown_0xdd_counter: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum BeaconSec {
     Open,
@@ -629,16 +651,14 @@ pub fn generate_sample_pcapng_bytes() -> Vec<u8> {
                     channel: 36,
                     seq: sec as u16 * 10 + idx as u16,
                     cap_info: 0x1431,
-                    bw_40mhz_24g: false,
                     vht_80mhz: true,
                     he_wifi6: idx == 0,
                     security: sec_mode,
                     qbss_stations: Some((18, 160)),
                     ap_name: Some("AP-FLOOR3-EAST"),
-                    wps_model: None,
                     aruba_health_flags: Some(0x6B), // Uplink + NetworkLayer + Activate + Central
                     multi_ap_flags: Some(0x20),     // Fronthaul BSS
-                    unknown_0xdd_counter: None,
+                    ..Default::default()
                 });
                 let mut r = ch36_radio;
                 r.tsft_us = base_ts + idx as u64 * 12_000;
@@ -677,15 +697,10 @@ pub fn generate_sample_pcapng_bytes() -> Vec<u8> {
                 seq: 300 + sec as u16,
                 cap_info: 0x0401, // Open / Legacy
                 bw_40mhz_24g: true,
-                vht_80mhz: false,
-                he_wifi6: false,
                 security: BeaconSec::Open,
                 qbss_stations: Some((1, 20)),
-                ap_name: None,
                 wps_model: Some(("HP", "LaserJet Pro M404")),
-                aruba_health_flags: None,
-                multi_ap_flags: None,
-                unknown_0xdd_counter: None,
+                ..Default::default()
             });
             let r = SynthRadio {
                 tsft_us: ts,
@@ -713,17 +728,8 @@ pub fn generate_sample_pcapng_bytes() -> Vec<u8> {
                 ssid: "CoffeeShop-24G",
                 channel: 3,
                 seq: 500 + sec as u16,
-                cap_info: 0x0411,
-                bw_40mhz_24g: false,
-                vht_80mhz: false,
-                he_wifi6: false,
-                security: BeaconSec::Wpa2Psk,
                 qbss_stations: Some((4, 30)),
-                ap_name: None,
-                wps_model: None,
-                aruba_health_flags: None,
-                multi_ap_flags: None,
-                unknown_0xdd_counter: None,
+                ..Default::default()
             });
             push_pkt(
                 base + 25_000,
@@ -747,16 +753,8 @@ pub fn generate_sample_pcapng_bytes() -> Vec<u8> {
                 channel: 6,
                 seq: 600 + sec as u16,
                 cap_info: 0x0431,
-                bw_40mhz_24g: false,
-                vht_80mhz: false,
-                he_wifi6: false,
-                security: BeaconSec::Wpa2Psk,
                 qbss_stations: Some((7, 90)),
-                ap_name: None,
-                wps_model: None,
-                aruba_health_flags: None,
-                multi_ap_flags: None,
-                unknown_0xdd_counter: None,
+                ..Default::default()
             });
             push_pkt(
                 base + 30_000,
@@ -779,16 +777,9 @@ pub fn generate_sample_pcapng_bytes() -> Vec<u8> {
                 channel: 6,
                 seq: 700 + sec as u16,
                 cap_info: 0x0401,
-                bw_40mhz_24g: false,
-                vht_80mhz: false,
-                he_wifi6: false,
                 security: BeaconSec::Open,
                 qbss_stations: Some((1, 20)),
-                ap_name: None,
-                wps_model: None,
-                aruba_health_flags: None,
-                multi_ap_flags: None,
-                unknown_0xdd_counter: None,
+                ..Default::default()
             });
             push_pkt(
                 base + 32_000,
@@ -872,16 +863,8 @@ pub fn generate_sample_pcapng_bytes() -> Vec<u8> {
                 channel: 11,
                 seq: 900 + sec as u16,
                 cap_info: 0x0431,
-                bw_40mhz_24g: false,
-                vht_80mhz: false,
-                he_wifi6: false,
-                security: BeaconSec::Wpa2Psk,
-                qbss_stations: None,
-                ap_name: None,
-                wps_model: None,
-                aruba_health_flags: None,
-                multi_ap_flags: None,
                 unknown_0xdd_counter: Some((sec as u8) + 1),
+                ..Default::default()
             });
             push_pkt(
                 base + 40_000,
@@ -905,16 +888,8 @@ pub fn generate_sample_pcapng_bytes() -> Vec<u8> {
                 channel: 6,
                 seq: 950 + sec as u16,
                 cap_info: 0x0401,
-                bw_40mhz_24g: false,
-                vht_80mhz: false,
-                he_wifi6: false,
                 security: BeaconSec::Open,
-                qbss_stations: None,
-                ap_name: None,
-                wps_model: None,
-                aruba_health_flags: None,
-                multi_ap_flags: None,
-                unknown_0xdd_counter: None,
+                ..Default::default()
             });
             push_pkt(
                 base + 34_000,
@@ -1389,34 +1364,21 @@ pub fn write_vendor_ie_fp_pair(
             ssid: "Static-Corp",
             channel: 36,
             seq: i as u16 + 1,
-            cap_info: 0x0411,
-            bw_40mhz_24g: false,
             vht_80mhz: true,
-            he_wifi6: false,
-            security: BeaconSec::Wpa2Psk,
             qbss_stations: Some((4, 30)),
             ap_name: Some("AP-Static-01"),
-            wps_model: None,
-            aruba_health_flags: None,
             multi_ap_flags: Some(0x20),
-            unknown_0xdd_counter: None,
+            ..Default::default()
         });
         let b2 = build_beacon_mpdu(BeaconConfig {
             bssid: b_static2,
             ssid: "Static-Guest",
             channel: 6,
             seq: i as u16 + 100,
-            cap_info: 0x0411,
-            bw_40mhz_24g: false,
-            vht_80mhz: false,
-            he_wifi6: false,
-            security: BeaconSec::Wpa2Psk,
             qbss_stations: Some((2, 20)),
-            ap_name: None,
             wps_model: Some(("TestVendor", "Model-A")),
-            aruba_health_flags: None,
-            multi_ap_flags: None,
             unknown_0xdd_counter: Some(42), // Held constant across all frames -> 0 false mutations
+            ..Default::default()
         });
         static_pkts.push((
             ts,
@@ -1453,16 +1415,11 @@ pub fn write_vendor_ie_fp_pair(
             channel: 6,
             seq: i as u16 + 300,
             cap_info: 0x0401,
-            bw_40mhz_24g: false,
-            vht_80mhz: false,
-            he_wifi6: false,
             security: BeaconSec::Open,
             qbss_stations: Some((3, 40)),
-            ap_name: None,
-            wps_model: None,
             aruba_health_flags: Some((i % 4) as u8),
-            multi_ap_flags: None,
             unknown_0xdd_counter: Some((i & 0xFF) as u8),
+            ..Default::default()
         });
         mutating_pkts.push((
             ts,
@@ -1505,17 +1462,8 @@ pub fn write_what_if_validation_pair(
             ssid: "Validate-CH6",
             channel: 6,
             seq: (sec + 1) as u16,
-            cap_info: 0x0411,
-            bw_40mhz_24g: false,
-            vht_80mhz: false,
-            he_wifi6: false,
-            security: BeaconSec::Wpa2Psk,
             qbss_stations: Some((2, 60)),
-            ap_name: None,
-            wps_model: None,
-            aruba_health_flags: None,
-            multi_ap_flags: None,
-            unknown_0xdd_counter: None,
+            ..Default::default()
         });
         let raw_b_before = build_radiotap_frame(
             SynthRadio {
@@ -1641,18 +1589,10 @@ pub fn write_benchmark_pcapng(path: &Path, frame_count: usize) -> std::io::Resul
             bssid: b5,
             ssid: "Bench-5G",
             channel: 36,
-            seq: 1,
-            cap_info: 0x0411,
-            bw_40mhz_24g: false,
             vht_80mhz: true,
-            he_wifi6: false,
-            security: BeaconSec::Wpa2Psk,
             qbss_stations: Some((12, 70)),
             ap_name: Some("Bench-AP"),
-            wps_model: None,
-            aruba_health_flags: None,
-            multi_ap_flags: None,
-            unknown_0xdd_counter: None,
+            ..Default::default()
         }),
     );
     let tpl_vht = build_radiotap_frame(

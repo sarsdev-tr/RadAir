@@ -7,7 +7,7 @@ use crate::AnalysisSnapshot;
 use crate::buckets::TimeSeriesStore;
 use crate::json_min::{escape_json_string, finite_f32};
 use crate::model::Band;
-use crate::provenance::{MacPseudonymizer, ProvenanceMetadata, format_mac_opt};
+use crate::provenance::{MacPseudonymizer, ProvenanceMetadata, format_mac_str_opt};
 use crate::quality::{ConfidenceLevel, confidence_for_channel, confidence_for_trace};
 use crate::what_if::{WhatIfConfig, bootstrap_what_if_interval, simulate_what_if};
 
@@ -165,7 +165,7 @@ fn eval_candidate(
         .filter(|b| b.saved_airtime_us > 0)
         .take(5)
         .map(|b| {
-            let mac = format_mac_str_for_rx(&b.bssid, pseudo);
+            let mac = format_mac_str_opt(&b.bssid, pseudo);
             format!("{} ({mac})", b.ssid)
         })
         .collect();
@@ -200,24 +200,6 @@ fn eval_candidate(
         affected_bssids,
         implementation_note,
     })
-}
-
-fn format_mac_str_for_rx(raw: &str, pseudo: Option<&MacPseudonymizer>) -> String {
-    let Some(p) = pseudo else {
-        return raw.to_owned();
-    };
-    let hex: String = raw.chars().filter(char::is_ascii_hexdigit).collect();
-    if hex.len() != 12 {
-        return raw.to_owned();
-    }
-    let mut bytes = [0u8; 6];
-    for (i, slot) in bytes.iter_mut().enumerate() {
-        let Ok(v) = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16) else {
-            return raw.to_owned();
-        };
-        *slot = v;
-    }
-    format_mac_opt(crate::model::MacAddr(bytes), Some(p))
 }
 
 impl PrescriptionReport {

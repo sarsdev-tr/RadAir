@@ -72,33 +72,13 @@ pub fn vht_kbps(bw_mhz: u16, mcs: u8, nss: u8, short_gi: bool) -> u32 {
         return ((13_000 * streams + 1) / 3) * 100;
     }
     let base_1ss = match (bw_mhz, short_gi) {
-        (20, false) => match idx {
-            8 => 78_000,
-            9 => 86_700, // 20 MHz VHT MCS9 only valid at NSS multiples of 3, fallback
-            _ => HT_20_LGI_1SS[idx],
-        },
-        (20, true) => match idx {
-            8 => 86_700,
-            9 => 96_300,
-            _ => HT_20_SGI_1SS[idx],
-        },
-        (40, false) => match idx {
-            8 => 162_000,
-            9 => 180_000,
-            _ => HT_40_LGI_1SS[idx],
-        },
-        (40, true) => match idx {
-            8 => 180_000,
-            9 => 200_000,
-            _ => HT_40_SGI_1SS[idx],
-        },
         (80, false) => VHT_80_LGI_1SS[idx],
         (80, true) => VHT_80_SGI_1SS[idx],
         (160, false) => VHT_160_LGI_1SS[idx],
         (160, true) => VHT_160_SGI_1SS[idx],
         (_, false) => match idx {
             8 => 78_000,
-            9 => 86_700,
+            9 => 86_700, // 20 MHz VHT MCS9 only valid at NSS multiples of 3, fallback
             _ => HT_20_LGI_1SS[idx],
         },
         (_, true) => match idx {
