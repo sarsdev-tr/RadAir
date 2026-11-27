@@ -12,34 +12,46 @@ fn radair_bin() -> &'static str {
     env!("CARGO_BIN_EXE_radair")
 }
 
+fn radair_sensor_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_radair-sensor")
+}
+
 fn golden_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("golden")
 }
 
-fn run_radair(args: &[&str]) -> String {
+fn run_bin(bin: &str, args: &[&str]) -> String {
     let seq = GOLDEN_ENV_SEQ.fetch_add(1, Ordering::Relaxed);
     let iso =
         std::env::temp_dir().join(format!("radair_golden_env_{}_{}", std::process::id(), seq));
     let _ = std::fs::remove_dir_all(&iso);
     let _ = std::fs::create_dir_all(&iso);
-    let out = Command::new(radair_bin())
+    let out = Command::new(bin)
         .args(args)
         .env("HOME", &iso)
         .env("XDG_CONFIG_HOME", &iso)
         .env("APPDATA", &iso)
         .output()
-        .expect("spawn radair binary");
+        .expect("spawn cli binary");
     let _ = std::fs::remove_dir_all(&iso);
     assert!(
         out.status.success(),
-        "radair {:?} failed (status {:?}): {}",
+        "{bin} {:?} failed (status {:?}): {}",
         args,
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8(out.stdout).expect("valid utf8 stdout")
+}
+
+fn run_radair(args: &[&str]) -> String {
+    run_bin(radair_bin(), args)
+}
+
+fn run_radair_sensor(args: &[&str]) -> String {
+    run_bin(radair_sensor_bin(), args)
 }
 
 fn assert_or_update_golden(name: &str, actual: &str) {
@@ -127,4 +139,92 @@ fn golden_deterministic_analyze_frames_qbss_and_validate() {
     let scen_json = scen_str.replace('\\', "\\\\").replace('"', "\\\"");
     let v1_norm = v1.replace(&scen_json, "/tmp/radair_golden_whatif_scenario.json");
     assert_or_update_golden("sample_validate.json", &v1_norm);
+}
+
+#[test]
+fn radair_sensor_cli_replay_trend_and_bench_gen() {
+    let top_help = run_radair_sensor(&["--help"]);
+    assert!(top_help.contains("radair-sensor sensor --replay"));
+    let sub_help = run_radair_sensor(&["sensor", "--help"]);
+    assert!(sub_help.contains("radair-sensor sensor --iface"));
+
+    let work_dir =
+        std::env::temp_dir().join(format!("radair_sensor_cli_golden_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work_dir);
+    std::fs::create_dir_all(&work_dir).expect("create temp work dir");
+
+    let trace_path = work_dir.join("bench.pcapng");
+    let trace_str = trace_path.to_string_lossy().into_owned();
+    let bg_out = run_radair_sensor(&["bench-gen", "--frames", "240", "--out", &trace_str]);
+    assert!(bg_out.contains("Generated 240 benchmark frames"));
+    assert!(trace_path.exists());
+
+    let log_dir_a = work_dir.join("logs_a");
+    let log_dir_b = work_dir.join("logs_b");
+    let log_a_str = log_dir_a.to_string_lossy().into_owned();
+    let log_b_str = log_dir_b.to_string_lossy().into_owned();
+
+    let rep_a = run_radair_sensor(&[
+        "sensor",
+        "--replay",
+        &trace_str,
+        "--interval",
+        "2",
+        "--max-intervals",
+        "2",
+        "--out",
+        &log_a_str,
+        "--deterministic",
+    ]);
+    let rep_b = run_radair_sensor(&[
+        "sensor",
+        "--replay",
+        "--sample",
+        "--interval",
+        "5",
+        "--max-intervals",
+        "2",
+        "--out",
+        &log_b_str,
+        "--deterministic",
+    ]);
+    assert!(rep_a.contains("2 interval summary"));
+    assert!(rep_b.contains("2 interval summary"));
+
+    let trend_a1 = run_radair_sensor(&[
+        "trend",
+        &log_a_str,
+        "--period",
+        "daily",
+        "--format",
+        "json",
+        "--deterministic",
+    ]);
+    let trend_a2 = run_radair_sensor(&[
+        "trend",
+        &log_a_str,
+        "--period",
+        "daily",
+        "--format",
+        "json",
+        "--deterministic",
+    ]);
+    assert_eq!(
+        trend_a1, trend_a2,
+        "radair-sensor trend JSON must be deterministic across repeated runs"
+    );
+    assert!(trend_a1.contains("\"period\":\"1970-01-01\",\"windows\":2"));
+
+    let trend_b_csv = run_radair_sensor(&[
+        "trend",
+        &log_b_str,
+        "--period",
+        "daily",
+        "--format",
+        "csv",
+        "--deterministic",
+    ]);
+    assert!(trend_b_csv.contains("1970-01-01,2,"));
+
+    let _ = std::fs::remove_dir_all(&work_dir);
 }

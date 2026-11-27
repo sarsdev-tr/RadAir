@@ -12,3 +12,6 @@ pub mod top_bar;
 pub mod treemap_view;
 pub mod vendor_ie_view;
 pub mod widgets;
+
+#[cfg(test)]
+mod smoke_tests;
