@@ -200,10 +200,10 @@ fn builds_html_and_markdown_audit_reports_and_tracks_invalid_filter_tokens() {
 
 #[test]
 fn escape_md_cell_and_audit_reports_escape_pipes_newlines_and_html() {
-    assert_eq!(escape_md_cell("a|b"), "a\\|b");
-    assert_eq!(escape_md_cell("a\r\nb\nc\rd"), "a b c d");
+    assert_eq!(sanitize_md_inline("a|b"), "a\\|b");
+    assert_eq!(sanitize_md_inline("a\r\nb\nc\rd"), "a b c d");
     assert_eq!(
-        escape_md_cell("Corp|Guest\nFloor\\2"),
+        sanitize_md_inline("Corp|Guest\nFloor\\2"),
         "Corp\\|Guest Floor\\\\2"
     );
     assert_eq!(
@@ -526,7 +526,7 @@ fn offline_worker_enforces_byte_cap_and_matching_stations_respects_time_slice() 
 
     let mut state = RadAirState::new();
     state.load_sample_capture();
-    assert!(!crate::ui::networks_view::matching_stations(&state).is_empty());
+    assert!(!state.matching_stations().is_empty());
     // Filtering to Corp-Voice must not leak unrelated unassociated probe stations
     state.filter_text = "ssid:Corp-Voice".into();
     state.rebuild_snapshot();
@@ -823,7 +823,7 @@ fn filter_dsl_kleene_negation_consistent_across_all_views() {
         !bssids_q2.is_empty() && !bssids_q2.contains(&guest_bssid),
         "Corp-Guest should be excluded without dropping all other BSSIDs"
     );
-    let stations_q2 = crate::ui::networks_view::matching_stations(&state);
+    let stations_q2 = state.matching_stations();
     assert!(
         !stations_q2.is_empty()
             && stations_q2
@@ -854,7 +854,7 @@ fn filter_dsl_kleene_negation_consistent_across_all_views() {
     state.filter_text = "!type:ctrl".into();
     state.rebuild_snapshot();
     assert_eq!(state.snapshot.tree.all_bssids().len(), total_bssid_count);
-    assert!(!crate::ui::networks_view::matching_stations(&state).is_empty());
+    assert!(!state.matching_stations().is_empty());
     let pkts_q3 = state.matching_packet_indices();
     assert!(
         !pkts_q3.is_empty()

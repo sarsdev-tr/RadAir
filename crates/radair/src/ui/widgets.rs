@@ -6,7 +6,7 @@ use wifi_capture::{ActionableCaptureError, CaptureProgress};
 use wifi_core::{ConfidenceBadgeInfo, ConfidenceLevel};
 
 use crate::theme::ThemeTokens;
-use crate::ui::help_text::{MetricHelpKey, view_banner};
+use crate::ui::help_text::{MetricHelpKey, help_text};
 
 /// Primary high-contrast CTA button (Signal Cyan fill, deep ink text).
 pub fn primary_button(ui: &mut Ui, label: &str, height: f32) -> egui::Response {
@@ -139,7 +139,7 @@ pub fn explain_banner(ui: &mut Ui, enabled: bool, key: MetricHelpKey) {
             ui.set_width(ui.available_width());
             ui.add(
                 egui::Label::new(
-                    RichText::new(view_banner(key))
+                    RichText::new(help_text(key))
                         .size(11.5)
                         .color(ThemeTokens::TEXT_SECONDARY),
                 )
@@ -245,4 +245,14 @@ pub fn actionable_error_banner(ui: &mut Ui, err: &ActionableCaptureError) -> Err
             );
         });
     action
+}
+
+/// Truncates `s` to at most `max_chars` Unicode scalars with a trailing ellipsis when `max_chars > 3`.
+pub fn truncate_label(s: &str, max_chars: usize) -> String {
+    if max_chars <= 3 || s.chars().count() <= max_chars {
+        return s.to_owned();
+    }
+    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }

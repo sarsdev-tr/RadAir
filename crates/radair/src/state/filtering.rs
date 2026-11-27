@@ -4,10 +4,11 @@
 use std::collections::BTreeSet;
 
 use wifi_core::{
-    FilterQuery, MacAddr, VendorIeTimelineRecord, filter::FilterPredicate, parse_80211_frame,
+    Band, BssidNode, FilterQuery, MacAddr, NodeTree, PhysicalApKey, StationProfile,
+    VendorIeTimelineRecord, filter::FilterPredicate, parse_80211_frame,
 };
 
-use super::{PacketFilterMeta, RadAirState};
+use super::{NetworkSortColumn, PacketFilterMeta, RadAirState};
 
 impl RadAirState {
     pub(crate) fn active_warning_and_wids_bssids(&self) -> (BTreeSet<MacAddr>, BTreeSet<MacAddr>) {
@@ -351,7 +352,8 @@ impl RadAirState {
         if query.is_empty() && !time_sliced {
             return clusters;
         }
-        let visible_macs: BTreeSet<MacAddr> = crate::ui::networks_view::matching_stations(self)
+        let visible_macs: BTreeSet<MacAddr> = self
+            .matching_stations()
             .into_iter()
             .map(|s| s.mac)
             .collect();
@@ -360,6 +362,299 @@ impl RadAirState {
             .filter(|cl| cl.macs.iter().any(|mac| visible_macs.contains(mac)))
             .collect()
     }
+
+    pub(crate) fn matching_stations(&self) -> Vec<StationProfile> {
+        let query = FilterQuery::parse(&self.filter_text);
+        let time_sliced = self.time_range_start_us.is_some() || self.time_range_end_us.is_some();
+        let active_stations: BTreeSet<MacAddr> = self
+            .snapshot
+            .slice
+            .by_station
+            .keys()
+            .map(|&(_, sta)| sta)
+            .chain(self.snapshot.slice.active_probe_stations.iter().copied())
+            .collect();
+        let (warn_bssids, wids_bssids) = self.active_warning_and_wids_bssids();
+        let mut stations: Vec<StationProfile> = self
+            .analyzer
+            .station_tracker
+            .profiles()
+            .filter(|p| {
+                station_matches_filter(
+                    self,
+                    p,
+                    &query,
+                    time_sliced,
+                    &active_stations,
+                    &warn_bssids,
+                    &wids_bssids,
+                )
+            })
+            .cloned()
+            .collect();
+        stations.sort_by(|a, b| {
+            b.total_frames
+                .cmp(&a.total_frames)
+                .then_with(|| b.probe_req_count.cmp(&a.probe_req_count))
+                .then_with(|| a.mac.cmp(&b.mac))
+        });
+        stations
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum NetworkRow {
+    ApHeader {
+        count: usize,
+        key: PhysicalApKey,
+        ch: u8,
+        band: Band,
+        airtime_pct: f32,
+    },
+    Bssid {
+        ch_idx: usize,
+        ap_idx: usize,
+        bssid_idx: usize,
+    },
+}
+
+pub(crate) fn resolve_bssid_row(
+    tree: &NodeTree,
+    ch_idx: usize,
+    ap_idx: usize,
+    bssid_idx: usize,
+) -> Option<&BssidNode> {
+    tree.channels
+        .get(ch_idx)
+        .and_then(|ch| ch.physical_aps.get(ap_idx))
+        .and_then(|ap| ap.bssids.get(bssid_idx))
+}
+
+#[cfg(test)]
+pub(crate) fn build_network_rows(
+    tree: &NodeTree,
+    group_by_physical_ap: bool,
+    sort_column: NetworkSortColumn,
+    sort_descending: bool,
+) -> Vec<NetworkRow> {
+    let empty_critical = BTreeSet::new();
+    build_network_rows_with_critical(
+        tree,
+        group_by_physical_ap,
+        sort_column,
+        sort_descending,
+        &empty_critical,
+    )
+}
+
+pub(crate) fn build_network_rows_with_critical(
+    tree: &NodeTree,
+    group_by_physical_ap: bool,
+    sort_column: NetworkSortColumn,
+    sort_descending: bool,
+    critical_bssids: &BTreeSet<MacAddr>,
+) -> Vec<NetworkRow> {
+    let mut rows: Vec<NetworkRow> = Vec::new();
+    if group_by_physical_ap {
+        struct ApGroupEntry<'a> {
+            ch_idx: usize,
+            ap_idx: usize,
+            ap: &'a wifi_core::PhysicalApGroupNode,
+            bssids: Vec<(usize, &'a BssidNode)>,
+        }
+
+        let mut ap_groups: Vec<ApGroupEntry<'_>> = tree
+            .channels
+            .iter()
+            .enumerate()
+            .flat_map(|(ch_idx, ch)| {
+                ch.physical_aps.iter().enumerate().map(move |(ap_idx, ap)| {
+                    let mut ap_bssids: Vec<(usize, &BssidNode)> =
+                        ap.bssids.iter().enumerate().collect();
+                    ap_bssids.sort_by(|(_, a), (_, b)| {
+                        cmp_bssid_nodes(a, b, sort_column, sort_descending, critical_bssids)
+                    });
+                    ApGroupEntry {
+                        ch_idx,
+                        ap_idx,
+                        ap,
+                        bssids: ap_bssids,
+                    }
+                })
+            })
+            .collect();
+        ap_groups.sort_by(|a, b| match (a.bssids.first(), b.bssids.first()) {
+            (Some((_, na)), Some((_, nb))) => {
+                cmp_bssid_nodes(na, nb, sort_column, sort_descending, critical_bssids)
+                    .then_with(|| a.ap.key.cmp(&b.ap.key))
+            }
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.ap.key.cmp(&b.ap.key),
+        });
+        for entry in ap_groups {
+            if entry.ap.bssids.len() > 1 {
+                rows.push(NetworkRow::ApHeader {
+                    count: entry.ap.bssids.len(),
+                    key: entry.ap.key,
+                    ch: entry.ap.primary_channel,
+                    band: entry.ap.band,
+                    airtime_pct: entry.ap.airtime_pct_of_channel,
+                });
+            }
+            for (bssid_idx, _) in entry.bssids {
+                rows.push(NetworkRow::Bssid {
+                    ch_idx: entry.ch_idx,
+                    ap_idx: entry.ap_idx,
+                    bssid_idx,
+                });
+            }
+        }
+    } else {
+        let mut bssid_refs: Vec<(usize, usize, usize, &BssidNode)> = tree
+            .channels
+            .iter()
+            .enumerate()
+            .flat_map(|(ch_idx, ch)| {
+                ch.physical_aps
+                    .iter()
+                    .enumerate()
+                    .flat_map(move |(ap_idx, ap)| {
+                        ap.bssids
+                            .iter()
+                            .enumerate()
+                            .map(move |(bssid_idx, b)| (ch_idx, ap_idx, bssid_idx, b))
+                    })
+            })
+            .collect();
+        bssid_refs.sort_by(|(_, _, _, a), (_, _, _, b)| {
+            cmp_bssid_nodes(a, b, sort_column, sort_descending, critical_bssids)
+        });
+        for (ch_idx, ap_idx, bssid_idx, _) in bssid_refs {
+            rows.push(NetworkRow::Bssid {
+                ch_idx,
+                ap_idx,
+                bssid_idx,
+            });
+        }
+    }
+    rows
+}
+
+fn bssid_severity_rank(b: &BssidNode, critical_bssids: &BTreeSet<MacAddr>) -> u8 {
+    if critical_bssids.contains(&b.meta.bssid)
+        || b.airtime_pct_of_channel > 50.0
+        || b.counters.retry_pct() > 40.0
+    {
+        3
+    } else if b.warning_count > 0 || b.meta.security.is_weak() {
+        2
+    } else {
+        1
+    }
+}
+
+fn cmp_bssid_nodes(
+    a: &BssidNode,
+    b: &BssidNode,
+    col: NetworkSortColumn,
+    desc: bool,
+    critical_bssids: &BTreeSet<MacAddr>,
+) -> std::cmp::Ordering {
+    let ord = match col {
+        NetworkSortColumn::Status => bssid_severity_rank(a, critical_bssids)
+            .cmp(&bssid_severity_rank(b, critical_bssids))
+            .then_with(|| a.warning_count.cmp(&b.warning_count)),
+        NetworkSortColumn::Ssid => a
+            .meta
+            .ssid
+            .to_ascii_lowercase()
+            .cmp(&b.meta.ssid.to_ascii_lowercase()),
+        NetworkSortColumn::Bssid => a.meta.bssid.cmp(&b.meta.bssid),
+        NetworkSortColumn::Channel => a
+            .meta
+            .band
+            .cmp(&b.meta.band)
+            .then_with(|| a.meta.channel.cmp(&b.meta.channel))
+            .then_with(|| a.meta.channel_width_mhz.cmp(&b.meta.channel_width_mhz)),
+        NetworkSortColumn::Phy => a.meta.max_phy.cmp(&b.meta.max_phy),
+        NetworkSortColumn::Rssi => a
+            .counters
+            .avg_rssi_dbm()
+            .unwrap_or(i8::MIN)
+            .cmp(&b.counters.avg_rssi_dbm().unwrap_or(i8::MIN)),
+        NetworkSortColumn::Security => a.meta.security.label().cmp(b.meta.security.label()),
+        NetworkSortColumn::Airtime => a
+            .counters
+            .total_airtime_us
+            .cmp(&b.counters.total_airtime_us),
+    };
+    if desc { ord.reverse() } else { ord }
+}
+
+fn station_matches_filter(
+    state: &RadAirState,
+    sta: &StationProfile,
+    query: &FilterQuery,
+    time_sliced: bool,
+    active_stations: &BTreeSet<MacAddr>,
+    warn_bssids: &BTreeSet<MacAddr>,
+    wids_bssids: &BTreeSet<MacAddr>,
+) -> bool {
+    let slice_ok = !time_sliced || active_stations.contains(&sta.mac);
+    if !slice_ok {
+        return false;
+    }
+    if query.is_empty() {
+        return true;
+    }
+    let mac_str = sta.mac.to_string().to_ascii_lowercase();
+    let vendor_str = sta.vendor_short.to_ascii_lowercase();
+    let any_assoc_bssid = |pred: &FilterPredicate| {
+        sta.associated_bssids
+            .iter()
+            .any(|&b| state.eval_bssid_predicate(b, pred, warn_bssids, wids_bssids) == Some(true))
+    };
+    query
+        .eval_kleene(|pred| match pred {
+            FilterPredicate::FrameKindMatch(_)
+            | FilterPredicate::SubtypeContains(_)
+            | FilterPredicate::DecryptedOnly => None,
+            FilterPredicate::FreeText(q) => Some(
+                mac_str.contains(q)
+                    || vendor_str.contains(q)
+                    || sta
+                        .probed_ssids
+                        .iter()
+                        .any(|s| s.to_ascii_lowercase().contains(q))
+                    || any_assoc_bssid(pred),
+            ),
+            FilterPredicate::SsidContains(q) => Some(
+                sta.probed_ssids
+                    .iter()
+                    .any(|s| s.to_ascii_lowercase().contains(q))
+                    || any_assoc_bssid(pred),
+            ),
+            FilterPredicate::BssidContains(q) => Some(
+                mac_str.contains(q)
+                    || sta
+                        .associated_bssids
+                        .iter()
+                        .any(|b| b.to_string().to_ascii_lowercase().contains(q)),
+            ),
+            FilterPredicate::StationContains(q) => Some(mac_str.contains(q)),
+            FilterPredicate::VendorContains(q) => Some(vendor_str.contains(q)),
+            FilterPredicate::Channel(ch) => Some(sta.last_channel == *ch),
+            FilterPredicate::Band(b) => Some(sta.last_band == *b),
+            FilterPredicate::MinRssiDbm(min_dbm) => {
+                Some(sta.last_rssi_dbm.is_some_and(|r| r >= *min_dbm))
+            }
+            FilterPredicate::MaxRssiDbm(max_dbm) => {
+                Some(sta.last_rssi_dbm.is_some_and(|r| r <= *max_dbm))
+            }
+            _ => Some(any_assoc_bssid(pred)),
+        })
+        .unwrap_or(true)
 }
 
 fn is_vendor_ie_anomaly(rec: &VendorIeTimelineRecord) -> bool {

@@ -5,6 +5,9 @@ mod filtering;
 mod reports;
 mod worker;
 
+#[cfg(test)]
+pub(crate) use filtering::build_network_rows;
+pub(crate) use filtering::{NetworkRow, build_network_rows_with_critical, resolve_bssid_row};
 pub use reports::ReportExportOptions;
 
 #[cfg(test)]
@@ -29,7 +32,7 @@ use wifi_core::{
 
 use crate::config::RadAirConfig;
 #[cfg(test)]
-use reports::{escape_csv_cell, escape_md_cell};
+use wifi_core::{escape_csv_cell, provenance::sanitize_md_inline};
 use worker::ActiveWorker;
 
 pub const WORKER_CHANNEL_CAPACITY: usize = 4_096;
@@ -828,7 +831,17 @@ impl RadAirState {
             self.step_selection(-1);
         }
     }
+}
 
+fn cycle_index(current: Option<usize>, len: usize, delta: isize) -> usize {
+    match current {
+        Some(i) => (i as isize + delta).rem_euclid(len as isize) as usize,
+        None if delta >= 0 => 0,
+        None => len - 1,
+    }
+}
+
+impl RadAirState {
     /// Moves selection forward or backward across the active view's entity list.
     pub fn step_selection(&mut self, delta: isize) {
         if self.view_mode == ViewMode::Packets {
@@ -840,13 +853,7 @@ impl RadAirState {
                     .iter()
                     .position(|&idx| idx == sel)
             });
-            let next_pos = match current_pos {
-                Some(i) => (i as isize + delta)
-                    .rem_euclid(self.cached_packet_indices.len() as isize)
-                    as usize,
-                None if delta >= 0 => 0,
-                None => self.cached_packet_indices.len() - 1,
-            };
+            let next_pos = cycle_index(current_pos, self.cached_packet_indices.len(), delta);
             self.selected_packet_idx = Some(self.cached_packet_indices[next_pos]);
         } else if self.view_mode == ViewMode::VendorIeDetective {
             let keys: Vec<VendorIeKey> = self
@@ -862,16 +869,13 @@ impl RadAirState {
                 SelectedEntity::VendorIe(k) => keys.iter().position(|&item| item == k),
                 _ => None,
             };
-            let next_idx = match current_idx {
-                Some(i) => (i as isize + delta).rem_euclid(keys.len() as isize) as usize,
-                None if delta >= 0 => 0,
-                None => keys.len() - 1,
-            };
+            let next_idx = cycle_index(current_idx, keys.len(), delta);
             self.selected = SelectedEntity::VendorIe(keys[next_idx]);
         } else if self.view_mode == ViewMode::Networks
             && self.networks_subview == NetworksSubView::StationsProbes
         {
-            let macs: Vec<MacAddr> = crate::ui::networks_view::matching_stations(self)
+            let macs: Vec<MacAddr> = self
+                .matching_stations()
                 .into_iter()
                 .map(|p| p.mac)
                 .collect();
@@ -884,11 +888,7 @@ impl RadAirState {
                 }
                 _ => None,
             };
-            let next_idx = match current_idx {
-                Some(i) => (i as isize + delta).rem_euclid(macs.len() as isize) as usize,
-                None if delta >= 0 => 0,
-                None => macs.len() - 1,
-            };
+            let next_idx = cycle_index(current_idx, macs.len(), delta);
             self.selected = SelectedEntity::ProbeStation(macs[next_idx]);
         } else if self.view_mode == ViewMode::Treemap
             && self.drill_level == TreemapDrillLevel::AllChannels
@@ -908,11 +908,7 @@ impl RadAirState {
                 SelectedEntity::Channel(band, ch) => channels.iter().position(|&c| c == (band, ch)),
                 _ => None,
             };
-            let next_idx = match current_idx {
-                Some(i) => (i as isize + delta).rem_euclid(channels.len() as isize) as usize,
-                None if delta >= 0 => 0,
-                None => channels.len() - 1,
-            };
+            let next_idx = cycle_index(current_idx, channels.len(), delta);
             let (band, ch) = channels[next_idx];
             self.selected = SelectedEntity::Channel(band, ch);
         } else if self.view_mode == ViewMode::Treemap
@@ -933,11 +929,7 @@ impl RadAirState {
                 SelectedEntity::Client { client, .. } => clients.iter().position(|&c| c == client),
                 _ => None,
             };
-            let next_idx = match current_idx {
-                Some(i) => (i as isize + delta).rem_euclid(clients.len() as isize) as usize,
-                None if delta >= 0 => 0,
-                None => clients.len() - 1,
-            };
+            let next_idx = cycle_index(current_idx, clients.len(), delta);
             self.selected = SelectedEntity::Client {
                 bssid,
                 client: clients[next_idx],
@@ -947,7 +939,7 @@ impl RadAirState {
                 (ViewMode::Networks, _) => {
                     let critical_bssids =
                         wifi_core::ObservationEngine::critical_bssids(&self.snapshot.observations);
-                    let rows = crate::ui::networks_view::build_network_rows_with_critical(
+                    let rows = build_network_rows_with_critical(
                         &self.snapshot.tree,
                         self.networks_subview == NetworksSubView::GroupedAp,
                         self.sort_column,
@@ -956,18 +948,13 @@ impl RadAirState {
                     );
                     rows.into_iter()
                         .filter_map(|row| match row {
-                            crate::ui::networks_view::NetworkRow::Bssid {
+                            NetworkRow::Bssid {
                                 ch_idx,
                                 ap_idx,
                                 bssid_idx,
-                            } => crate::ui::networks_view::resolve_bssid_row(
-                                &self.snapshot.tree,
-                                ch_idx,
-                                ap_idx,
-                                bssid_idx,
-                            )
-                            .map(|b| b.meta.bssid),
-                            crate::ui::networks_view::NetworkRow::ApHeader { .. } => None,
+                            } => resolve_bssid_row(&self.snapshot.tree, ch_idx, ap_idx, bssid_idx)
+                                .map(|b| b.meta.bssid),
+                            NetworkRow::ApHeader { .. } => None,
                         })
                         .collect()
                 }
@@ -1009,11 +996,7 @@ impl RadAirState {
                 SelectedEntity::Bssid(b) => bssids.iter().position(|&item| item == b),
                 _ => None,
             };
-            let next_idx = match current_idx {
-                Some(i) => (i as isize + delta).rem_euclid(bssids.len() as isize) as usize,
-                None if delta >= 0 => 0,
-                None => bssids.len() - 1,
-            };
+            let next_idx = cycle_index(current_idx, bssids.len(), delta);
             self.selected = SelectedEntity::Bssid(bssids[next_idx]);
         }
     }

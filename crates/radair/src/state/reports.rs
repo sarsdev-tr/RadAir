@@ -8,7 +8,8 @@ use wifi_capture::{ActionableCaptureError, offline};
 use wifi_core::{
     MacPseudonymizer, ProvenanceMetadata, VendorIeTimelineRecord, WhatIfScenarioReport,
     anonymize_macs_in_text, build_prescription_report, compute_unexplained_occupancy,
-    confidence_for_channel, confidence_for_trace, format_mac_opt,
+    confidence_for_channel, confidence_for_trace, escape_csv_cell, escape_json_string,
+    format_mac_opt,
     json_min::finite_f32,
     provenance::{md_code_span, sanitize_md_inline},
 };
@@ -30,6 +31,19 @@ pub fn build_pseudonymizer(opts: &ReportExportOptions) -> Option<MacPseudonymize
     opts.anonymize_key
         .as_deref()
         .map(|k| MacPseudonymizer::new(k, opts.keep_oui))
+}
+
+struct AuditReportData<'a> {
+    pseudo: Option<MacPseudonymizer>,
+    prov: ProvenanceMetadata,
+    tree: &'a wifi_core::NodeTree,
+    bssids: Vec<&'a wifi_core::BssidNode>,
+    vendor_anomalies: Vec<(String, String, String)>,
+    clusters: Vec<wifi_core::FingerprintCluster>,
+    trace_conf: wifi_core::ConfidenceBadgeInfo,
+    unexplained: wifi_core::UnexplainedOccupancyReport,
+    prescriptions: wifi_core::PrescriptionReport,
+    filter_label: &'a str,
 }
 
 fn esc_html(s: &str) -> String {
@@ -227,7 +241,7 @@ impl RadAirState {
                 rec.key.oui[0], rec.key.oui[1], rec.key.oui[2]
             );
             let sig_json = match rec.signature_name.as_deref() {
-                Some(s) => format!("\"{}\"", escape_json_str(s)),
+                Some(s) => format!("\"{}\"", escape_json_string(s)),
                 None => "null".to_owned(),
             };
             let offsets: Vec<String> = rec
@@ -238,17 +252,17 @@ impl RadAirState {
             let ascii_json: Vec<String> = rec
                 .ascii_strings
                 .iter()
-                .map(|s| format!("\"{}\"", escape_json_str(s)))
+                .map(|s| format!("\"{}\"", escape_json_string(s)))
                 .collect();
             writeln!(
                 w,
                 "{{\"bssid\":\"{}\",\"oui\":\"{}\",\"vendor_name\":\"{}\",\"vendor_type\":\"{}\",\"signature_name\":{},\"category\":\"{}\",\"seen_count\":{},\"min_len\":{},\"max_len\":{},\"has_mutation\":{},\"mutating_offsets\":[{}],\"entropy_bits\":{:.3},\"ascii_strings\":[{}]}}",
-                escape_json_str(&bssid_s),
-                escape_json_str(&oui_s),
-                escape_json_str(&rec.vendor_name),
-                escape_json_str(&rec.key.vendor_type_label()),
+                escape_json_string(&bssid_s),
+                escape_json_string(&oui_s),
+                escape_json_string(&rec.vendor_name),
+                escape_json_string(&rec.key.vendor_type_label()),
                 sig_json,
-                escape_json_str(&rec.category),
+                escape_json_string(&rec.category),
                 rec.seen_count,
                 rec.min_len,
                 rec.max_len,
@@ -297,7 +311,11 @@ impl RadAirState {
         }
     }
 
-    pub fn build_prescription_report_markdown(&self, opts: &ReportExportOptions) -> String {
+    /// Builds the ranked remediation prescriptions report for the active time slice.
+    pub fn build_prescription_report(
+        &self,
+        opts: &ReportExportOptions,
+    ) -> wifi_core::PrescriptionReport {
         let pseudo = build_pseudonymizer(opts);
         let prov = self.build_provenance(opts);
         build_prescription_report(
@@ -308,43 +326,9 @@ impl RadAirState {
             prov,
             pseudo.as_ref(),
         )
-        .to_markdown()
     }
 
-    pub fn build_prescription_report_html(&self, opts: &ReportExportOptions) -> String {
-        let pseudo = build_pseudonymizer(opts);
-        let prov = self.build_provenance(opts);
-        build_prescription_report(
-            &self.snapshot,
-            &self.analyzer.store,
-            self.time_range_start_us,
-            self.time_range_end_us,
-            prov,
-            pseudo.as_ref(),
-        )
-        .to_html()
-    }
-
-    pub fn build_prescription_report_json(&self, opts: &ReportExportOptions) -> String {
-        let pseudo = build_pseudonymizer(opts);
-        let prov = self.build_provenance(opts);
-        build_prescription_report(
-            &self.snapshot,
-            &self.analyzer.store,
-            self.time_range_start_us,
-            self.time_range_end_us,
-            prov,
-            pseudo.as_ref(),
-        )
-        .to_json()
-    }
-
-    /// Generates an HTML RF Health & Vendor-IE Audit Report for the current snapshot.
-    pub fn build_audit_report_html(&self) -> String {
-        self.build_audit_report_html_with_opts(&ReportExportOptions::default())
-    }
-
-    pub fn build_audit_report_html_with_opts(&self, opts: &ReportExportOptions) -> String {
+    fn collect_audit_report_data<'a>(&'a self, opts: &ReportExportOptions) -> AuditReportData<'a> {
         let pseudo = build_pseudonymizer(opts);
         let prov = self.build_provenance(opts);
         let tree = &self.snapshot.tree;
@@ -367,6 +351,53 @@ impl RadAirState {
             prov.clone(),
             pseudo.as_ref(),
         );
+        let filter_label = if self.filter_text.is_empty() {
+            "None"
+        } else {
+            &self.filter_text
+        };
+        AuditReportData {
+            pseudo,
+            prov,
+            tree,
+            bssids,
+            vendor_anomalies,
+            clusters,
+            trace_conf,
+            unexplained,
+            prescriptions,
+            filter_label,
+        }
+    }
+
+    /// Generates an HTML RF Health & Vendor-IE Audit Report for the current snapshot.
+    pub fn build_audit_report_html(&self) -> String {
+        self.build_audit_report_html_with_opts(&ReportExportOptions::default())
+    }
+
+    pub fn build_audit_report_html_with_opts(&self, opts: &ReportExportOptions) -> String {
+        let data = self.collect_audit_report_data(opts);
+        let (
+            pseudo,
+            prov,
+            tree,
+            bssids,
+            vendor_anomalies,
+            clusters,
+            trace_conf,
+            unexplained,
+            prescriptions,
+        ) = (
+            &data.pseudo,
+            &data.prov,
+            data.tree,
+            &data.bssids,
+            &data.vendor_anomalies,
+            &data.clusters,
+            data.trace_conf,
+            &data.unexplained,
+            &data.prescriptions,
+        );
 
         let mut channels_html = String::new();
         for ch in &tree.channels {
@@ -384,7 +415,7 @@ impl RadAirState {
         }
 
         let mut bssids_html = String::new();
-        for b in &bssids {
+        for b in bssids {
             let bssid_s = format_mac_opt(b.meta.bssid, pseudo.as_ref());
             bssids_html.push_str(&format!(
                 "<tr><td><code>{}</code></td><td>{}</td><td>CH {} ({} MHz)</td><td>{}</td><td>{:.1}%</td><td>{:.1}%</td><td>{}</td></tr>\n",
@@ -460,7 +491,7 @@ impl RadAirState {
             String::from("<p>No Vendor IE (0xDD) anomalies detected for this slice.</p>")
         } else {
             let mut rows_html = String::new();
-            for (bssid, vendor_label, summary) in &vendor_anomalies {
+            for (bssid, vendor_label, summary) in vendor_anomalies {
                 rows_html.push_str(&format!(
                     "<tr><td><code>{}</code></td><td>{}</td><td>{}</td></tr>\n",
                     esc_html(bssid),
@@ -479,7 +510,7 @@ impl RadAirState {
             )
         } else {
             let mut rows_html = String::new();
-            for cl in &clusters {
+            for cl in clusters {
                 let macs: Vec<String> = cl
                     .macs
                     .iter()
@@ -564,27 +595,27 @@ impl RadAirState {
     }
 
     pub fn build_audit_report_markdown_with_opts(&self, opts: &ReportExportOptions) -> String {
-        let pseudo = build_pseudonymizer(opts);
-        let prov = self.build_provenance(opts);
-        let tree = &self.snapshot.tree;
-        let bssids = tree.all_bssids();
-        let vendor_anomalies = self.vendor_ie_anomaly_rows_with_pseudo(pseudo.as_ref());
-        let clusters = self.matching_fingerprint_clusters();
-        let trace_conf = confidence_for_trace(&self.snapshot.quality);
-        let unexplained = compute_unexplained_occupancy(
-            &self.snapshot,
-            &self.analyzer.store,
-            self.time_range_start_us,
-            self.time_range_end_us,
-            &self.analyzer.effective_dwell_segments(),
-        );
-        let prescriptions = build_prescription_report(
-            &self.snapshot,
-            &self.analyzer.store,
-            self.time_range_start_us,
-            self.time_range_end_us,
-            prov.clone(),
-            pseudo.as_ref(),
+        let data = self.collect_audit_report_data(opts);
+        let (
+            pseudo,
+            prov,
+            tree,
+            bssids,
+            vendor_anomalies,
+            clusters,
+            trace_conf,
+            unexplained,
+            prescriptions,
+        ) = (
+            &data.pseudo,
+            &data.prov,
+            data.tree,
+            &data.bssids,
+            &data.vendor_anomalies,
+            &data.clusters,
+            data.trace_conf,
+            &data.unexplained,
+            &data.prescriptions,
         );
 
         let mut md = String::new();
@@ -594,11 +625,7 @@ impl RadAirState {
             "- **Source:** {}\n- **Frames:** {}\n- **Filter:** {}\n- **Channels:** {} | **BSSIDs:** {} | **Alerts:** {} | **0xDD Anomalies:** {}",
             sanitize_md_inline(&self.source_label),
             tree.total_packets,
-            md_code_span(if self.filter_text.is_empty() {
-                "None"
-            } else {
-                &self.filter_text
-            }),
+            md_code_span(data.filter_label),
             tree.channels.len(),
             bssids.len(),
             self.snapshot.observations.len(),
@@ -676,7 +703,7 @@ impl RadAirState {
                 let _ = writeln!(
                     md,
                     "| {} | {:.1}% | {} | {} | {:.1}% |",
-                    escape_md_cell(&ch_label),
+                    sanitize_md_inline(&ch_label),
                     ch.utilization_pct,
                     ch.physical_aps.len(),
                     ch.counters.packet_count,
@@ -697,13 +724,13 @@ impl RadAirState {
                 let _ = writeln!(
                     md,
                     "| {} | {:.1}% | {:.1}% | {:.1} | {:.1}% | {} | {} |",
-                    escape_md_cell(&ch_label),
+                    sanitize_md_inline(&ch_label),
                     c.qbss_median_util_pct,
                     c.computed_util_pct,
                     c.unexplained_pct,
                     c.est_loss_pct,
-                    escape_md_cell(c.confidence.label()),
-                    escape_md_cell(c.diagnostic_note),
+                    sanitize_md_inline(c.confidence.label()),
+                    sanitize_md_inline(c.diagnostic_note),
                 );
             }
             let _ = writeln!(md);
@@ -713,16 +740,16 @@ impl RadAirState {
             md,
             "## BSSIDs & Channels\n\n| BSSID | SSID | Channel | Security | Airtime | Retry % | Alerts |\n| --- | --- | --- | --- | ---: | ---: | ---: |"
         );
-        for b in &bssids {
+        for b in bssids {
             let bssid_s = format_mac_opt(b.meta.bssid, pseudo.as_ref());
             let ch_label = format!("CH {} ({} MHz)", b.meta.channel, b.meta.channel_width_mhz);
             let _ = writeln!(
                 md,
                 "| `{}` | {} | {} | {} | {:.1}% | {:.1}% | {} |",
-                escape_md_cell(&bssid_s),
-                escape_md_cell(&b.meta.ssid),
-                escape_md_cell(&ch_label),
-                escape_md_cell(b.meta.security.label()),
+                sanitize_md_inline(&bssid_s),
+                sanitize_md_inline(&b.meta.ssid),
+                sanitize_md_inline(&ch_label),
+                sanitize_md_inline(b.meta.security.label()),
                 b.airtime_pct_of_channel,
                 b.counters.retry_pct(),
                 b.warning_count,
@@ -740,13 +767,13 @@ impl RadAirState {
                 md,
                 "| BSSID | OUI / Vendor | Summary |\n| --- | --- | --- |"
             );
-            for (bssid, vendor_label, summary) in &vendor_anomalies {
+            for (bssid, vendor_label, summary) in vendor_anomalies {
                 let _ = writeln!(
                     md,
                     "| `{}` | {} | {} |",
-                    escape_md_cell(bssid),
-                    escape_md_cell(vendor_label),
-                    escape_md_cell(summary),
+                    sanitize_md_inline(bssid),
+                    sanitize_md_inline(vendor_label),
+                    sanitize_md_inline(summary),
                 );
             }
         }
@@ -762,7 +789,7 @@ impl RadAirState {
                 md,
                 "| IE Fingerprint | MAC Count | Clustered MACs | Probed SSIDs |\n| --- | ---: | --- | --- |"
             );
-            for cl in &clusters {
+            for cl in clusters {
                 let macs: Vec<String> = cl
                     .macs
                     .iter()
@@ -771,11 +798,11 @@ impl RadAirState {
                 let _ = writeln!(
                     md,
                     "| `{}` | {} ({} LAA) | {} | {} |",
-                    escape_md_cell(&cl.fingerprint),
+                    sanitize_md_inline(&cl.fingerprint),
                     cl.macs.len(),
                     cl.randomized_count,
-                    escape_md_cell(&macs.join(", ")),
-                    escape_md_cell(&cl.shared_probed_ssids.join(", ")),
+                    sanitize_md_inline(&macs.join(", ")),
+                    sanitize_md_inline(&cl.shared_probed_ssids.join(", ")),
                 );
             }
         }
@@ -788,33 +815,28 @@ impl RadAirState {
     }
 
     pub fn build_audit_report_json_with_opts(&self, opts: &ReportExportOptions) -> String {
-        let pseudo = build_pseudonymizer(opts);
-        let prov = self.build_provenance(opts);
-        let tree = &self.snapshot.tree;
-        let bssids = tree.all_bssids();
-        let vendor_anomalies = self.vendor_ie_anomaly_rows_with_pseudo(pseudo.as_ref());
-        let clusters = self.matching_fingerprint_clusters();
-        let trace_conf = confidence_for_trace(&self.snapshot.quality);
-        let unexplained = compute_unexplained_occupancy(
-            &self.snapshot,
-            &self.analyzer.store,
-            self.time_range_start_us,
-            self.time_range_end_us,
-            &self.analyzer.effective_dwell_segments(),
+        let data = self.collect_audit_report_data(opts);
+        let (
+            pseudo,
+            prov,
+            tree,
+            bssids,
+            vendor_anomalies,
+            clusters,
+            trace_conf,
+            unexplained,
+            prescriptions,
+        ) = (
+            &data.pseudo,
+            &data.prov,
+            data.tree,
+            &data.bssids,
+            &data.vendor_anomalies,
+            &data.clusters,
+            data.trace_conf,
+            &data.unexplained,
+            &data.prescriptions,
         );
-        let prescriptions = build_prescription_report(
-            &self.snapshot,
-            &self.analyzer.store,
-            self.time_range_start_us,
-            self.time_range_end_us,
-            prov.clone(),
-            pseudo.as_ref(),
-        );
-        let filter_val = if self.filter_text.is_empty() {
-            "None"
-        } else {
-            &self.filter_text
-        };
 
         let mut out = String::new();
         let _ = writeln!(out, "{{");
@@ -822,12 +844,12 @@ impl RadAirState {
             out,
             "  \"provenance\": {},\n  \"source\": \"{}\",\n  \"total_packets\": {},\n  \"filter\": \"{}\",\n  \"spilled_raw_packets\": {},\n  \"eapol_handshakes\": {},\n  \"confidence\": \"{}\",\n  \"measurement_quality\": {},",
             prov.to_json_object(),
-            escape_json_str(&self.source_label),
+            escape_json_string(&self.source_label),
             tree.total_packets,
-            escape_json_str(filter_val),
+            escape_json_string(data.filter_label),
             0u64,
             self.analyzer.wpa_decryptor.handshakes_captured,
-            escape_json_str(trace_conf.label),
+            escape_json_string(trace_conf.label),
             self.snapshot.quality.to_json_object(pseudo.as_ref()),
         );
 
@@ -843,10 +865,10 @@ impl RadAirState {
             let _ = writeln!(
                 out,
                 "    {{\"severity\": \"{}\", \"title\": \"{}\", \"reason\": \"{}\", \"recommendation\": \"{}\"}}{comma}",
-                escape_json_str(obs.severity.label()),
-                escape_json_str(&title),
-                escape_json_str(&reason),
-                escape_json_str(&obs.recommendation),
+                escape_json_string(obs.severity.label()),
+                escape_json_string(&title),
+                escape_json_string(&reason),
+                escape_json_string(&obs.recommendation),
             );
         }
         let _ = writeln!(out, "  ],");
@@ -859,12 +881,12 @@ impl RadAirState {
                 out,
                 "    {{\"channel\": {}, \"band\": \"{}\", \"utilization_pct\": {:.2}, \"physical_aps\": {}, \"frames\": {}, \"retry_pct\": {:.2}, \"confidence\": \"{}\"}}{comma}",
                 ch.channel,
-                escape_json_str(ch.band.label()),
+                escape_json_string(ch.band.label()),
                 finite_f32(ch.utilization_pct),
                 ch.physical_aps.len(),
                 ch.counters.packet_count,
                 finite_f32(ch.counters.retry_pct()),
-                escape_json_str(ch_conf.label),
+                escape_json_string(ch_conf.label),
             );
         }
         let _ = writeln!(out, "  ],");
@@ -883,12 +905,12 @@ impl RadAirState {
             let _ = writeln!(
                 out,
                 "    {{\"bssid\": \"{}\", \"ssid\": \"{}\", \"channel\": {}, \"width_mhz\": {}, \"security\": \"{}\", \"phy\": \"{}\", \"airtime_pct\": {:.2}, \"retry_pct\": {:.2}, \"warnings\": {}}}{comma}",
-                escape_json_str(&bssid_s),
-                escape_json_str(&b.meta.ssid),
+                escape_json_string(&bssid_s),
+                escape_json_string(&b.meta.ssid),
                 b.meta.channel,
                 b.meta.channel_width_mhz,
-                escape_json_str(b.meta.security.label()),
-                escape_json_str(b.meta.max_phy.short_label()),
+                escape_json_string(b.meta.security.label()),
+                escape_json_string(b.meta.max_phy.short_label()),
                 finite_f32(b.airtime_pct_of_channel),
                 finite_f32(b.counters.retry_pct()),
                 b.warning_count,
@@ -906,9 +928,9 @@ impl RadAirState {
             let _ = writeln!(
                 out,
                 "    {{\"bssid\": \"{}\", \"vendor\": \"{}\", \"summary\": \"{}\"}}{comma}",
-                escape_json_str(bssid),
-                escape_json_str(vendor_label),
-                escape_json_str(summary),
+                escape_json_string(bssid),
+                escape_json_string(vendor_label),
+                escape_json_string(summary),
             );
         }
         let _ = writeln!(out, "  ],");
@@ -924,11 +946,11 @@ impl RadAirState {
             let _ = writeln!(
                 out,
                 "    {{\"fingerprint\": \"{}\", \"mac_count\": {}, \"randomized_count\": {}, \"macs\": \"{}\", \"probed_ssids\": \"{}\"}}{comma}",
-                escape_json_str(&cl.fingerprint),
+                escape_json_string(&cl.fingerprint),
                 cl.macs.len(),
                 cl.randomized_count,
-                escape_json_str(&macs.join(", ")),
-                escape_json_str(&cl.shared_probed_ssids.join(", ")),
+                escape_json_string(&macs.join(", ")),
+                escape_json_string(&cl.shared_probed_ssids.join(", ")),
             );
         }
         let _ = write!(out, "  ]\n}}\n");
@@ -941,21 +963,21 @@ impl RadAirState {
     }
 
     pub fn build_audit_report_csv_with_opts(&self, opts: &ReportExportOptions) -> String {
-        let pseudo = build_pseudonymizer(opts);
-        let tree = &self.snapshot.tree;
-        let clusters = self.matching_fingerprint_clusters();
-        let trace_conf = confidence_for_trace(&self.snapshot.quality);
-        let q = &self.snapshot.quality;
-        let unexplained = compute_unexplained_occupancy(
-            &self.snapshot,
-            &self.analyzer.store,
-            self.time_range_start_us,
-            self.time_range_end_us,
-            &self.analyzer.effective_dwell_segments(),
+        let data = self.collect_audit_report_data(opts);
+        let (pseudo, prov, tree, bssids, vendor_anomalies, clusters, trace_conf, unexplained) = (
+            &data.pseudo,
+            &data.prov,
+            data.tree,
+            &data.bssids,
+            &data.vendor_anomalies,
+            &data.clusters,
+            data.trace_conf,
+            &data.unexplained,
         );
+        let q = &self.snapshot.quality;
 
         let mut csv = if opts.include_csv_comments {
-            self.build_provenance(opts).to_csv_comment_header()
+            prov.to_csv_comment_header()
         } else {
             String::new()
         };
@@ -1001,7 +1023,7 @@ impl RadAirState {
                 escape_csv_cell(c.diagnostic_note),
             );
         }
-        for b in tree.all_bssids() {
+        for b in bssids {
             let bssid_s = format_mac_opt(b.meta.bssid, pseudo.as_ref());
             let _ = writeln!(
                 csv,
@@ -1027,18 +1049,16 @@ impl RadAirState {
                 escape_csv_cell(&format!("{reason} Next: {}", obs.recommendation)),
             );
         }
-        for (bssid, vendor_label, summary) in
-            self.vendor_ie_anomaly_rows_with_pseudo(pseudo.as_ref())
-        {
+        for (bssid, vendor_label, summary) in vendor_anomalies {
             let _ = writeln!(
                 csv,
                 "VENDOR_IE_0XDD,{},{},,,,,,{}",
-                escape_csv_cell(&bssid),
-                escape_csv_cell(&vendor_label),
-                escape_csv_cell(&summary),
+                escape_csv_cell(bssid),
+                escape_csv_cell(vendor_label),
+                escape_csv_cell(summary),
             );
         }
-        for cl in &clusters {
+        for cl in clusters {
             let macs: Vec<String> = cl
                 .macs
                 .iter()
@@ -1116,16 +1136,4 @@ impl RadAirState {
             }
         }
     }
-}
-
-pub(crate) fn escape_json_str(s: &str) -> String {
-    wifi_core::escape_json_string(s)
-}
-
-pub(crate) fn escape_csv_cell(s: &str) -> String {
-    wifi_core::escape_csv_cell(s)
-}
-
-pub(crate) fn escape_md_cell(s: &str) -> String {
-    sanitize_md_inline(s)
 }

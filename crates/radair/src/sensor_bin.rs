@@ -18,15 +18,23 @@ fn write_stdout_graceful(text: &str) {
 fn print_help() {
     let help = format!(
         "RadAir Sensor {} -- Unattended GUI-free 802.11 RF Telemetry Sensor\n\n\
-         USAGE:\n  radair-sensor sensor --iface IFACE [--channel N[/WIDTH] | --hop all|2.4g|5g|6g] [--interval SECS] [--max-intervals N] [--max-days DAYS] --out DIR [--deterministic]\n  radair-sensor sensor --replay <TRACE|--sample> [--interval SECS] [--max-intervals N] [--max-days DAYS] --out DIR [--deterministic]\n  radair-sensor trend <DIR> [--period daily|weekly] [--format md|csv|json] [--out PATH] [--deterministic]\n  radair-sensor capture --iface IFACE [--channel N[/WIDTH] | --hop all|2.4g|5g|6g] [--duration SECS] --out PATH\n  radair-sensor capture-multi --spec IFACE:PLAN [--spec IFACE2:PLAN2 ...] [--duration SECS] --out PATH [--dedup-window-us US]\n  radair-sensor merge <IN1> <IN2> [...] --out PATH [--dedup-window-us US] [--format md|json]\n  radair-sensor bench-gen [--frames N --out PATH] [--sample-out PATH] [--multi-phy-out PATH] [--vendor-ie-pair STATIC MUTATING] [--whatif-pair BEFORE AFTER]\n\n\
+         USAGE:\n{}\n\
          OPTIONS:\n  -h, --help      Print help information\n  -V, --version   Print version and GPL-3.0-or-later notice\n",
-        env!("CARGO_PKG_VERSION")
+        env!("CARGO_PKG_VERSION"),
+        sensor::usage_lines("radair-sensor"),
     );
     write_stdout_graceful(&help);
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(sub) = args.get(1).map(String::as_str)
+        && args[2..].iter().any(|a| a == "-h" || a == "--help")
+        && let Some(help) = sensor::subcommand_help("radair-sensor", sub)
+    {
+        write_stdout_graceful(&help);
+        return;
+    }
     match args.get(1).map(String::as_str) {
         None | Some("-h" | "--help" | "help") => {
             print_help();

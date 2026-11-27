@@ -2,6 +2,7 @@
 pub mod empty_state;
 pub mod help_text;
 pub mod inspector;
+pub mod modals;
 pub mod networks_view;
 pub mod packets_view;
 pub mod spectrum_view;

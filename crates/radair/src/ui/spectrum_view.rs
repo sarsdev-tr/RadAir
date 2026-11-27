@@ -12,7 +12,9 @@ use wifi_core::{Band, BssidNode, MacAddr, confidence_for_channel};
 use crate::state::{RadAirState, SelectedEntity};
 use crate::theme::ThemeTokens;
 use crate::ui::help_text::{MetricHelpKey, help_text};
-use crate::ui::widgets::{confidence_badge, explain_banner, industrial_button, status_badge};
+use crate::ui::widgets::{
+    confidence_badge, explain_banner, industrial_button, status_badge, truncate_label,
+};
 
 /// Computes the IEEE 802.11 center frequency in MHz for `(band, channel)`.
 pub fn channel_center_freq_mhz(band: Band, channel: u8) -> Option<f32> {
@@ -738,16 +740,6 @@ fn show_rssi_sparkline(ui: &mut Ui, state: &RadAirState) {
             FontId::monospace(10.5),
             ThemeTokens::TEXT_SECONDARY,
         );
-    }
-}
-
-fn truncate_label(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_owned()
-    } else {
-        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
     }
 }
 

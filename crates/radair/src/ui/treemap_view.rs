@@ -13,7 +13,9 @@ use wifi_core::{
 use crate::state::{RadAirState, SelectedEntity, TreemapColorMode, TreemapDrillLevel};
 use crate::theme::ThemeTokens;
 use crate::ui::help_text::{MetricHelpKey, help_text};
-use crate::ui::widgets::{confidence_badge, explain_banner, industrial_button, status_badge};
+use crate::ui::widgets::{
+    confidence_badge, explain_banner, industrial_button, status_badge, truncate_label,
+};
 
 #[derive(Clone)]
 enum CellTarget {
@@ -969,13 +971,4 @@ fn build_treemap_items(
         }
     }
     items
-}
-
-fn truncate_label(s: &str, max_chars: usize) -> String {
-    if max_chars <= 3 || s.chars().count() <= max_chars {
-        return s.to_owned();
-    }
-    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-    out.push('…');
-    out
 }
