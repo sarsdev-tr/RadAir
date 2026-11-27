@@ -25,16 +25,17 @@ These rules apply to all coding agents and contributors working in this reposito
 
 ## 3. Single-source changelog and user-first release notes
 
+- Follow [`docs/RELEASE_NOTES_STYLE.md`](docs/RELEASE_NOTES_STYLE.md) for all entries in `CHANGELOG.md` and documentation prose.
 - `CHANGELOG.md` is the canonical source for release notes. `.github/workflows/release.yml` automatically extracts the matching `## [X.Y.Z]` section from `CHANGELOG.md` when no `docs/RELEASE_NOTES_vX.Y.Z.md` file exists. Do not create new `docs/RELEASE_NOTES_v*.md` files for future versions unless the user explicitly requests a standalone file.
 - Write every release entry in two layers:
-  1. `### Highlights` (or `## What changed for users`): 3 to 5 plain-language bullets explaining what changed from an operator or end-user perspective (problems solved, visible behavior changes, platform impact) without requiring the reader to know internal function or struct names.
-  2. `### Changed`, `### Fixed`, `### Added`, `### Security`: concise technical bullets naming the affected crates, functions, flags, and regression tests for contributors.
+  1. `### Highlights`: 3 to 5 plain-language bullets explaining what changed from an operator or end-user perspective (problems solved, visible behavior changes, platform impact) without requiring the reader to know internal function or struct names.
+  2. `### Added`, `### Changed`, `### Deprecated`, `### Removed`, `### Fixed`, `### Security` (in that fixed order, omitting empty sections): concise technical bullets naming the affected crates, functions, flags, and regression tests for contributors.
 - Follow the `blader/humanizer` writing rules across all English prose (`CHANGELOG.md`, `README.md`, `SECURITY.md`, `docs/*.md`):
   - Strict ASCII characters only.
   - Sentence-case markdown headings.
   - No em dashes, en dashes, or spaced double-hyphens (` -- `) in prose outside code spans.
   - No `- **Bold Label:**` lead-ins on bullet items in newly written prose.
-  - No stock AI filler words (`delve`, `robust`, `seamless`, `comprehensive`, `leverage`, `streamline`, `elevate`, `bolster`, `ensure`, `utilize`, `harness`, `landscape`, `underscore`, `testament`, `pivotal`, `crucial`, `vital`, `foster`, `intricate`).
+  - No stock AI filler words (`delve`, `robust`, `seamless`, `comprehensive`, `leverage`, `streamline`, `elevate`, `bolster`, `ensure`, `utilize`, `harness`, `landscape`, `underscore`, `testament`, `pivotal`, `crucial`, `vital`, `foster`, `intricate`, `tapestry`, `realm`, `beacon`, `showcase`, `navigate`).
 
 ## 4. Verification and credential safety
 
