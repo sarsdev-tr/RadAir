@@ -24,7 +24,6 @@ category = "QoS"
 summary = "IEEE 802.11e QoS / U-APSD power save and Access Category EDCA parameters"
 fields = [
   { name = "OUI Type", offset = 0, kind = "u8", description = "0x02 = WMM/WME" },
-  { name = "WMM Subtype", offset = 1, kind = "u8", description = "0x00 = Info, 0x01 = Parameter" },
   { name = "WMM Version", offset = 2, kind = "u8", description = "WMM specification version (0x01)" },
   { name = "QoS Info", offset = 3, kind = "bitmask", description = "Parameter Set Count (bits 0..3) and U-APSD support (bit 7)" },
   { name = "U-APSD Supported", offset = 3, bitmask = 0x80, kind = "bool_bit", description = "AP supports Unscheduled Automatic Power Save Delivery" },
