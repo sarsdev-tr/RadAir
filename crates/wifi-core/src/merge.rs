@@ -5,20 +5,18 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read};
+use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use pcap_file::DataLink;
-use pcap_file::pcap::PcapReader;
 use pcap_file::pcapng::blocks::enhanced_packet::EnhancedPacketBlock;
 use pcap_file::pcapng::blocks::interface_description::{
     InterfaceDescriptionBlock, InterfaceDescriptionOption,
 };
 use pcap_file::pcapng::blocks::section_header::{SectionHeaderBlock, SectionHeaderOption};
-use pcap_file::pcapng::{Block, PcapNgBlock, PcapNgReader, PcapNgWriter};
+use pcap_file::pcapng::{PcapNgBlock, PcapNgWriter};
 
-use crate::PcapNgIfaceMeta;
 use crate::ieee80211::parse_80211_frame;
 use crate::json_min::{escape_json_string, finite_f32};
 use crate::loss::SequenceLossTracker;
@@ -149,22 +147,9 @@ fn read_source_packets(
 ) -> Result<Vec<LoadedPacket>, String> {
     let file = File::open(&spec.path)
         .map_err(|e| format!("Failed to open merge source '{}': {e}", spec.path.display()))?;
-    let mut peek = [0u8; 4];
-    let mut raw_reader = BufReader::new(file);
-    let n = raw_reader
-        .read(&mut peek)
-        .map_err(|e| format!("Failed to read header of '{}': {e}", spec.path.display()))?;
-    if n < 4 {
-        return Err(format!(
-            "Capture file '{}' is too short.",
-            spec.path.display()
-        ));
-    }
-    let is_pcapng = peek == [0x0A, 0x0D, 0x0D, 0x0A];
-    let chained = std::io::Cursor::new(peek).chain(raw_reader);
-
     let mut out = Vec::new();
-    let mut push_raw = |ts_us: u64, data: Vec<u8>| {
+    crate::visit_capture_reader(BufReader::new(file), |ts_us, raw| {
+        let data = raw.to_vec();
         let seq_in_adapter = out.len() as u64;
         let parsed = parse_80211_frame(&data, ts_us, None).ok();
         let bssid_tsf = parsed
@@ -194,78 +179,8 @@ fn read_source_packets(
             bssid_tsf,
             dedup_key,
         });
-    };
-
-    if is_pcapng {
-        let mut ng = PcapNgReader::new(chained)
-            .map_err(|e| format!("Invalid PCAPNG stream '{}': {e}", spec.path.display()))?;
-        let mut ifaces: Vec<PcapNgIfaceMeta> = Vec::new();
-        while let Some(block_res) = ng.next_block() {
-            let block = block_res
-                .map_err(|e| format!("Corrupt block in '{}': {e}", spec.path.display()))?;
-            match block {
-                Block::SectionHeader(_) => ifaces.clear(),
-                Block::InterfaceDescription(idb) => ifaces.push(PcapNgIfaceMeta::from_idb(&idb)),
-                Block::EnhancedPacket(epb) => {
-                    let iface = if ifaces.is_empty() {
-                        PcapNgIfaceMeta {
-                            linktype: DataLink::IEEE802_11_RADIOTAP,
-                            tsresol: None,
-                            tsoffset_s: 0,
-                        }
-                    } else {
-                        *ifaces.get(epb.interface_id as usize).ok_or_else(|| {
-                            format!(
-                                "Source '{}' references unknown interface_id {}.",
-                                spec.path.display(),
-                                epb.interface_id
-                            )
-                        })?
-                    };
-                    if iface.linktype != DataLink::IEEE802_11_RADIOTAP {
-                        return Err(format!(
-                            "Source '{}' interface {} is {:?}, expected IEEE802_11_RADIOTAP.",
-                            spec.path.display(),
-                            epb.interface_id,
-                            iface.linktype
-                        ));
-                    }
-                    let raw_ticks = epb.timestamp.as_nanos().min(u128::from(u64::MAX)) as u64;
-                    let ts_us = iface.epb_ts_us(raw_ticks);
-                    push_raw(ts_us, epb.data.into_owned());
-                }
-                Block::SimplePacket(spb) => {
-                    if let Some(iface0) = ifaces.first()
-                        && iface0.linktype != DataLink::IEEE802_11_RADIOTAP
-                    {
-                        return Err(format!(
-                            "Source '{}' interface 0 is {:?}, expected IEEE802_11_RADIOTAP.",
-                            spec.path.display(),
-                            iface0.linktype
-                        ));
-                    }
-                    push_raw(0, spb.data.into_owned());
-                }
-                _ => {}
-            }
-        }
-    } else {
-        let mut pcap = PcapReader::new(chained)
-            .map_err(|e| format!("Invalid PCAP header '{}': {e}", spec.path.display()))?;
-        if pcap.header().datalink != DataLink::IEEE802_11_RADIOTAP {
-            return Err(format!(
-                "Source '{}' datalink {:?} is not IEEE802_11_RADIOTAP.",
-                spec.path.display(),
-                pcap.header().datalink
-            ));
-        }
-        while let Some(pkt_res) = pcap.next_packet() {
-            let pkt =
-                pkt_res.map_err(|e| format!("Corrupt packet in '{}': {e}", spec.path.display()))?;
-            let ts_us = pkt.timestamp.as_micros().min((u64::MAX / 2) as u128) as u64;
-            push_raw(ts_us, pkt.data.into_owned());
-        }
-    }
+    })
+    .map_err(|e| format!("Failed reading source '{}': {e}", spec.path.display()))?;
     Ok(out)
 }
 
@@ -484,6 +399,7 @@ pub fn merge_pcapng_files(
 mod tests {
     use super::*;
     use crate::synth_pcap::{SynthPhy, SynthRadio, build_radiotap_frame};
+    use pcap_file::pcapng::{Block, PcapNgReader};
 
     fn make_test_beacon_raw(bssid: [u8; 6], seq: u16, ts_us: u64, freq_mhz: u16) -> Vec<u8> {
         let mut mpdu = Vec::new();

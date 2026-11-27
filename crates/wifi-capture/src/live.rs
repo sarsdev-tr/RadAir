@@ -1686,6 +1686,54 @@ fn wait_or_kill_elevated_child(
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn sudo_list_grants_nopass_for_exe(list_stdout: &str, exe: &std::path::Path) -> bool {
+    let exe_str = exe.to_string_lossy();
+    for raw_line in list_stdout.lines() {
+        let trimmed = raw_line.trim();
+        let runas_ok = trimmed.starts_with("(ALL") || trimmed.starts_with("(root");
+        let Some((_, after_nopass)) = trimmed.split_once("NOPASSWD:") else {
+            continue;
+        };
+        if !runas_ok {
+            continue;
+        }
+        for spec in after_nopass.split(',') {
+            let cmd_tok = spec.split_whitespace().next().unwrap_or("");
+            if cmd_tok == "ALL" || cmd_tok == exe_str.as_ref() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn can_run_sudo_nopass(sudo_bin: &str, exe: &std::path::Path) -> bool {
+    use std::process::{Command, Stdio};
+
+    if Command::new(sudo_bin)
+        .args(["-n", "true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        return true;
+    }
+    let Ok(out) = Command::new(sudo_bin)
+        .args(["-n", "-l"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    out.status.success()
+        && sudo_list_grants_nopass_for_exe(&String::from_utf8_lossy(&out.stdout), exe)
+}
+
 #[cfg(target_os = "linux")]
 fn run_elevated_worker_linux(
     adapter_guid: &str,
@@ -1731,15 +1779,7 @@ fn run_elevated_worker_linux(
     let plan_arg = channel_plan.to_cli_arg();
     let sudo_bin = crate::radio_linux::resolve_tool("sudo");
     let pkexec_bin = crate::radio_linux::resolve_tool("pkexec");
-    let can_sudo_nopass = Command::new(&sudo_bin)
-        .arg("-n")
-        .arg("-l")
-        .arg(&exe)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+    let can_sudo_nopass = can_run_sudo_nopass(&sudo_bin, &exe);
 
     let mut cmd = if can_sudo_nopass {
         let mut c = Command::new(&sudo_bin);

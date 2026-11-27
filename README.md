@@ -162,7 +162,7 @@ Confidence badges (`High`, `Medium`, `Low`) use fixed thresholds in `crates/wifi
 
 Validation, security, and release documentation:
 
-- [v0.2.0 Release Notes](docs/RELEASE_NOTES_v0.2.0.md) ([v0.1.2](docs/RELEASE_NOTES_v0.1.2.md) / [v0.1.1](docs/RELEASE_NOTES_v0.1.1.md) / [v0.1.0-beta.1](docs/RELEASE_NOTES_v0.1.0-beta.1.md))
+- [v0.2.1 Release Notes](docs/RELEASE_NOTES_v0.2.1.md) ([v0.2.0](docs/RELEASE_NOTES_v0.2.0.md) / [v0.1.2](docs/RELEASE_NOTES_v0.1.2.md) / [v0.1.1](docs/RELEASE_NOTES_v0.1.1.md) / [v0.1.0-beta.1](docs/RELEASE_NOTES_v0.1.0-beta.1.md))
 - [Consolidated Cross-Platform Test Report](docs/TEST_REPORT.md)
 - [Release Signing & Verification](docs/RELEASE_SIGNING.md)
 - [Security Policy](SECURITY.md) & [Fuzzing Harness](fuzz/README.md)

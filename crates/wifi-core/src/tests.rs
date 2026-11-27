@@ -2494,3 +2494,80 @@ fn filter_fully_quoted_inverted_slice_and_pseudonymizer_security() {
     let oct8 = "00:11:22:33:44:55:66:77";
     assert_eq!(anonymize_macs_in_text(oct8, Some(&pseudo)), oct8);
 }
+
+#[test]
+fn cross_channel_ampdu_ref_isolation_and_pcapng_idb_cap() {
+    use pcap_file::DataLink;
+    use pcap_file::pcapng::blocks::interface_description::InterfaceDescriptionBlock;
+    use pcap_file::pcapng::{PcapNgBlock, PcapNgWriter};
+
+    let mut az = CaptureAnalyzer::new(FcsFilterMode::AcceptValidOnly);
+    let bssid = MacAddr([0xAA, 0xBB, 0xCC, 0x01, 0x02, 0x03]);
+    let sta = MacAddr([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    let mut mpdu = vec![0x88, 0x01, 0, 0];
+    mpdu.extend_from_slice(&bssid.0);
+    mpdu.extend_from_slice(&sta.0);
+    mpdu.extend_from_slice(&bssid.0);
+    mpdu.extend_from_slice(&[0x10, 0x00, 0x00, 0x00]);
+    mpdu.extend_from_slice(&[0xBB; 64]);
+
+    let pkt_ch36 = build_radiotap_frame(
+        SynthRadio {
+            tsft_us: 1_000_000,
+            freq_mhz: 5180,
+            rssi_dbm: -50,
+            bad_fcs: false,
+            ampdu_ref: Some(42),
+            phy: SynthPhy::Vht11ac {
+                mcs: 7,
+                nss: 1,
+                bw_code: 4,
+                short_gi: true,
+            },
+        },
+        &mpdu,
+    );
+    let f36 = az
+        .ingest_radiotap_packet(&pkt_ch36, 1_000_000)
+        .expect("parse CH 36 frame");
+    assert!(!f36.airtime.is_ampdu_subframe);
+
+    // Next packet on CH 6 reuses ampdu_ref=42 with no prior CH 6 entry in prev_ampdu_ref_by_ch.
+    let pkt_ch6 = build_radiotap_frame(
+        SynthRadio {
+            tsft_us: 1_000_100,
+            freq_mhz: 2437,
+            rssi_dbm: -52,
+            bad_fcs: false,
+            ampdu_ref: Some(42),
+            phy: SynthPhy::Ht11n {
+                mcs: 7,
+                bw_40mhz: false,
+                short_gi: true,
+            },
+        },
+        &mpdu,
+    );
+    let f6 = az
+        .ingest_radiotap_packet(&pkt_ch6, 1_000_100)
+        .expect("parse CH 6 frame");
+    assert!(
+        !f6.airtime.is_ampdu_subframe,
+        "CH 6 first frame must not inherit CH 36 prev_ampdu_ref"
+    );
+
+    let mut raw_idbs = Vec::new();
+    {
+        let mut w = PcapNgWriter::new(&mut raw_idbs).unwrap();
+        for _ in 0..=MAX_PCAPNG_INTERFACES {
+            let idb = InterfaceDescriptionBlock {
+                linktype: DataLink::IEEE802_11_RADIOTAP,
+                snaplen: 65535,
+                options: vec![],
+            };
+            w.write_block(&idb.into_block()).unwrap();
+        }
+    }
+    let err = visit_capture_frames(&raw_idbs, |_, _| {}).unwrap_err();
+    assert!(err.to_string().contains("256"));
+}

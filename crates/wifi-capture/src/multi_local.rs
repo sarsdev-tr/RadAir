@@ -116,6 +116,7 @@ pub fn run_multi_local_capture(
         });
     }
 
+    crate::live::reset_signal_stop();
     let tmp_dir = create_exclusive_temp_dir()?;
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let sig_guard = crate::live::install_signal_stop_watcher(&cancel_flag);

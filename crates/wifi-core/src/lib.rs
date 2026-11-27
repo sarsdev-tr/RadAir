@@ -30,7 +30,10 @@ pub mod vendor_ie;
 pub mod what_if;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Cursor;
+use std::io::{Cursor, Read};
+
+/// Maximum PCAPNG `InterfaceDescriptionBlock` entries accepted in a single section.
+pub const MAX_PCAPNG_INTERFACES: usize = 256;
 
 use pcap_file::DataLink;
 use pcap_file::pcap::PcapReader;
@@ -250,7 +253,10 @@ impl CaptureAnalyzer {
         if let Some(mut prev) = self.pending_dwell.take() {
             prev.end_ts_us = ts_us.max(prev.start_ts_us);
             if self.dwell_segments.len() >= loss::MAX_DWELL_SEGMENTS {
-                self.dwell_segments.remove(0);
+                let drop_n = (self.dwell_segments.len() + 1 - loss::MAX_DWELL_SEGMENTS)
+                    .max(1_024)
+                    .min(self.dwell_segments.len());
+                self.dwell_segments.drain(..drop_n);
             }
             self.dwell_segments.push(prev);
         }
@@ -269,7 +275,10 @@ impl CaptureAnalyzer {
         if let Some(mut prev) = self.pending_dwell.take() {
             prev.end_ts_us = end_ts_us.max(prev.start_ts_us);
             if self.dwell_segments.len() >= loss::MAX_DWELL_SEGMENTS {
-                self.dwell_segments.remove(0);
+                let drop_n = (self.dwell_segments.len() + 1 - loss::MAX_DWELL_SEGMENTS)
+                    .max(1_024)
+                    .min(self.dwell_segments.len());
+                self.dwell_segments.drain(..drop_n);
             }
             self.dwell_segments.push(prev);
         }
@@ -343,20 +352,49 @@ impl CaptureAnalyzer {
         }
     }
 
+    /// Inspects a parsed Data frame for unencrypted or PTK-protected EAPOL-Key handshake messages.
+    pub fn observe_eapol_from_raw_frame(&mut self, raw: &[u8], frame: &ParsedFrame) {
+        if frame.kind != FrameKind::Data || frame.bad_fcs {
+            return;
+        }
+        let mpdu_with_fcs = raw.get(frame.radiotap.header_len..).unwrap_or(&[]);
+        let mpdu_raw = if frame.has_fcs_at_end && mpdu_with_fcs.len() >= 14 {
+            &mpdu_with_fcs[..mpdu_with_fcs.len() - 4]
+        } else {
+            mpdu_with_fcs
+        };
+        let mpdu = crate::ieee80211::strip_mpdu_datapad(mpdu_raw, frame.radiotap.has_datapad);
+        if !frame.protected {
+            self.wpa_decryptor
+                .observe_mpdu(&mpdu, frame.bssid, frame.station_mac);
+        } else if self.wpa_decryptor.active_key_count() > 0
+            && let Some(pt) =
+                self.wpa_decryptor
+                    .try_decrypt_mpdu(&mpdu, frame.bssid, frame.station_mac)
+            && pt.len() >= 8 + 99
+            && pt[..8] == [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8E]
+        {
+            self.wpa_decryptor
+                .observe_eapol_bytes(&pt[8..], frame.bssid, frame.station_mac);
+        }
+    }
+
     /// Ingests one raw packet bearing a Radiotap header.
     pub fn ingest_radiotap_packet(&mut self, raw: &[u8], ts_us: u64) -> Option<ParsedFrame> {
-        let prev_ampdu = parse_radiotap(raw)
-            .ok()
-            .and_then(|rt| {
-                let ch = rt.band_and_channel();
-                if ch.1 > 0 {
-                    self.prev_ampdu_ref_by_ch.get(&ch).copied()
-                } else {
-                    self.prev_ampdu_ref
-                }
-            })
-            .or(self.prev_ampdu_ref);
-        let Ok(mut frame) = parse_80211_frame(raw, ts_us, prev_ampdu) else {
+        let Ok(rt) = parse_radiotap(raw) else {
+            self.parse_errors += 1;
+            self.loss_tracker.parse_errors += 1;
+            return None;
+        };
+        let ch = rt.band_and_channel();
+        let prev_ampdu = if ch.1 > 0 {
+            self.prev_ampdu_ref_by_ch.get(&ch).copied()
+        } else {
+            self.prev_ampdu_ref
+        };
+        let Ok(mut frame) =
+            crate::ieee80211::parse_80211_frame_with_radiotap(raw, rt, ts_us, prev_ampdu)
+        else {
             self.parse_errors += 1;
             self.loss_tracker.parse_errors += 1;
             return None;
@@ -396,32 +434,7 @@ impl CaptureAnalyzer {
 
         let accepted = self.store.record(&frame);
         if accepted {
-            if frame.kind == FrameKind::Data && !frame.bad_fcs {
-                let mpdu_with_fcs = raw.get(frame.radiotap.header_len..).unwrap_or(&[]);
-                let mpdu_raw = if frame.has_fcs_at_end && mpdu_with_fcs.len() >= 14 {
-                    &mpdu_with_fcs[..mpdu_with_fcs.len() - 4]
-                } else {
-                    mpdu_with_fcs
-                };
-                let mpdu =
-                    crate::ieee80211::strip_mpdu_datapad(mpdu_raw, frame.radiotap.has_datapad);
-                if !frame.protected {
-                    self.wpa_decryptor
-                        .observe_mpdu(&mpdu, frame.bssid, frame.station_mac);
-                } else if self.wpa_decryptor.active_key_count() > 0
-                    && let Some(pt) =
-                        self.wpa_decryptor
-                            .try_decrypt_mpdu(&mpdu, frame.bssid, frame.station_mac)
-                    && pt.len() >= 8 + 99
-                    && pt[..8] == [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8E]
-                {
-                    self.wpa_decryptor.observe_eapol_bytes(
-                        &pt[8..],
-                        frame.bssid,
-                        frame.station_mac,
-                    );
-                }
-            }
+            self.observe_eapol_from_raw_frame(raw, &frame);
             self.prev_ampdu_ref = frame.ampdu_ref;
             if frame.channel > 0 {
                 if let Some(aref) = frame.ampdu_ref {
@@ -663,14 +676,26 @@ impl PcapNgIfaceMeta {
     }
 }
 
-fn visit_capture_frames(
-    bytes: &[u8],
+/// Streams every 802.11 Radiotap frame from a `.pcap` or `.pcapng` reader, enforcing
+/// [`MAX_PCAPNG_INTERFACES`] and `DataLink::IEEE802_11_RADIOTAP`.
+pub fn visit_capture_reader<R: Read>(
+    mut raw_reader: R,
     mut on_frame: impl FnMut(u64, &[u8]),
 ) -> Result<usize, CoreError> {
+    let mut peek = [0u8; 4];
+    raw_reader.read_exact(&mut peek).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            CoreError::CaptureFormat("Capture stream is too short (< 4 bytes).".into())
+        } else {
+            CoreError::Io(e)
+        }
+    })?;
+    let chained = Cursor::new(peek).chain(raw_reader);
+
     // Detect PCAPNG Section Header Block magic (0x0A0D0D0A) vs classic PCAP.
-    if bytes.starts_with(&[0x0A, 0x0D, 0x0D, 0x0A]) {
-        let mut reader = PcapNgReader::new(Cursor::new(bytes))
-            .map_err(|e| CoreError::CaptureFormat(e.to_string()))?;
+    if peek == [0x0A, 0x0D, 0x0D, 0x0A] {
+        let mut reader =
+            PcapNgReader::new(chained).map_err(|e| CoreError::CaptureFormat(e.to_string()))?;
         let mut interfaces: Vec<PcapNgIfaceMeta> = Vec::new();
         let mut count = 0usize;
         while let Some(block) = reader.next_block() {
@@ -679,6 +704,11 @@ fn visit_capture_frames(
                     interfaces.clear();
                 }
                 Block::InterfaceDescription(idb) => {
+                    if interfaces.len() >= MAX_PCAPNG_INTERFACES {
+                        return Err(CoreError::CaptureFormat(format!(
+                            "PCAPNG exceeds maximum supported interfaces ({MAX_PCAPNG_INTERFACES})."
+                        )));
+                    }
                     interfaces.push(PcapNgIfaceMeta::from_idb(&idb));
                 }
                 Block::EnhancedPacket(epb) => {
@@ -720,8 +750,8 @@ fn visit_capture_frames(
         }
         Ok(count)
     } else {
-        let mut reader = PcapReader::new(Cursor::new(bytes))
-            .map_err(|e| CoreError::CaptureFormat(e.to_string()))?;
+        let mut reader =
+            PcapReader::new(chained).map_err(|e| CoreError::CaptureFormat(e.to_string()))?;
         let link = reader.header().datalink;
         if link != DataLink::IEEE802_11_RADIOTAP {
             return Err(CoreError::UnsupportedDatalink(link));
@@ -735,6 +765,13 @@ fn visit_capture_frames(
         }
         Ok(count)
     }
+}
+
+fn visit_capture_frames(
+    bytes: &[u8],
+    on_frame: impl FnMut(u64, &[u8]),
+) -> Result<usize, CoreError> {
+    visit_capture_reader(Cursor::new(bytes), on_frame)
 }
 
 /// Immutable UI-ready analysis snapshot derived from a time slice and filter.

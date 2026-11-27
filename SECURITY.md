@@ -6,8 +6,8 @@ Security updates apply to the `0.2.x` release line:
 
 | Version | Supported |
 | :--- | :--- |
-| `0.2.0` | Yes |
-| `< 0.2.0` | Upgrade to latest |
+| `0.2.1` | Yes |
+| `< 0.2.1` | Upgrade to latest |
 
 ## Reporting a vulnerability
 
