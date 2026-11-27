@@ -256,3 +256,32 @@ pub fn truncate_label(s: &str, max_chars: usize) -> String {
     out.push('…');
     out
 }
+
+/// Copies `value` into the OS/egui clipboard and sets a short `status_notice` confirmation.
+pub fn copy_text_with_notice(
+    ctx: &egui::Context,
+    status_notice: &mut Option<String>,
+    label: &str,
+    value: &str,
+) {
+    ctx.copy_text(value.to_owned());
+    *status_notice = Some(format!("Copied {label}: {value}"));
+}
+
+/// Compact 18px bordered copy button for BSSID / SSID / OUI / Hex fields.
+pub fn compact_copy_button(ui: &mut Ui, tooltip: &str) -> bool {
+    ui.add(
+        Button::new(
+            RichText::new("Copy")
+                .monospace()
+                .size(10.0)
+                .color(ThemeTokens::ACCENT_PRIMARY),
+        )
+        .fill(ThemeTokens::BG_ELEVATED)
+        .stroke(Stroke::new(1.0_f32, ThemeTokens::BORDER_STRONG))
+        .corner_radius(CornerRadius::same(2))
+        .min_size(egui::vec2(0.0, 18.0)),
+    )
+    .on_hover_text(tooltip)
+    .clicked()
+}
