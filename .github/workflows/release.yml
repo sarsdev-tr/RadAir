@@ -334,9 +334,21 @@ jobs:
       - name: Prepare release notes body
         run: |
           TAG_NOTES="docs/RELEASE_NOTES_${GITHUB_REF_NAME}.md"
+          VERSION="${GITHUB_REF_NAME#v}"
           if [ -f "$TAG_NOTES" ]; then
             cp "$TAG_NOTES" release_notes.md
             echo "HAS_RELEASE_NOTES=true" >> "$GITHUB_ENV"
+          elif [ -f "CHANGELOG.md" ]; then
+            awk -v ver="$VERSION" '
+              $0 ~ "^## \\[" ver "\\]" { found=1; next }
+              found && /^## \[/ { exit }
+              found { print }
+            ' CHANGELOG.md > release_notes.md
+            if [ -s release_notes.md ]; then
+              echo "HAS_RELEASE_NOTES=true" >> "$GITHUB_ENV"
+            else
+              echo "HAS_RELEASE_NOTES=false" >> "$GITHUB_ENV"
+            fi
           else
             echo "HAS_RELEASE_NOTES=false" >> "$GITHUB_ENV"
           fi
