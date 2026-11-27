@@ -120,6 +120,7 @@ pub enum CaptureEvent {
         ok: bool,
     },
     FileMetadata(offline::CaptureFileMetadata),
+    Notice(String),
     Error(ActionableCaptureError),
 }
 
@@ -237,7 +238,9 @@ mod tests {
                         wifi_core::synth_pcap::SAMPLE_PACKET_COUNT as u64
                     );
                 }
-                CaptureEvent::ChannelSwitch { .. } | CaptureEvent::FileMetadata(_) => {}
+                CaptureEvent::ChannelSwitch { .. }
+                | CaptureEvent::FileMetadata(_)
+                | CaptureEvent::Notice(_) => {}
                 CaptureEvent::Error(e) => panic!("unexpected error: {e}"),
             }
         }
@@ -407,7 +410,8 @@ mod tests {
                 }
                 Ok(CaptureEvent::Progress(_))
                 | Ok(CaptureEvent::ChannelSwitch { .. })
-                | Ok(CaptureEvent::FileMetadata(_)) => {}
+                | Ok(CaptureEvent::FileMetadata(_))
+                | Ok(CaptureEvent::Notice(_)) => {}
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
             }
@@ -432,7 +436,8 @@ mod tests {
                 CaptureEvent::Error(err) => errors.push(err),
                 CaptureEvent::Progress(_)
                 | CaptureEvent::ChannelSwitch { .. }
-                | CaptureEvent::FileMetadata(_) => {}
+                | CaptureEvent::FileMetadata(_)
+                | CaptureEvent::Notice(_) => {}
             }
         }
 

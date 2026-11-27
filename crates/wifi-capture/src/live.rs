@@ -827,16 +827,24 @@ fn apply_initial_channel_plan(
         match res {
             Ok(()) => Ok(()),
             Err(ref err) if should_fallback_on_channel_tune_error(cfg!(windows), err) => {
-                eprintln!(
-                    "[radair capture] Warning: Windows driver rejected fixed channel {target_ch} (ERROR_NOT_SUPPORTED / 50); continuing passive capture on current adapter channel."
+                let msg = format!(
+                    "Channel {target_ch} lock not supported by adapter driver (ERROR_NOT_SUPPORTED / 50); continuing passive capture on current channel."
                 );
+                eprintln!("[radair capture] Warning: {msg}");
+                if let Some(sender) = tx {
+                    let _ = sender.send(CaptureEvent::Notice(msg));
+                }
                 Ok(())
             }
             Err(ref err) if passive_fallback_ok && cfg!(windows) => {
-                eprintln!(
-                    "[radair capture] Warning: Windows WLAN API could not tune channel {target_ch} ({}); continuing passive Npcap rfmon capture on current channel.",
+                let msg = format!(
+                    "Could not lock channel {target_ch} ({}); continuing passive capture on current channel.",
                     err.why_it_happened
                 );
+                eprintln!("[radair capture] Warning: {msg}");
+                if let Some(sender) = tx {
+                    let _ = sender.send(CaptureEvent::Notice(msg));
+                }
                 Ok(())
             }
             Err(err) => Err(err),
@@ -904,9 +912,9 @@ fn spawn_channel_hopper(
                             skipped_count += 1;
                         }
                         if skipped_count >= channels.len() {
-                            eprintln!(
-                                "[radair capture] Warning: Windows driver rejected all channels (ERROR_NOT_SUPPORTED / 50); continuing passive capture on current adapter channel."
-                            );
+                            let msg = "Driver rejected channel hopping across all channels (ERROR_NOT_SUPPORTED / 50); continuing passive capture on current channel.".to_owned();
+                            eprintln!("[radair capture] Warning: {msg}");
+                            let _ = tx.send(CaptureEvent::Notice(msg));
                             break;
                         }
                         dwell = false;
@@ -920,6 +928,10 @@ fn spawn_channel_hopper(
                         ok: false,
                     });
                     if !any_succeeded && consecutive_failures >= channels.len() * 2 {
+                        let _ = tx.send(CaptureEvent::Notice(
+                            "Channel hopping paused after repeated tuning errors; continuing passive capture on current channel."
+                                .into(),
+                        ));
                         break;
                     }
                     dwell = consecutive_failures.is_multiple_of(channels.len());
@@ -2016,6 +2028,10 @@ pub(crate) fn write_capture_event<W: Write>(w: &mut W, ev: &CaptureEvent) -> std
             write_opt_str(w, meta.if_name.as_deref())?;
             write_opt_str(w, meta.if_description.as_deref())
         }
+        CaptureEvent::Notice(msg) => {
+            w.write_all(&[7u8])?;
+            write_len_bytes(w, msg.as_bytes())
+        }
     }
 }
 
@@ -2111,6 +2127,10 @@ pub(crate) fn read_capture_event<R: Read>(r: &mut R) -> std::io::Result<Option<C
                     if_description,
                 },
             )))
+        }
+        7 => {
+            let msg = String::from_utf8_lossy(&read_len_bytes(r)?).into_owned();
+            Ok(Some(CaptureEvent::Notice(msg)))
         }
         other => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,

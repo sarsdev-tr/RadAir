@@ -9,6 +9,36 @@ use crate::{ActionableCaptureError, CaptureMode, WirelessAdapter};
 const AIRPORT_BIN: &str =
     "/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport";
 
+pub(crate) fn airport_cli_available_at(path: &Path) -> bool {
+    path.is_file()
+}
+
+/// Returns `true` when Apple's legacy `airport` CLI utility exists on disk (removed in macOS 14.4+).
+pub fn airport_cli_available() -> bool {
+    airport_cli_available_at(Path::new(AIRPORT_BIN))
+}
+
+pub(crate) fn macos_adapter_status_note(has_bpf: bool, has_airport: bool) -> String {
+    match (has_bpf, has_airport) {
+        (true, true) => {
+            "Experimental macOS libpcap rfmon ready (active Wi-Fi disconnects during capture)"
+                .to_owned()
+        }
+        (true, false) => {
+            "Experimental macOS libpcap rfmon ready; macOS 14.4+ removed 'airport' CLI so channel hopping uses current channel (or use Remote Sensor ssh:///tcp://)"
+                .to_owned()
+        }
+        (false, true) => {
+            "Experimental macOS libpcap rfmon (install ChmodBPF / run with sudo for /dev/bpf*, or use Remote Sensor)"
+                .to_owned()
+        }
+        (false, false) => {
+            "Experimental macOS libpcap rfmon needs ChmodBPF/sudo; macOS 14.4+ removed 'airport' CLI (Remote Linux Sensor ssh:///tcp:// recommended)"
+                .to_owned()
+        }
+    }
+}
+
 /// Validates that a macOS BSD interface name is short and alphanumeric (e.g. `en0`).
 pub(crate) fn is_safe_macos_iface(iface: &str) -> bool {
     !iface.is_empty() && iface.len() <= 16 && iface.bytes().all(|b| b.is_ascii_alphanumeric())
@@ -84,13 +114,8 @@ pub fn enumerate_adapters() -> Vec<WirelessAdapter> {
         .unwrap_or_else(|| vec![("en0".into(), "macOS Built-in Wi-Fi".into())]);
 
     let has_bpf = bpf_capture_accessible();
-    let status_note = if has_bpf {
-        "Experimental macOS libpcap rfmon ready (active Wi-Fi disconnects during capture)"
-            .to_owned()
-    } else {
-        "Experimental macOS libpcap rfmon (install ChmodBPF / run with sudo for /dev/bpf*, or use Remote Sensor)"
-            .to_owned()
-    };
+    let has_airport = airport_cli_available();
+    let status_note = macos_adapter_status_note(has_bpf, has_airport);
 
     parsed
         .into_iter()
@@ -226,5 +251,22 @@ Ethernet Address: N/A
         assert!(is_safe_macos_iface("en0"));
         assert!(!is_safe_macos_iface("en0;bad"));
         assert!(!is_safe_macos_iface(""));
+    }
+
+    #[test]
+    fn detects_missing_airport_cli_and_surfaces_macos_14_4_hint() {
+        let missing = std::env::temp_dir().join("radair_nonexistent_airport_bin_check");
+        assert!(!airport_cli_available_at(&missing));
+
+        let with_bpf_no_airport = macos_adapter_status_note(true, false);
+        assert!(with_bpf_no_airport.contains("macOS 14.4+"));
+        assert!(with_bpf_no_airport.contains("Remote Sensor"));
+
+        let no_bpf_no_airport = macos_adapter_status_note(false, false);
+        assert!(no_bpf_no_airport.contains("ChmodBPF"));
+        assert!(no_bpf_no_airport.contains("macOS 14.4+"));
+
+        let with_both = macos_adapter_status_note(true, true);
+        assert!(!with_both.contains("removed"));
     }
 }

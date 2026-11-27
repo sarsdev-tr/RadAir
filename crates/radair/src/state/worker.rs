@@ -746,6 +746,9 @@ impl RadAirState {
                     Ok(CaptureEvent::FileMetadata(meta)) => {
                         self.last_file_metadata = Some(meta);
                     }
+                    Ok(CaptureEvent::Notice(msg)) => {
+                        self.status_notice = Some(msg);
+                    }
                     Ok(CaptureEvent::Completed { total_packets, .. }) => {
                         if w.is_live
                             && let Some(last_ts) = self.analyzer.store.last_ts_us

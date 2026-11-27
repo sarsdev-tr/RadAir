@@ -75,6 +75,7 @@ fn stdio_capture_event_framing_roundtrips_all_variants() {
             if_name: Some("wlan1".into()),
             if_description: None,
         }),
+        CaptureEvent::Notice("Channel hop fallback notice".into()),
     ];
 
     let mut buf = Vec::new();
@@ -96,6 +97,7 @@ fn stdio_capture_event_framing_roundtrips_all_variants() {
         &decoded[3],
         &decoded[4],
         &decoded[5],
+        &decoded[6],
     ) {
         (
             CaptureEvent::Progress(p),
@@ -112,6 +114,7 @@ fn stdio_capture_event_framing_roundtrips_all_variants() {
                 ok,
             },
             CaptureEvent::FileMetadata(meta),
+            CaptureEvent::Notice(notice),
         ) => {
             assert_eq!(p.bytes_read, 1024);
             assert_eq!(p.total_bytes, 4096);
@@ -130,6 +133,7 @@ fn stdio_capture_event_framing_roundtrips_all_variants() {
             assert_eq!(meta.file_bytes, 4096);
             assert_eq!(meta.shb_hardware.as_deref(), Some("MT7612U"));
             assert_eq!(meta.if_name.as_deref(), Some("wlan1"));
+            assert_eq!(notice, "Channel hop fallback notice");
         }
         other => panic!("unexpected decoded variants: {other:?}"),
     }

@@ -1166,7 +1166,9 @@ pub(crate) fn run_headless_capture_to_file_internal(
                 capture_err = Some(e);
                 break;
             }
-            Ok(CaptureEvent::Progress(_)) | Ok(CaptureEvent::FileMetadata(_)) => {}
+            Ok(CaptureEvent::Progress(_))
+            | Ok(CaptureEvent::FileMetadata(_))
+            | Ok(CaptureEvent::Notice(_)) => {}
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
         }
@@ -1333,7 +1335,9 @@ pub(crate) fn run_sensor_stream_from_receiver(
                     stream_ended = true;
                     break;
                 }
-                Ok(CaptureEvent::Progress(_)) | Ok(CaptureEvent::FileMetadata(_)) => {}
+                Ok(CaptureEvent::Progress(_))
+                | Ok(CaptureEvent::FileMetadata(_))
+                | Ok(CaptureEvent::Notice(_)) => {}
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                     stream_ended = true;
