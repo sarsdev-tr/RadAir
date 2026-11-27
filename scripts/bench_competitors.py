@@ -21,6 +21,8 @@ import tempfile
 import time
 from datetime import datetime, timezone
 
+CLK = os.sysconf(os.sysconf_names["SC_CLK_TCK"]) if os.name == "posix" else 100
+
 
 def resolve_radair_bin(explicit: str | None) -> str:
     if explicit:
@@ -183,8 +185,153 @@ def count_capture_frames(path: str) -> int | None:
                 fh.seek(incl_len, os.SEEK_CUR)
                 count += 1
             return count
-    except OSError:
+    except (OSError, ValueError):
         return None
+
+
+def sample_proc_tree(root_pid: int) -> tuple[float, float, float, int, dict[int, float]]:
+    """Return (priv_mib, pss_mib, rss_mib, proc_count, {pid: cpu_s}) for root_pid and descendants."""
+    children: dict[int, list[int]] = {}
+    stats: dict[int, float] = {}
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return 0.0, 0.0, 0.0, 0, {}
+
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
+                raw = fh.read()
+            rparen = raw.rfind(")")
+            fields = raw[rparen + 2 :].split()
+            ppid = int(fields[1])
+            cpu_s = (int(fields[11]) + int(fields[12])) / CLK
+            children.setdefault(ppid, []).append(pid)
+            stats[pid] = cpu_s
+        except (OSError, ValueError, IndexError):
+            continue
+
+    if root_pid not in stats:
+        return 0.0, 0.0, 0.0, 0, {}
+
+    tree_pids: list[int] = []
+    stack = [root_pid]
+    seen: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if cur in seen or cur not in stats:
+            continue
+        seen.add(cur)
+        tree_pids.append(cur)
+        stack.extend(children.get(cur, ()))
+
+    priv_kb = 0.0
+    pss_kb = 0.0
+    rss_kb = 0.0
+    cpu_map: dict[int, float] = {}
+    for pid in tree_pids:
+        cpu_map[pid] = stats.get(pid, 0.0)
+        try:
+            with open(f"/proc/{pid}/smaps_rollup", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("Pss:"):
+                        pss_kb += float(line.split(":", 1)[1].split()[0])
+                    elif line.startswith("Private_Dirty:"):
+                        priv_kb += float(line.split(":", 1)[1].split()[0])
+        except (OSError, ValueError, IndexError):
+            pass
+        try:
+            with open(f"/proc/{pid}/status", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("VmRSS:"):
+                        rss_kb += float(line.split(":", 1)[1].split()[0])
+                        break
+        except (OSError, ValueError, IndexError):
+            pass
+
+    return priv_kb / 1024.0, pss_kb / 1024.0, rss_kb / 1024.0, len(tree_pids), cpu_map
+
+
+def run_monitored_tree(
+    tool_name: str,
+    cmd: list[str],
+    stop_after_s: int | None = None,
+    timeout_s: int = 60,
+    stop_signal: int = signal.SIGTERM,
+) -> dict[str, object]:
+    """Run cmd in its own session and sample entire descendant tree via /proc every 0.25s."""
+    t0 = time.monotonic()
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    peak_priv = 0.0
+    peak_pss = 0.0
+    peak_rss = 0.0
+    peak_procs = 1
+    cpu_hwm: dict[int, float] = {}
+    sent_stop = False
+
+    def _update_tree_peaks() -> None:
+        nonlocal peak_priv, peak_pss, peak_rss, peak_procs
+        priv, pss, rss, nproc, cpu_map = sample_proc_tree(proc.pid)
+        if nproc > 0:
+            peak_priv = max(peak_priv, priv)
+            peak_pss = max(peak_pss, pss)
+            peak_rss = max(peak_rss, rss)
+            peak_procs = max(peak_procs, nproc)
+            for p_id, c_val in cpu_map.items():
+                cpu_hwm[p_id] = max(cpu_hwm.get(p_id, 0.0), c_val)
+
+    while proc.poll() is None:
+        _update_tree_peaks()
+        elapsed = time.monotonic() - t0
+        if stop_after_s is not None and not sent_stop and elapsed >= stop_after_s:
+            sent_stop = True
+            try:
+                os.killpg(proc.pid, stop_signal)
+            except ProcessLookupError:
+                pass
+            deadline = time.monotonic() + 6.0
+            while proc.poll() is None and time.monotonic() < deadline:
+                _update_tree_peaks()
+                time.sleep(0.2)
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            break
+
+        if elapsed >= timeout_s:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            break
+        time.sleep(0.25)
+
+    out, err = proc.communicate(timeout=10)
+    wall = time.monotonic() - t0
+    return {
+        "tool": tool_name,
+        "returncode": proc.returncode,
+        "wall_s": round(wall, 2),
+        "peak_priv_mib": round(peak_priv, 1),
+        "peak_pss_mib": round(peak_pss, 1),
+        "peak_rss_mib": round(peak_rss, 1),
+        "peak_procs": peak_procs,
+        "tree_cpu_s": round(sum(cpu_hwm.values()), 2),
+        "stdout": out,
+        "stderr": err,
+    }
 
 
 def measure_cli(cmd: list[str], timeout_s: int = 300) -> tuple[float, float | None, float | None, int, str]:
@@ -696,6 +843,8 @@ def run_live(
             out_glob: str | None = None,
             ok_codes: tuple[int, ...] = (0,),
             extra_fn=None,
+            stop_after_s: int | None = None,
+            stop_signal: int = signal.SIGTERM,
         ) -> None:
             if needs_monitor:
                 ok_mon, mon_err = linux_set_interface_mode(iface, "monitor", channel)
@@ -708,6 +857,9 @@ def run_live(
                             "tool": tool_name,
                             "wall_s": 0.0,
                             "max_rss_mib": None,
+                            "peak_pss_mib": None,
+                            "peak_priv_mib": None,
+                            "peak_procs": 0,
                             "cpu_s": 0.0,
                             "frames": None,
                             "output_bytes": 0,
@@ -716,30 +868,18 @@ def run_live(
                     )
                     return
 
-            wrapped = ["/usr/bin/time", "-v"] + cmd if os.path.exists("/usr/bin/time") else cmd
-            t0 = time.monotonic()
-            proc = subprocess.Popen(
-                wrapped,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
+            res = run_monitored_tree(
+                tool_name,
+                cmd,
+                stop_after_s=stop_after_s,
+                timeout_s=duration + 35,
+                stop_signal=stop_signal,
             )
-            out, err = proc.communicate(timeout=duration + 30)
-            wall = time.monotonic() - t0
-            rss_mib = None
-            cpu_s = 0.0
-            for line in err.splitlines():
-                if "Maximum resident set size" in line:
-                    try:
-                        rss_mib = round(int(line.split(":")[-1].strip()) / 1024.0, 1)
-                    except ValueError:
-                        pass
-                elif "User time (seconds)" in line or "System time (seconds)" in line:
-                    try:
-                        cpu_s += float(line.split(":")[-1].strip())
-                    except ValueError:
-                        pass
+            out = str(res["stdout"])
+            err = str(res["stderr"])
+            wall = float(res["wall_s"])
+            rss_mib = float(res["peak_rss_mib"]) if float(res["peak_rss_mib"]) > 0.0 else None
+            cpu_s = float(res["tree_cpu_s"])
 
             target_path = out_file
             if not target_path and out_glob:
@@ -761,13 +901,13 @@ def run_live(
             else:
                 extra = extra_info
 
-            if proc.returncode in ok_codes:
+            rc = int(res["returncode"])
+            if rc in ok_codes:
                 status = "OK"
             else:
-                tool_err_raw = err.split("\tCommand being timed:")[0].strip()
-                err_lines = [ln.strip() for ln in tool_err_raw.splitlines() if ln.strip()]
-                tail = err_lines[-1] if err_lines else f"exit code {proc.returncode}"
-                status = f"ERR({proc.returncode}): {tail[:140]}"
+                err_lines = [ln.strip() for ln in err.splitlines() if ln.strip()]
+                tail = err_lines[-1] if err_lines else f"exit code {rc}"
+                status = f"ERR({rc}): {tail[:140]}"
 
             live_rows.append(
                 {
@@ -777,6 +917,9 @@ def run_live(
                     "tool": tool_name,
                     "wall_s": round(wall, 2),
                     "max_rss_mib": rss_mib,
+                    "peak_pss_mib": res["peak_pss_mib"],
+                    "peak_priv_mib": res["peak_priv_mib"],
+                    "peak_procs": res["peak_procs"],
                     "cpu_s": round(cpu_s, 2),
                     "frames": frames,
                     "output_bytes": out_bytes,
@@ -912,12 +1055,6 @@ def run_live(
                 )
             k_src = f"{iface}:channel={channel},hop=false" if channel.isdigit() else f"{iface}:hop=true"
             k_cmd = [
-                "timeout",
-                "-k",
-                "5s",
-                "-s",
-                "TERM",
-                f"{duration}s",
                 tools["kismet"],
                 "--no-ncurses",
                 "--homedir",
@@ -951,13 +1088,15 @@ def run_live(
                     return (f"SQLite={os.path.getsize(kdbs[0])/1024.0:.1f} KB", None)
 
             run_timed(
-                "kismet (daemon + SQLite)",
+                "kismet (daemon + datasrc tree)",
                 k_cmd,
                 needs_monitor=False,
                 out_file=None,
                 out_glob=os.path.join(kdir, "*.kismet"),
-                ok_codes=(0, 124, 143),
+                ok_codes=(0, -15, 143),
                 extra_fn=_kismet_extra,
+                stop_after_s=duration,
+                stop_signal=signal.SIGTERM,
             )
     finally:
         # Clean up any leftover Kismet virtual monitor interface (kismon* / <iface>mon) and restore managed mode
@@ -1037,16 +1176,21 @@ def format_markdown_report(payload: dict[str, object]) -> str:
             f"## Live Monitor Capture Benchmark (`iface={first['iface']}`, `channel={first['channel']}`, `duration={first['duration_s']}s`)"
         )
         lines.append("")
-        lines.append("| Tool | Wall Time (s) | Max RSS (MiB) | CPU Total (s) | Frames | Output Size (KB) | Status / Notes |")
-        lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | :--- |")
+        lines.append("| Tool | Wall Time (s) | Tree RSS (MiB) | Tree PSS (MiB) | Tree Priv (MiB) | Tree CPU (s) | Procs | Frames | Output (KB) | Status / Notes |")
+        lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |")
         for lr in live_rows:
             rss_s = f"{lr['max_rss_mib']:.1f}" if lr["max_rss_mib"] is not None else "n/a"
+            pss_s = f"{lr['peak_pss_mib']:.1f}" if lr.get("peak_pss_mib") is not None else "n/a"
+            priv_s = f"{lr['peak_priv_mib']:.1f}" if lr.get("peak_priv_mib") is not None else "n/a"
+            procs_s = str(lr.get("peak_procs", 0))
             fr_s = f"{lr['frames']:,}" if lr["frames"] is not None else "n/a"
             kb_s = f"{lr['output_bytes'] / 1024.0:.1f}" if lr["output_bytes"] else "0.0"
             note = lr["status"]
             if lr.get("extra"):
                 note = f"{note} ({lr['extra']})"
-            lines.append(f"| `{lr['tool']}` | {lr['wall_s']:.2f} | {rss_s} | {lr['cpu_s']:.2f} | {fr_s} | {kb_s} | {note} |")
+            lines.append(
+                f"| `{lr['tool']}` | {lr['wall_s']:.2f} | {rss_s} | {pss_s} | {priv_s} | {lr['cpu_s']:.2f} | {procs_s} | {fr_s} | {kb_s} | {note} |"
+            )
         lines.append("")
 
     return "\n".join(lines)
