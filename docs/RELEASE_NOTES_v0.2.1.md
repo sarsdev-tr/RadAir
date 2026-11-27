@@ -1,25 +1,35 @@
 # RadAir v0.2.1 release notes
 
-This patch release fixes live Linux sudo and pkexec probing found during hardware testing, closes sensor disconnect and capture deadline bugs, removes duplicate PcapNG and Radiotap parsing, and simplifies headless CLI parsing while bumping workspace crates to `0.2.1`.
+This patch release fixes a Linux live-capture password prompt failure discovered during MediaTek MT7612U hardware testing, fixes sensor daemon exit codes on adapter disconnect, improves post-capture WPA key decryption and multi-channel airtime accuracy, and reduces duplicate file I/O across workspace crates (`0.2.1`).
 
-No new third-party dependencies were added. Release assets are built and attached by GitHub Actions when the `v0.2.1` tag runs.
+No new third-party dependencies were added. Release assets are attached by GitHub Actions for the `v0.2.1` tag.
 
-## Live capture and sensor fixes
+## What changed for users
 
-- `sudo_list_grants_nopass_for_exe` and `can_run_sudo_nopass` replace the bare `sudo -n -l <exe>` exit-code check in `crates/wifi-capture/src/live.rs`. Systems whose `/etc/sudoers.d` files allow another `NOPASSWD` command alongside a passworded `(ALL : ALL) ALL` rule previously caused `sudo -n` to fail before `pkexec` could run; the parser now requires either passwordless `sudo -n true` or an explicit matching `NOPASSWD:` rule scoped to `(ALL` or `(root` for the RadAir executable, falling back to `pkexec`.
-- Initial duration deadlines in `run_headless_capture_to_file_internal`, `run_headless_capture_to_analyzer`, and interval `0` of `run_sensor_stream_from_receiver` wait until the first `CaptureEvent::Packet` or `CaptureEvent::ChannelSwitch` arrives (`crates/wifi-capture/src/offline.rs`), so desktop `pkexec` authentication does not count against the capture duration.
+- Starting a live capture on Linux desktops such as Pop!_OS and Ubuntu now opens the `pkexec` password dialog even when `/etc/sudoers.d` contains a `NOPASSWD` rule for an unrelated system utility. Previously, RadAir saw a zero exit status from `sudo -n -l`, attempted passwordless `sudo -n`, and exited with `sudo: a password is required` before trying `pkexec`.
+- Interactive `pkexec` password entry time no longer counts against `--duration` or the first sensor interval; capture timers start when the first packet or channel switch arrives.
+- If a live Wi-Fi adapter disconnects or returns a capture error after `radair-sensor` has started running, the daemon now exits with a non-zero status code so `systemd` (`Restart=on-failure`) restarts it instead of treating the drop as a normal shutdown.
+- Entering a WPA2 or WPA3 passphrase in the desktop UI after loading an encrypted capture now decrypts frames from drivers that insert Radiotap `F_DATAPAD` padding and tracks PTK-protected Group Key (GTK) rotations.
+- Multi-channel hopping captures no longer carry A-MPDU preamble reference IDs across channels when computing airtime, and headless CLI commands read input PcapNG files in a single pass instead of scanning twice for SHA-256 and interface metadata.
+
+## Technical details for contributors
+
+### Live capture and sensor daemon (`crates/wifi-capture`)
+
+- `sudo_list_grants_nopass_for_exe` and `can_run_sudo_nopass` replace the bare `sudo -n -l <exe>` exit-code check in `crates/wifi-capture/src/live.rs`, requiring either passwordless `sudo -n true` or an explicit matching `NOPASSWD:` line scoped to `(ALL` or `(root` for the RadAir executable before choosing `sudo -n` over `pkexec`.
+- Initial duration deadlines in `run_headless_capture_to_file_internal`, `run_headless_capture_to_analyzer`, and interval `0` of `run_sensor_stream_from_receiver` wait until the first `CaptureEvent::Packet` or `CaptureEvent::ChannelSwitch` event (`crates/wifi-capture/src/offline.rs`).
 - `run_headless_capture_to_file`, `run_headless_capture_to_analyzer`, and `multi_local::run_multi_local_capture` call `crate::live::reset_signal_stop()` before starting child watchers (`crates/wifi-capture/src/offline.rs`, `crates/wifi-capture/src/multi_local.rs`).
-- `run_sensor_stream_from_receiver` checks `interval_packets == 0 && interval_idx == 0` before calling `capture_err.take()`, preserving live capture errors after interval `0` or after packets have arrived so `radair-sensor` exits non-zero under `systemd` `Restart=on-failure` and skips empty error intervals (`crates/wifi-capture/src/offline.rs`).
+- `run_sensor_stream_from_receiver` checks `interval_packets == 0 && interval_idx == 0` before calling `capture_err.take()`, preserving live capture errors after interval `0` or after packets have arrived and skipping empty error intervals (`crates/wifi-capture/src/offline.rs`).
 
-## Parsing, decryption, and CLI improvements
+### Parsing, decryption, and CLI internals (`crates/wifi-core`, `crates/radair`)
 
-- `parse_80211_frame_with_radiotap` shares a single `parse_radiotap` decode inside `CaptureAnalyzer::ingest_radiotap_packet` instead of decoding Radiotap headers twice per frame (`crates/wifi-core/src/ieee80211.rs`, `crates/wifi-core/src/lib.rs`).
-- Multi-channel A-MPDU reference lookup (`prev_ampdu_ref_by_ch`) in `CaptureAnalyzer::ingest_radiotap_packet` drops the `.or(self.prev_ampdu_ref)` fallback when `ch.1 > 0`, preventing `CH 36` state from leaking into a channel with no active entry (`crates/wifi-core/src/lib.rs`).
-- `CaptureAnalyzer::observe_eapol_from_raw_frame` extracts shared `strip_mpdu_datapad`, clear M1..M4, and PTK-protected EAPOL Group Key rotation handling, fixing `RadAirState::apply_wpa_psk` when a user supplies a passphrase after loading an encrypted capture (`crates/wifi-core/src/lib.rs`, `crates/radair/src/state/worker.rs`).
+- `parse_80211_frame_with_radiotap` reuses a single `parse_radiotap` decode inside `CaptureAnalyzer::ingest_radiotap_packet` instead of decoding Radiotap headers twice per frame (`crates/wifi-core/src/ieee80211.rs`, `crates/wifi-core/src/lib.rs`).
+- Per-channel A-MPDU reference lookup (`prev_ampdu_ref_by_ch`) in `CaptureAnalyzer::ingest_radiotap_packet` drops the `.or(self.prev_ampdu_ref)` fallback when `ch.1 > 0` (`crates/wifi-core/src/lib.rs`).
+- `CaptureAnalyzer::observe_eapol_from_raw_frame` extracts shared `strip_mpdu_datapad`, clear M1..M4, and PTK-protected EAPOL Group Key rotation handling, and `RadAirState::apply_wpa_psk` calls it when re-evaluating loaded frames (`crates/wifi-core/src/lib.rs`, `crates/radair/src/state/worker.rs`).
 - `wifi_core::visit_capture_reader` shares Pcap and PcapNG streaming with `read_exact` and `MAX_PCAPNG_INTERFACES = 256` across `visit_capture_frames` and `merge::read_source_packets`, removing 87 duplicate lines (`crates/wifi-core/src/lib.rs`, `crates/wifi-core/src/merge.rs`, `crates/wifi-capture/src/offline.rs`).
 - `read_file_packets_with_meta` returns packets alongside inline `CaptureFileMetadata` so headless `load_state_sync` computes SHA-256 and SHB/IDB fields in one file pass (`crates/wifi-capture/src/offline.rs`, `crates/radair/src/headless.rs`).
 - `record_channel_switch` and `finish_pending_dwell` evict capped `dwell_segments` entries in batches of at least `1024` via `drain(..drop_n)` instead of `remove(0)` (`crates/wifi-core/src/lib.rs`).
-- `CommonCliFlags`, `take_opt_val`, `parse_csv_or_jsonl_format`, and `push_single_positional` replace repeated flag parsing across nine CLI subcommands (`crates/radair/src/headless.rs`), and `push_raw_packet_in_memory` shares in-memory ring insertion between GUI and headless loading (`crates/radair/src/state/worker.rs`, `crates/radair/src/headless.rs`).
+- `CommonCliFlags`, `take_opt_val`, `parse_csv_or_jsonl_format`, and `push_single_positional` deduplicate argument parsing across nine CLI subcommands (`crates/radair/src/headless.rs`), and `push_raw_packet_in_memory` shares in-memory ring insertion between GUI and headless loading (`crates/radair/src/state/worker.rs`, `crates/radair/src/headless.rs`).
 
 ## Live hardware and workspace verification
 
