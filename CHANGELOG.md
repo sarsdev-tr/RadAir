@@ -2,6 +2,38 @@
 
 All notable changes to RadAir are documented in this file.
 
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Semantic Versioning](https://semver.org/spec/v2.0.0.html), and the RadAir release notes guide (`docs/RELEASE_NOTES_STYLE.md`).
+
+## [0.3.0] - 2026-11-28
+
+### Highlights
+- Added Wi-Fi 7 MLO and EHT punctured-subchannel inspection, WPA2/WPA3 transition mode classification, CCMP-256 and 802.11w MFP management frame decryption, and IGTK/BIGTK key extraction.
+- Added support for raw 802.11 (`DLT 105`), PPI (`DLT 192`), and mixed-interface PcapNG captures so Wireshark traces containing both Ethernet and Wi-Fi adapters open without manual conversion.
+- Added 28-bit MA-M and 36-bit MA-S IEEE vendor prefix matching plus an offline CSV compiler script (`scripts/update_oui.py`).
+- Added exponential-backoff auto-reconnect (`1s` to `8s`), remote channel width selection, remote channel hopping, and custom SSH identity keys for `ssh://` and `tcp://` sensor streams, alongside GUI status notices for Windows and macOS 14.4+ capture fallbacks.
+- Added `--policy` and WIDS alert telemetry to `radair-sensor` JSONL logs, complete `.deb` packaging with systemd and desktop files, and cross-compiled `radair-sensor` Linux ARM64 (`aarch64`) release tarballs.
+
+### Added
+- Wi-Fi 7 MLO (`BssidMetadata.mld_mac`), EHT punctured subchannel bitmask decoding, 9 to 16 spatial stream EHT LTF accounting, and copyable MLD/puncturing rows in `wifi-core` (`ie.rs`, `node_tree.rs`, `airtime.rs`, `radiotap_ext.rs`) and `radair` (`ui/inspector.rs`).
+- WPA2/WPA3 transition classification (`SecurityLevel::Wpa2Wpa3Transition`), RSN BIP cipher decoding (`BipGmac128`, `BipGmac256`, `BipCmac256`), `SecurityInfo.group_mgmt_cipher`, and WPA1 suite parsing in `wifi-core/src/ie.rs` and `observations.rs`.
+- `decrypt_ccmp256_mpdu`, `verify_bip_cmac128_mmie`, 802.11w Protected Management frame decryption, and Key Data GTK + IGTK/BIGTK KDE extraction in `wifi-core/src/crypto_wpa/`.
+- `is_supported_80211_datalink` and `normalize_frame_to_radiotap` in `wifi-core/src/lib.rs` handling `DataLink::IEEE802_11` (`105`), `DataLink::PPI` (`192` with `802.11-Common` TLV translation), and mixed-interface PcapNG streams.
+- `OuiPrefix` (`Mal`, `Mam`, `Mas`), `parse_oui_prefix_hex`, `ROUI` v2 binary parsing, longest-prefix `OuiDatabase::lookup_mac` in `wifi-oui`, and stdlib-only `scripts/update_oui.py`.
+- `CaptureEvent::Notice(String)` across `wifi-capture` (`lib.rs`, `live.rs` stdio tag `7`, `remote.rs`) and `radair` (`state/worker.rs`), plus `airport_cli_available` detection in `radio_macos.rs`.
+- Remote sensor `RemoteHopBand` (`@hop:2.4g`, `@hop:5g`, `@hop:all`), `@ch/width` (`20`, `40`, `80`, `160`, `320`), `?key=/path`, `?reconnect=1`, and mid-stream auto-reconnect in `wifi-capture/src/remote.rs`.
+- `--policy` flag, additive WIDS/BSSID/station/Vendor-IE JSONL telemetry, and `total_wids_alerts` + `skipped_lines` tracking in `radair/src/sensor.rs`, `EnvironmentFile` in `packaging/radair-sensor.service`, `packaging/radair.desktop`, `.deb` repacking, and `aarch64-unknown-linux-gnu` `radair-sensor` CI artifacts in `.github/workflows/release.yml`.
+
+### Changed
+- Bumped workspace crates (`wifi-oui`, `wifi-core`, `wifi-capture`, `radair`) to `0.3.0` and refreshed golden CLI baselines (`crates/radair/tests/golden/`).
+- Updated `offline::record_idb_options` (`wifi-capture/src/offline.rs`) to join up to 4 distinct interface names/descriptions across multi-IDB PcapNG captures and changed `run_headless_sensor_stream` interval callbacks to `&mut CaptureAnalyzer`.
+
+### Fixed
+- Fixed Radiotap EHT User Info Coding bitmasks (`CODING_KNOWN = 0x0000_0004`, `CODING = 0x0008_0000`) and HE `legacy_zero_mask` in `wifi-core/src/radiotap_ext.rs`.
+
+### Hardware scope
+- Verified across `182` workspace and golden CLI tests (`0` failed, `0` skipped) and `383` audited dependency packages (`LICENSE AUDIT PASSED`).
+- Physical `6 GHz` live capture (`MT7921AU`) and on-device Raspberry Pi ARM64 field testing remain pending physical hardware availability.
+
 ## [0.2.2] - 2026-11-28
 
 ### Highlights
@@ -50,6 +82,11 @@ All notable changes to RadAir are documented in this file.
 
 ## [0.2.0] - 2026-11-27
 
+### Highlights
+- Added continuous headless sensor telemetry (`radair sensor`) with automatic daily JSONL rotation and `--max-days` log pruning, plus Windows embedded application icons and inline PCAPNG file metadata delivery.
+- Separated A-MPDU preamble tracking per band/channel and made GUI capture worker shutdown non-blocking so switching adapters or closing captures stays responsive.
+- Hardened Windows, macOS, and Linux live capture edge cases, PcapNG interface bounds, and CLI exit code validation.
+
 ### Added
 - Pure-Rust Windows resource script `crates/radair/build.rs` embedding `assets/radair.ico` on `windows` + `msvc` builds.
 - Continuous headless sensor capture via `offline::run_headless_sensor_stream` and `--max-days` log retention pruning (default `30` days) in `radair` and `radair-sensor`.
@@ -75,62 +112,69 @@ All notable changes to RadAir are documented in this file.
 
 ## [0.1.2] - 2026-11-26
 
+### Highlights
+- Added a standalone `cargo-fuzz` harness and seeded adversarial smoke tests running on every workspace test pass.
+- Upgraded application icons to `512x512` PNG and multi-resolution ICO, and added `SECURITY.md` plus GitHub issue/PR templates.
+- Hardened volatile cryptographic key zeroization and automatic `Drop` cleanup in `Wpa2Decryptor`.
+
 ### Added
-- **Isolated `cargo-fuzz` Harness (`fuzz/`):** Added four standalone fuzz targets (`fuzz_radiotap_ieee80211`, `fuzz_pcap_ingest`, `fuzz_filter_json`, `fuzz_wpa_decrypt`) with an isolated `[workspace]` manifest and [`fuzz/README.md`](fuzz/README.md).
-- **Seeded Adversarial Smoke & Unit Tests (`wifi-core`):** Added `crates/wifi-core/src/fuzz_smoke_tests.rs` (deterministic xorshift64 fuzz smoke tests running on every `cargo test --workspace`) plus targeted edge-case unit tests in `airtime.rs`, `ie.rs`, `json_min.rs`, `quality.rs`, `diff.rs`, and `merge.rs` (`145 / 145` workspace tests passing).
-- **Community & Security Governance:** Added [`SECURITY.md`](SECURITY.md) (disclosure policy + offline passive decryption / privilege boundary notes), `.github/ISSUE_TEMPLATE/` (`bug_report.yml`, `hardware_report.yml`, `config.yml`), and `.github/PULL_REQUEST_TEMPLATE.md`.
-- **Release Docs & Badges:** Added CI/Release/License/Rust badges and a **Download Latest Release** section in `README.md`, `docs/RELEASE_NOTES_v0.1.2.md`, and updated `docs/TEST_REPORT.md` to `v0.1.2`.
+- Four standalone fuzz targets (`fuzz_radiotap_ieee80211`, `fuzz_pcap_ingest`, `fuzz_filter_json`, `fuzz_wpa_decrypt`) with an isolated workspace manifest in `fuzz/` and `fuzz/README.md`.
+- Deterministic xorshift64 adversarial smoke tests (`crates/wifi-core/src/fuzz_smoke_tests.rs`) and targeted unit tests across `airtime.rs`, `ie.rs`, `json_min.rs`, `quality.rs`, `diff.rs`, and `merge.rs` (`145 / 145` workspace tests passing).
+- Security disclosure policy (`SECURITY.md`), `.github/ISSUE_TEMPLATE/` (`bug_report.yml`, `hardware_report.yml`, `config.yml`), and `.github/PULL_REQUEST_TEMPLATE.md`.
+- CI/Release/License/Rust badges and download instructions in `README.md`, `docs/RELEASE_NOTES_v0.1.2.md`, and updated `docs/TEST_REPORT.md` to `v0.1.2`.
 
 ### Changed
-- **Cargo Workspace Metadata Hygiene:** Fixed `workspace.package.repository` URL casing (`https://github.com/sarsdev-tr/RadAir`), added `rust-version = "1.94"`, and inherited `repository.workspace = true` / `rust-version.workspace = true` across all four workspace crates (eliminating Cargo's `unused field repository` warning).
-- **Module Organization:** Split `crates/wifi-core/src/lib.rs` inline tests into `crates/wifi-core/src/tests.rs`, `crates/wifi-core/src/crypto_wpa.rs` into `crates/wifi-core/src/crypto_wpa/{mod.rs,primitives.rs,decryptor.rs,tests.rs}`, and `crates/wifi-capture/src/live.rs` tests into `crates/wifi-capture/src/live_tests.rs`.
-- **HiDPI Application Icons:** Upgraded `assets/radair_icon.png` from `64x64` to an anti-aliased `512x512` RGBA PNG and `assets/radair.ico` to a multi-resolution ICO (`16`, `32`, `48`, `64`, `128`, `256`).
+- Fixed `workspace.package.repository` URL casing (`https://github.com/sarsdev-tr/RadAir`), added `rust-version = "1.94"`, and inherited workspace fields across all four workspace crates.
+- Split inline test modules into `crates/wifi-core/src/tests.rs`, `crates/wifi-core/src/crypto_wpa/{mod.rs,primitives.rs,decryptor.rs,tests.rs}`, and `crates/wifi-capture/src/live_tests.rs`.
+- Upgraded `assets/radair_icon.png` to `512x512` RGBA PNG and `assets/radair.ico` to multi-resolution ICO (`16`, `32`, `48`, `64`, `128`, `256`).
 
 ### Security
-- **Volatile Key Zeroization & Drop Cleanup (`wifi-core::crypto_wpa`):** Hardened `zeroize_slice` with `core::ptr::write_volatile` + `SeqCst` compiler fence, implemented `Drop` on `Wpa2Decryptor` to wipe key material automatically, and documented the offline/passive AES S-box security model.
+- Hardened `zeroize_slice` with `core::ptr::write_volatile` and a `SeqCst` compiler fence, implemented `Drop` on `Wpa2Decryptor`, and documented the offline/passive AES S-box model.
 
 ## [0.1.1] - 2026-11-26
 
+### Highlights
+- Fixed PcapNG timestamp scaling (`if_tsresol`), non-test `.unwrap()`/`.expect()`/`panic!()` paths, and VHT/HE/EHT airtime math across `wifi-core`.
+- Optimized WPA2/WPA3 decryption with stack-allocated SHA-1/HMAC-SHA1 buffers, precomputed AES round keys, and KeyID-indexed GTK lookup.
+- Hardened GUI filter negation, privilege boundaries, and SPDX boolean expression auditing.
+
 ### Fixed
-- **802.11 PHY, Parsing & Analytics (`wifi-core`):** Fixed PcapNG `if_tsresol` scaling and time-slice boundaries, removed non-test `.unwrap()`/`.expect()`/`panic!()` paths, rewrote `json_min` string escaping in linear time, corrected VHT/HE/EHT rate and preamble math, fixed Radiotap FHSS alignment and MBSSID (`0x47`) / Non-Inheritance (`0xFF` ext `56`) parsing, calibrated WIDS / roaming exclusions, and fixed 95% bootstrap CI percentile indices.
-- **WPA2/WPA3 Decryption (`wifi-core::crypto_wpa`):** Stack-allocated SHA-1/HMAC-SHA1 buffers, precomputed AES round keys, WPA3-SAE AKM 8 (`key_version == 0`) CMAC/HMAC verification, strict CCMP/GCMP AAD/nonce checks, KeyID-indexed GTK lookup, and key redaction in `Debug`.
-- **Studio UI, CLI & Capture Hardening:** Fixed Kleene 3-valued filter negation, 2.4 GHz 40 MHz bonded center offsets, virtualized hex dissector scrolling, headless `RadAirState::new_headless` isolation, Windows CLI `AttachConsole`, strict Linux/SSH/config (`0o700`/`0o600`) privilege & FFI boundaries, and recursive-descent SPDX boolean evaluation in `scripts/license_audit.py`.
-- **Windows Clippy Hygiene:** Resolved Windows-only Clippy warnings in `crates/wifi-capture/src/radio_win.rs` and `crates/radair/src/config.rs`.
+- Fixed PcapNG `if_tsresol` scaling and time-slice boundaries, removed non-test `.unwrap()`/`.expect()`/`panic!()` paths, rewrote `json_min` string escaping in linear time, corrected VHT/HE/EHT rate and preamble math, fixed Radiotap FHSS alignment and MBSSID (`0x47`) / Non-Inheritance (`0xFF` ext `56`) parsing, calibrated WIDS / roaming exclusions, and fixed 95% bootstrap CI percentile indices in `wifi-core`.
+- Switched SHA-1/HMAC-SHA1 buffers to stack allocation, precomputed AES round keys, fixed WPA3-SAE AKM 8 (`key_version == 0`) CMAC/HMAC verification, enforced strict CCMP/GCMP AAD/nonce checks, indexed GTK keys by KeyID, and redacted keys in `Debug` (`wifi-core::crypto_wpa`).
+- Fixed Kleene 3-valued filter negation, 2.4 GHz 40 MHz bonded center offsets, virtualized hex dissector scrolling, headless `RadAirState::new_headless` isolation, Windows CLI `AttachConsole`, strict Linux/SSH/config (`0o700`/`0o600`) privilege and FFI boundaries, and recursive-descent SPDX boolean evaluation in `scripts/license_audit.py`.
+- Resolved Windows-only Clippy warnings in `crates/wifi-capture/src/radio_win.rs` and `crates/radair/src/config.rs`.
 
 ## [0.1.0-beta.1] - 2026-11-25
 
+### Highlights
+- Initial public release of RadAir with desktop GUI (`radair`) and headless CLI/sensor (`radair`, `radair-sensor`) for IEEE 802.11 PHY airtime analysis, unexplained occupancy detection, and `0xDD` Vendor-IE mutation tracking.
+- Implemented dwell-normalized What-If simulation with bootstrap confidence intervals, 16 RF/WIDS rules, and pure-Rust WPA2/WPA3 CCMP-128 / GCMP-128 / GCMP-256 decryption.
+- Calibrated airtime math against `tshark 4.2.2` / `4.6.10` (`0.00 us` MAE on `sample_capture.pcapng`) and verified live `MT7612U` (`mt76x2u`) capture on Linux (`2.4 GHz` / `5 GHz` +DFS) plus Windows/macOS cross-platform builds.
+
 ### Added
-- **IEEE 802.11 PHY Airtime & Measurement Advisor (`wifi-core`):**
-  - Microsecond PHY duration calculation across `11a/b/g/n/ac/ax/be` (including shared A-MPDU preamble accounting and IEEE 802.11ax HE SU/ER-SU verification vectors).
-  - Squarified Airtime Treemap with drill-down (`All Channels -> Channel -> Physical AP -> BSSID -> Station`), measurement confidence badges (`High`/`Medium`/`Low`), and Explain Mode metric explanations.
-  - Dwell-normalized **What-If Airtime Simulator** with deterministic bootstrap confidence intervals, scenario JSON export, and Before/After validation (`radair whatif`, `radair validate`).
-  - **Unexplained Occupancy** analyzer (`QBSS Load` median minus computed 802.11 PHY airtime), 2.4/5/6 GHz channel-overlap spectral graph, and CCI/ACI interference matrix.
-  - **`0xDD` Vendor-IE Mutation Lab:** Tracks byte-level changes (`[MUTATING]`, `[STATIC]`, `ZeroPadding`), Shannon entropy (`0.0-8.0` bits/byte), ASCII extraction, and TLV decoding.
-  - Secondary inspection: 16 RF/WIDS rules with Policy Profiles and rogue allowlists, pure-Rust CCMP-128 / GCMP-128 / GCMP-256 decryption (`PSK`/`PMK`/`TK`), Filter DSL v2, and Station Forensics (`11k/11v/11r`, LAA IE fingerprinting).
-- **Headless CLI & Unattended Sensor (`radair`, `radair-sensor`):**
-  - Headless subcommands: `analyze`, `diff`, `frames`, `qbss`, `timeline`, `unexplained`, `whatif`, `validate`, `vendor-ie`, `capture`, `capture-multi`, `merge`, `bench-gen`, `sensor`, `trend`.
-  - O(1)-memory streaming per-frame CSV/JSONL export with `1:1` `frame_no` alignment to Wireshark `frame.number` and optional HMAC-SHA256 MAC pseudonymization.
-  - GUI-free `radair-sensor` binary (`--no-default-features`) and `packaging/radair-sensor.service` for Linux / ARM64 (`aarch64`) unattended deployment.
-- **Validation, Consolidated Reports, Reference Scripts & Release Signing:**
-  - `scripts/compare_wireshark.py`, `scripts/ap_survey_logger.sh`, `scripts/compare_reference.py`, `scripts/vendor_ie_fp_rate.py`, `scripts/bench_1m.sh`, `scripts/bench_competitors.py`, and `scripts/bench_kismet.py`.
-  - `docs/ACCURACY.md`, `docs/PERFORMANCE.md`, `docs/HARDWARE_MATRIX.md`, `docs/TEST_REPORT.md` (consolidated cross-platform & residential field test report), `docs/RELEASE_NOTES_v0.1.0-beta.1.md`, and `docs/RELEASE_SIGNING.md`.
-  - GitHub Actions release workflow (`.github/workflows/release.yml`) building Windows `.exe`/`.zip`, Linux `.deb`/`.tar.gz` (with `radair-sensor`), and macOS Universal `.dmg`, with automatic SLSA/Sigstore build provenance attestation (`actions/attest-build-provenance@v2`), secret-gated Windows Authenticode (`signtool.exe`), macOS Developer ID + `notarytool` notarization, and optional detached GPG checksum signing (`SHA256SUMS.txt.asc`).
-- **Licensing & Governance:**
-  - Licensed under `GPL-3.0-or-later` with SPDX headers, `THIRD_PARTY_NOTICES.md`, `CONTRIBUTING.md`, and automated `scripts/license_audit.py` (`383` packages verified).
+- `wifi-core` analysis engine: microsecond PHY duration across `11a/b/g/n/ac/ax/be`, squarified Airtime Treemap, confidence badges, What-If simulator (`radair whatif`, `radair validate`), Unexplained Occupancy (`QBSS Load` vs PHY airtime), 2.4/5/6 GHz spectral overlap, `0xDD` Vendor-IE mutation/entropy/TLV decoding, 16 RF/WIDS rules, pure-Rust CCMP-128 / GCMP-128 / GCMP-256 decryption, Filter DSL v2, and Station Forensics (`11k/11v/11r`).
+- Headless CLI subcommands (`analyze`, `diff`, `frames`, `qbss`, `timeline`, `unexplained`, `whatif`, `validate`, `vendor-ie`, `capture`, `capture-multi`, `merge`, `bench-gen`, `sensor`, `trend`), streaming per-frame CSV/JSONL export, optional HMAC-SHA256 MAC pseudonymization, and `radair-sensor.service`.
+- Reference validation scripts (`scripts/compare_wireshark.py`, `scripts/ap_survey_logger.sh`, `scripts/compare_reference.py`, `scripts/vendor_ie_fp_rate.py`, `scripts/bench_competitors.py`), documentation (`docs/ACCURACY.md`, `docs/PERFORMANCE.md`, `docs/HARDWARE_MATRIX.md`, `docs/TEST_REPORT.md`, `docs/RELEASE_SIGNING.md`), and `.github/workflows/release.yml` with SLSA/Sigstore provenance attestation and optional Windows/macOS/GPG signing.
+- `GPL-3.0-or-later` licensing with SPDX headers, `THIRD_PARTY_NOTICES.md`, `CONTRIBUTING.md`, and `scripts/license_audit.py`.
 
 ### Changed
-- Added `[profile.release]` (`opt-level = 3`, `lto = "thin"`, `strip = "symbols"`) to reduce release binary sizes (`radair` `14.81 MiB` [`15,524,864 B`], `radair-sensor` `3.09 MiB` [`3,240,064 B`], `radair.exe` `9.49 MiB` [`9,951,744 B`], macOS Universal `8.68 MiB` [`9,100,912 B`]) without compromising runtime throughput or panic unwind RAII monitor-mode restoration.
-- Standardized package, launcher scripts, and CI workflow references to `radair`.
+- Added `[profile.release]` (`opt-level = 3`, `lto = "thin"`, `strip = "symbols"`) to reduce release binary footprints (`radair` `14.81 MiB`, `radair-sensor` `3.09 MiB`, `radair.exe` `9.49 MiB`, macOS Universal `8.68 MiB`) while retaining panic-unwind RAII monitor-mode restoration.
+- Standardized package, launcher script, and CI workflow references to `radair`.
 
 ### Fixed
-- **`--anonymize-macs` Observation & Diff Text Leakage:** Added `anonymize_macs_in_text` in `wifi-core/src/provenance.rs` and applied it across HTML/Markdown/JSON/CSV audit observation builders (`reports.rs`) and `diff.rs` reports so `--anonymize-macs --keep-oui` leaks zero raw individual MACs anywhere in output text.
-- **`radair validate --anonymize-macs` Entity Matching:** Updated `validate_what_if_before_after` in `what_if.rs` to pseudonymize scenario predictions consistently with anonymized before/after traces without leaking raw MACs.
-- **Adjacent-Channel Hopper Beacon Bleed (`12 -> 0` False Evil-Twin Alerts):** Added `ParsedFrame::beacon_advertised_channel()` using authoritative Beacon IE `DS Parameter Set` / `HT Operation` primary channels across `BssidMetadata`, `buckets.rs`, and `QbssSeriesStore`, eliminating all `12 -> 0` hopper Evil-Twin false positives on `real_survey_all` and preventing cross-channel QBSS bleed.
-- **Graceful `BrokenPipe` (`rc=0`) Handling:** Handled `ErrorKind::BrokenPipe` cleanly in `main.rs`, `sensor_bin.rs`, and streaming `headless.rs` exports so piping CLI commands (e.g., `| head`) exits cleanly with code `0`.
-- **Headless Capture Disk-Full Cleanup Safety:** Ordered `rx` channel drop before `worker.join()` on `writer.append_packet` errors in `run_headless_capture_to_file` (`offline.rs`) to guarantee clean monitor-mode restoration without deadlock.
-- **Windows `ERROR_NOT_SUPPORTED (50)` Passive Fallback & PS 5.1 Reporting:** Suppressed redundant retry/bogus switch events on Windows Error `50`, exited channel hopper cleanly with a non-fatal warning to continue passive current-channel Npcap capture (`4,420` live frames / `894.6 KB` verified on MT7612U), and ensured Windows PowerShell 5.1 GUI/functional test runners capture exact exit codes (`9/9 PASS`).
-- **Provenance Markdown SHB Hardware & Interface:** Rendered `pcapng_shb_hardware` adapter fallback and `pcapng_if_name` in `ProvenanceMetadata::to_markdown_block`.
+- Fixed `--anonymize-macs` leakage across HTML/Markdown/JSON/CSV observation reports and `diff.rs` text via `anonymize_macs_in_text`, and aligned `validate_what_if_before_after` entity matching when `--anonymize-macs` is active.
+- Eliminated `12 -> 0` adjacent-channel hopper Evil-Twin false positives and cross-channel QBSS bleed using `ParsedFrame::beacon_advertised_channel()`.
+- Handled `ErrorKind::BrokenPipe` cleanly with exit code `0` across streaming CLI exports, and ordered `rx` channel drop before `worker.join()` on disk-full capture write errors to prevent monitor-mode teardown deadlocks.
+- Handled Windows `ERROR_NOT_SUPPORTED (50)` channel-switch failures cleanly by continuing passive current-channel Npcap capture (`4,420` live frames on `MT7612U`), updated PowerShell 5.1 runners to propagate exact exit codes (`9/9 PASS`), and rendered `pcapng_shb_hardware` and `pcapng_if_name` in `ProvenanceMetadata::to_markdown_block`.
 
-### Verified vs. Pending Hardware Scope
-- **Verified:** `127 / 127` workspace & golden tests (`0` Clippy warnings on Linux and `x86_64-pc-windows-gnu`), `383`-package `LICENSE AUDIT PASSED`, Linux `MT7612U` (`mt76x2u`) live monitor (`2.4 GHz` / `5 GHz` +DFS), `Kismet 2026.10.R1` process-tree benchmark, `86,591`-frame anonymized residential field traces (`5 GHz CH 64` idle/load + all-band hopper) with `tshark 4.2.2` calibration, macOS Apple M2 `11/11 PASS` + `1M` offline/GUI benchmarks, and Windows 11 `9/9 PASS` + `1M` offline (`6.46 s` analyze, `154,727` fps) / GUI (`0%` idle CPU) + live `Error 50` passive fallback (`4,420` frames, `Experimental`).
-- **Pending Physical Hardware Verification:** `6 GHz` / `802.11ax` live capture (`MT7921AU`), multi-NIC concurrent arrays (`capture-multi`), physical OpenWrt `iw survey` correlation, and Raspberry Pi field deployment (software, unit tests, and automation scripts implemented; physical hardware not available).
+### Hardware scope
+- Verified `127 / 127` workspace and golden tests, `383`-package `LICENSE AUDIT PASSED`, Linux `MT7612U` live monitor (`2.4 GHz` / `5 GHz` +DFS), `Kismet 2026.10.R1` process-tree benchmark, `86,591`-frame anonymized residential field traces with `tshark 4.2.2` calibration, macOS Apple M2 `11/11 PASS`, and Windows 11 `9/9 PASS` + passive fallback (`4,420` frames).
+- Physical `6 GHz` / `802.11ax` live capture (`MT7921AU`), multi-NIC concurrent arrays (`capture-multi`), physical OpenWrt `iw survey` correlation, and Raspberry Pi field deployment remain pending physical hardware availability.
+
+[0.3.0]: https://github.com/sarsdev-tr/RadAir/compare/v0.2.2...v0.3.0
+[0.2.2]: https://github.com/sarsdev-tr/RadAir/compare/v0.2.1...v0.2.2
+[0.2.1]: https://github.com/sarsdev-tr/RadAir/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/sarsdev-tr/RadAir/compare/v0.1.2...v0.2.0
+[0.1.2]: https://github.com/sarsdev-tr/RadAir/compare/v0.1.1...v0.1.2
+[0.1.1]: https://github.com/sarsdev-tr/RadAir/compare/v0.1.0-beta.1...v0.1.1
+[0.1.0-beta.1]: https://github.com/sarsdev-tr/RadAir/releases/tag/v0.1.0-beta.1
