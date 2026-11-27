@@ -17,6 +17,7 @@ mod primitives;
 mod tests;
 
 pub use decryptor::*;
+pub(crate) use primitives::zeroize_slice;
 pub use primitives::*;
 
 /// Maximum pending (ANonce-bearing) EAPOL-Key M1 state entries retained to bound memory under floods.

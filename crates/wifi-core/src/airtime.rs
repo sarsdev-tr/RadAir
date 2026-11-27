@@ -129,12 +129,15 @@ pub fn calculate_frame_airtime(
             he_eht_preamble_us(&he, is_eht)
         };
         let sym_ns = 12_800 + u64::from(he.gi_ns);
-        let data_us = ceil_to_symbol_us_coded(on_air_bytes, rate_kbps, sym_ns, he.ldpc);
-        let payload_us = data_us.saturating_add(if is_ampdu_subframe {
-            0
+        let payload_us = if is_ampdu_subframe {
+            ((on_air_bytes as u64)
+                .saturating_add(4)
+                .saturating_mul(8_000))
+            .div_ceil(u64::from(rate_kbps.max(1)))
         } else {
-            u64::from(he.pe_us)
-        });
+            ceil_to_symbol_us_coded(on_air_bytes, rate_kbps, sym_ns, he.ldpc)
+                .saturating_add(u64::from(he.pe_us))
+        };
         return AirtimeResult {
             total_us: preamble_us + payload_us,
             preamble_us,
@@ -364,10 +367,10 @@ mod tests {
         // 3SS => 4 LTF; 2x LTF(6.4+1.6)=8 us * 4 = 32 us; ER-SU pre-LTF 44 => 76 us preamble.
         assert_eq!(res_ersu.preamble_us, 76);
 
-        // Vector 4: A-MPDU subframe drops preamble and PE extension
+        // Vector 4: A-MPDU subframe drops preamble and PE extension, using continuous subframe air time
         let res_sub = calculate_frame_airtime(&rt_long, 100, FrameKind::Data, true);
         assert_eq!(res_sub.preamble_us, 0);
-        assert_eq!(res_sub.payload_us, 112);
+        assert_eq!(res_sub.payload_us, 114);
     }
 
     #[test]

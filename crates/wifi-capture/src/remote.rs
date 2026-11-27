@@ -5,6 +5,7 @@
 //! traffic from a remote Linux / Raspberry Pi / VM Monitor-mode sensor without requiring
 //! local Monitor Mode kernel support.
 
+#[cfg(unix)]
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -431,6 +432,20 @@ pub fn stream_live_pcap_reader<R: Read>(
                     interfaces.clear();
                 }
                 Block::InterfaceDescription(idb) => {
+                    if interfaces.len() >= crate::offline::MAX_PCAPNG_INTERFACES {
+                        return Err(ActionableCaptureError {
+                            what_happened: format!(
+                                "Remote PCAPNG exceeds maximum supported interfaces ({}).",
+                                crate::offline::MAX_PCAPNG_INTERFACES
+                            ),
+                            why_it_happened:
+                                "Too many InterfaceDescriptionBlocks in a single PCAPNG section."
+                                    .into(),
+                            what_to_do_next: "Restart the remote tcpdump/sensor stream.".into(),
+                            can_fallback_to_offline: true,
+                            requires_elevation: false,
+                        });
+                    }
                     interfaces.push(wifi_core::PcapNgIfaceMeta::from_idb(&idb));
                 }
                 Block::EnhancedPacket(epb) => {
@@ -577,7 +592,7 @@ pub fn run_remote_sensor_capture(
                     return;
                 }
             };
-            let Some(addr) = addrs.into_iter().next() else {
+            if addrs.is_empty() {
                 let _ = tx.send(CaptureEvent::Error(ActionableCaptureError {
                     what_happened: format!("No socket address resolved for '{host_port}'."),
                     why_it_happened: "DNS/address resolution returned zero endpoints.".into(),
@@ -586,22 +601,35 @@ pub fn run_remote_sensor_capture(
                     requires_elevation: false,
                 }));
                 return;
-            };
-            let stream = match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = tx.send(CaptureEvent::Error(ActionableCaptureError {
-                        what_happened: format!("Failed to connect to TCP sensor {addr}."),
-                        why_it_happened: e.to_string(),
-                        what_to_do_next: format!(
-                            "Start the remote sender (e.g. 'tcpdump -i wlan0 -U -y IEEE802_11_RADIO -w - | nc -l -p {}') and verify firewall rules.",
-                            addr.port()
-                        ),
-                        can_fallback_to_offline: true,
-        requires_elevation: false,
-                    }));
-                    return;
+            }
+            let mut connected = None;
+            let mut last_err = None;
+            let mut last_addr = addrs[0];
+            for addr in addrs {
+                last_addr = addr;
+                match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+                    Ok(s) => {
+                        connected = Some(s);
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
                 }
+            }
+            let Some(stream) = connected else {
+                let err_msg = last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "connection failed".to_owned());
+                let _ = tx.send(CaptureEvent::Error(ActionableCaptureError {
+                    what_happened: format!("Failed to connect to TCP sensor {last_addr}."),
+                    why_it_happened: err_msg,
+                    what_to_do_next: format!(
+                        "Start the remote sender (e.g. 'tcpdump -i wlan0 -U -y IEEE802_11_RADIO -w - | nc -l -p {}') and verify firewall rules.",
+                        last_addr.port()
+                    ),
+                    can_fallback_to_offline: true,
+                    requires_elevation: false,
+                }));
+                return;
             };
             let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
             let wrapped = StopAwareReader {
@@ -645,24 +673,19 @@ pub fn run_remote_sensor_capture(
             }
             #[cfg(not(unix))]
             {
-                let file = match File::open(&path) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        let _ = tx.send(CaptureEvent::Error(ActionableCaptureError {
-                            what_happened: format!(
-                                "Failed to open FIFO / pipe '{}'.",
-                                path.display()
-                            ),
-                            why_it_happened: e.to_string(),
-                            what_to_do_next: "Create the named pipe and ensure permissions match."
-                                .into(),
-                            can_fallback_to_offline: true,
-                            requires_elevation: false,
-                        }));
-                        return;
-                    }
-                };
-                stream_live_pcap_reader(file, stop_flag, tx)
+                let _ = path;
+                Err(ActionableCaptureError {
+                    what_happened: "FIFO ('fifo://') sensor streams are only supported on Unix/Linux/macOS."
+                        .into(),
+                    why_it_happened:
+                        "Windows does not support POSIX non-blocking named FIFOs via filesystem paths."
+                            .into(),
+                    what_to_do_next:
+                        "Use a 'tcp://host:port' or 'ssh://user@host/iface' remote sensor endpoint instead."
+                            .into(),
+                    can_fallback_to_offline: true,
+                    requires_elevation: false,
+                })
             }
         }
         RemoteSensorSpec::Ssh {
@@ -679,7 +702,7 @@ pub fn run_remote_sensor_capture(
                 None => String::new(),
             };
             let remote_cmd = format!(
-                "ip link set {iface} down 2>/dev/null || true; iw dev {iface} set type monitor 2>/dev/null || true; ip link set {iface} up 2>/dev/null || true; {tune_cmd}exec tcpdump -i {iface} -U -s 65535 -y IEEE802_11_RADIO -w -"
+                "cleanup() {{ if [ -n \"${{PID:-}}\" ]; then kill \"$PID\" 2>/dev/null || true; fi; iw dev {iface} set type managed 2>/dev/null || true; ip link set {iface} up 2>/dev/null || true; }}; trap cleanup EXIT INT TERM HUP; ip link set {iface} down 2>/dev/null || true; iw dev {iface} set type monitor 2>/dev/null || true; ip link set {iface} up 2>/dev/null || true; {tune_cmd}tcpdump -i {iface} -U -s 65535 -y IEEE802_11_RADIO -w - & PID=$!; wait \"$PID\""
             );
             let mut cmd = Command::new("ssh");
             cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]);
@@ -703,7 +726,7 @@ pub fn run_remote_sensor_capture(
                             "Verify OpenSSH ('ssh') is installed in PATH with key-based login configured."
                                 .into(),
                         can_fallback_to_offline: true,
-        requires_elevation: false,
+                        requires_elevation: false,
                     }));
                     return;
                 }
@@ -733,9 +756,11 @@ pub fn run_remote_sensor_capture(
 
             let stderr_handle = stderr.map(|mut s| {
                 std::thread::spawn(move || {
-                    let mut text = String::new();
-                    let _ = s.read_to_string(&mut text);
-                    text
+                    const MAX_STDERR: usize = 65_536;
+                    let mut buf = Vec::new();
+                    let _ = s.by_ref().take(MAX_STDERR as u64).read_to_end(&mut buf);
+                    let _ = std::io::copy(&mut s, &mut std::io::sink());
+                    String::from_utf8_lossy(&buf).into_owned()
                 })
             });
 
@@ -795,7 +820,15 @@ pub fn parse_multi_sensor_specs(raw: &str) -> Result<Vec<String>, ActionableCapt
         .map(ToOwned::to_owned)
         .collect();
     if entries.is_empty() {
-        return Err(RemoteSensorSpec::parse("").unwrap_err());
+        return Err(ActionableCaptureError {
+            what_happened: "No remote sensor URI specified.".into(),
+            why_it_happened: "Expected tcp://, ssh://, or fifo:// endpoint.".into(),
+            what_to_do_next:
+                "Provide one or more endpoints (e.g. 'ssh://pi@192.168.1.50/wlan0@36' or 'tcp://127.0.0.1:5555')."
+                    .into(),
+            can_fallback_to_offline: true,
+            requires_elevation: false,
+        });
     }
     for spec in &entries {
         let _ = RemoteSensorSpec::parse(spec)?;
@@ -847,7 +880,8 @@ pub fn run_multi_remote_sensor_capture(
             }
             CaptureEvent::Progress(_)
             | CaptureEvent::Completed { .. }
-            | CaptureEvent::ChannelSwitch { .. } => {}
+            | CaptureEvent::ChannelSwitch { .. }
+            | CaptureEvent::FileMetadata(_) => {}
         }
     }
 
@@ -1073,5 +1107,11 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn parse_multi_sensor_specs_rejects_empty_without_panic() {
+        assert!(parse_multi_sensor_specs("").is_err());
+        assert!(parse_multi_sensor_specs("  \n ;  ").is_err());
     }
 }

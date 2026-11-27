@@ -44,6 +44,7 @@ deb_depends = [
     "libxkbcommon0",
     "libegl1",
     "iw",
+    "iproute2",
     "polkitd | policykit-1",
 ]
 short_description = "Industrial 802.11 Airtime, Treemap and Vendor-IE Studio"

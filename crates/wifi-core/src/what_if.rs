@@ -575,13 +575,28 @@ pub fn bootstrap_what_if_interval(
         samples.sort_by(f32::total_cmp);
         let p5 = samples[(BOOT_ITERS * 25) / 1000];
         let p95 = samples[(BOOT_ITERS * 975) / 1000];
-        (p5.min(point_reduction_pct), p95.max(point_reduction_pct))
+        let point = if point_reduction_pct.is_finite() {
+            point_reduction_pct.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        (p5.min(point), p95.max(point))
     } else {
-        (point_reduction_pct, point_reduction_pct)
+        let point = if point_reduction_pct.is_finite() {
+            point_reduction_pct.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        (point, point)
     };
 
-    let lo = (boot_lo - unc_margin_pp).clamp(0.0, point_reduction_pct);
-    let hi = (boot_hi + unc_margin_pp).clamp(point_reduction_pct, 100.0);
+    let point = if point_reduction_pct.is_finite() {
+        point_reduction_pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let lo = (boot_lo - unc_margin_pp).clamp(0.0, point);
+    let hi = (boot_hi + unc_margin_pp).clamp(point, 100.0);
     (lo, hi)
 }
 
@@ -981,6 +996,7 @@ fn channel_denom_us(
 }
 
 struct SnapshotUtilMaps {
+    denoms: BTreeMap<(Band, u8), u64>,
     ch: BTreeMap<(Band, u8), f32>,
     bssid: BTreeMap<(Band, u8, String), (String, f32)>,
     client: BTreeMap<(Band, u8, String, String), f32>,
@@ -990,11 +1006,13 @@ fn extract_util_maps(
     snap: &AnalysisSnapshot,
     pseudo: Option<&MacPseudonymizer>,
 ) -> SnapshotUtilMaps {
+    let mut denoms = BTreeMap::new();
     let mut ch_map = BTreeMap::new();
     let mut bssid_map = BTreeMap::new();
     let mut client_map = BTreeMap::new();
     for ch in &snap.tree.channels {
         let denom = channel_denom_us(snap, ch.band, ch.channel, ch.active_window_us);
+        denoms.insert((ch.band, ch.channel), denom);
         let ch_util =
             ((ch.counters.total_airtime_us as f64 / denom as f64) * 100.0).min(100.0) as f32;
         ch_map.insert((ch.band, ch.channel), ch_util);
@@ -1017,9 +1035,28 @@ fn extract_util_maps(
         }
     }
     SnapshotUtilMaps {
+        denoms,
         ch: ch_map,
         bssid: bssid_map,
         client: client_map,
+    }
+}
+
+fn normalized_pred_util(
+    pred_after_us: u64,
+    pred_saved_us: u64,
+    pred_after_pct: f32,
+    pred_saved_pct: f32,
+    denom_us: Option<u64>,
+) -> (f32, f32) {
+    if let Some(d) = denom_us
+        && d > 0
+    {
+        let after_u = ((pred_after_us as f64 / d as f64) * 100.0).min(100.0) as f32;
+        let saved_u = ((pred_saved_us as f64 / d as f64) * 100.0).min(100.0) as f32;
+        (after_u, saved_u)
+    } else {
+        (pred_after_pct, pred_saved_pct)
     }
 }
 
@@ -1039,7 +1076,12 @@ pub fn validate_what_if_before_after(
     } else {
         pseudo
     };
-    let (b_ch, b_bssid, b_cl) = (before_maps.ch, before_maps.bssid, before_maps.client);
+    let (b_denoms, b_ch, b_bssid, b_cl) = (
+        before_maps.denoms,
+        before_maps.ch,
+        before_maps.bssid,
+        before_maps.client,
+    );
     let (a_ch, a_bssid, a_cl) = (after_maps.ch, after_maps.bssid, after_maps.client);
     let mut rows = Vec::new();
     let mut ch_err_sum = 0.0f32;
@@ -1051,8 +1093,15 @@ pub fn validate_what_if_before_after(
             .copied()
             .unwrap_or(pred.baseline_util_pct);
         let after_u = a_ch.get(&(pred.band, pred.channel)).copied().unwrap_or(0.0);
+        let (pred_after_u, pred_sav_u) = normalized_pred_util(
+            pred.simulated_airtime_us,
+            pred.saved_airtime_us,
+            pred.simulated_util_pct,
+            pred.saved_util_pct,
+            b_denoms.get(&(pred.band, pred.channel)).copied(),
+        );
         let measured_sav = before_u - after_u;
-        let err = measured_sav - pred.saved_util_pct;
+        let err = measured_sav - pred_sav_u;
         let abs_err = err.abs();
         let conf_b = confidence_for_channel(&before.quality, pred.band, pred.channel).level;
         let conf_a = confidence_for_channel(&after.quality, pred.band, pred.channel).level;
@@ -1064,9 +1113,9 @@ pub fn validate_what_if_before_after(
             entity_id: format!("{} CH {}", pred.band.label(), pred.channel),
             label: format!("CH {}", pred.channel),
             before_util_pct: before_u,
-            predicted_after_util_pct: pred.simulated_util_pct,
+            predicted_after_util_pct: pred_after_u,
             after_measured_util_pct: after_u,
-            predicted_saving_pp: pred.saved_util_pct,
+            predicted_saving_pp: pred_sav_u,
             measured_saving_pp: measured_sav,
             error_pp: err,
             abs_error_pp: abs_err,
@@ -1083,8 +1132,15 @@ pub fn validate_what_if_before_after(
         let after_u = a_bssid
             .get(&(pred.band, pred.channel, pred_mac.clone()))
             .map_or(0.0, |(_, u)| *u);
+        let (pred_after_u, pred_sav_u) = normalized_pred_util(
+            pred.simulated_airtime_us,
+            pred.saved_airtime_us,
+            pred.simulated_util_pct,
+            pred.saved_util_pct,
+            b_denoms.get(&(pred.band, pred.channel)).copied(),
+        );
         let measured_sav = before_u - after_u;
-        let err = measured_sav - pred.saved_util_pct;
+        let err = measured_sav - pred_sav_u;
         let conf_b = confidence_for_channel(&before.quality, pred.band, pred.channel).level;
         let conf_a = confidence_for_channel(&after.quality, pred.band, pred.channel).level;
         rows.push(WhatIfValidationRow {
@@ -1092,9 +1148,9 @@ pub fn validate_what_if_before_after(
             entity_id: format!("{} (CH {})", pred_mac, pred.channel),
             label: ssid,
             before_util_pct: before_u,
-            predicted_after_util_pct: pred.simulated_util_pct,
+            predicted_after_util_pct: pred_after_u,
             after_measured_util_pct: after_u,
-            predicted_saving_pp: pred.saved_util_pct,
+            predicted_saving_pp: pred_sav_u,
             measured_saving_pp: measured_sav,
             error_pp: err,
             abs_error_pp: err.abs(),
@@ -1113,8 +1169,15 @@ pub fn validate_what_if_before_after(
             .get(&(pred.band, pred.channel, b_mac.clone(), c_mac.clone()))
             .copied()
             .unwrap_or(0.0);
+        let (pred_after_u, pred_sav_u) = normalized_pred_util(
+            pred.simulated_airtime_us,
+            pred.saved_airtime_us,
+            pred.simulated_util_pct,
+            pred.saved_util_pct,
+            b_denoms.get(&(pred.band, pred.channel)).copied(),
+        );
         let measured_sav = before_u - after_u;
-        let err = measured_sav - pred.saved_util_pct;
+        let err = measured_sav - pred_sav_u;
         let conf_b = confidence_for_channel(&before.quality, pred.band, pred.channel).level;
         let conf_a = confidence_for_channel(&after.quality, pred.band, pred.channel).level;
         rows.push(WhatIfValidationRow {
@@ -1122,9 +1185,9 @@ pub fn validate_what_if_before_after(
             entity_id: format!("{b_mac} -> {c_mac}"),
             label: format!("CH {}", pred.channel),
             before_util_pct: before_u,
-            predicted_after_util_pct: pred.simulated_util_pct,
+            predicted_after_util_pct: pred_after_u,
             after_measured_util_pct: after_u,
-            predicted_saving_pp: pred.saved_util_pct,
+            predicted_saving_pp: pred_sav_u,
             measured_saving_pp: measured_sav,
             error_pp: err,
             abs_error_pp: err.abs(),
@@ -1195,7 +1258,15 @@ impl WhatIfValidationReport {
     }
 
     pub fn to_csv(&self) -> String {
-        let mut csv = self.provenance.to_csv_comment_header();
+        self.to_csv_with_comments(true)
+    }
+
+    pub fn to_csv_with_comments(&self, include_comments: bool) -> String {
+        let mut csv = if include_comments {
+            self.provenance.to_csv_comment_header()
+        } else {
+            String::new()
+        };
         csv.push_str("entity_kind,entity_id,label,before_util_pct,predicted_after_util_pct,after_measured_util_pct,predicted_saving_pp,measured_saving_pp,error_pp,abs_error_pp,confidence\n");
         for r in &self.rows {
             let _ = writeln!(

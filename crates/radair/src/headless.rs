@@ -21,7 +21,6 @@ pub enum HeadlessFormat {
     Markdown,
     Html,
     Csv,
-    Jsonl,
     PrescriptionMd,
     PrescriptionHtml,
     PrescriptionJson,
@@ -137,10 +136,9 @@ pub struct VendorIeCliArgs {
     pub no_header_comments: bool,
 }
 
-fn parse_format(raw: &str) -> Result<HeadlessFormat, String> {
+fn parse_analyze_format(raw: &str) -> Result<HeadlessFormat, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "json" => Ok(HeadlessFormat::Json),
-        "jsonl" => Ok(HeadlessFormat::Jsonl),
         "md" | "markdown" => Ok(HeadlessFormat::Markdown),
         "html" | "htm" => Ok(HeadlessFormat::Html),
         "csv" => Ok(HeadlessFormat::Csv),
@@ -148,7 +146,28 @@ fn parse_format(raw: &str) -> Result<HeadlessFormat, String> {
         "prescription-html" => Ok(HeadlessFormat::PrescriptionHtml),
         "prescription-json" => Ok(HeadlessFormat::PrescriptionJson),
         other => Err(format!(
-            "Unsupported --format '{other}'. Expected json, md, html, csv, jsonl, prescription-md, prescription-html, or prescription-json."
+            "Unsupported --format '{other}' for 'analyze'. Expected json, md, html, csv, prescription-md, prescription-html, or prescription-json."
+        )),
+    }
+}
+
+fn parse_diff_format(raw: &str) -> Result<HeadlessFormat, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "md" | "markdown" => Ok(HeadlessFormat::Markdown),
+        "json" => Ok(HeadlessFormat::Json),
+        other => Err(format!(
+            "Unsupported --format '{other}' for 'diff'. Expected md or json."
+        )),
+    }
+}
+
+fn parse_csv_json_md_format(raw: &str, cmd_name: &str) -> Result<HeadlessFormat, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "csv" => Ok(HeadlessFormat::Csv),
+        "json" => Ok(HeadlessFormat::Json),
+        "md" | "markdown" => Ok(HeadlessFormat::Markdown),
+        other => Err(format!(
+            "Unsupported --format '{other}' for '{cmd_name}'. Expected csv, json, or md."
         )),
     }
 }
@@ -184,7 +203,7 @@ pub fn parse_analyze_args(args: &[String]) -> Result<AnalyzeCliArgs, String> {
             "--sample" => input = Some("--sample".to_owned()),
             "--format" | "-f" => {
                 i += 1;
-                format = parse_format(args.get(i).ok_or("--format requires a value")?)?;
+                format = parse_analyze_format(args.get(i).ok_or("--format requires a value")?)?;
             }
             "--out" | "-o" => {
                 i += 1;
@@ -202,9 +221,8 @@ pub fn parse_analyze_args(args: &[String]) -> Result<AnalyzeCliArgs, String> {
             }
             "--policy" => {
                 i += 1;
-                policy = RfPolicyProfile::from_slug(
-                    args.get(i).ok_or("--policy requires a profile name")?,
-                );
+                let slug = args.get(i).ok_or("--policy requires a profile name")?;
+                policy = RfPolicyProfile::try_from_slug(slug)?;
             }
             "--psk" => {
                 i += 1;
@@ -272,7 +290,7 @@ pub fn parse_diff_args(args: &[String]) -> Result<DiffCliArgs, String> {
             "--sample" => positionals.push("--sample".to_owned()),
             "--format" | "-f" => {
                 i += 1;
-                format = parse_format(args.get(i).ok_or("--format requires a value")?)?;
+                format = parse_diff_format(args.get(i).ok_or("--format requires md or json")?)?;
             }
             "--out" | "-o" => {
                 i += 1;
@@ -528,7 +546,10 @@ pub fn parse_unexplained_args(args: &[String]) -> Result<UnexplainedCliArgs, Str
             "--sample" => input = Some("--sample".to_owned()),
             "--format" | "-f" => {
                 i += 1;
-                format = parse_format(args.get(i).ok_or("--format requires csv, json, or md")?)?;
+                format = parse_csv_json_md_format(
+                    args.get(i).ok_or("--format requires csv, json, or md")?,
+                    "unexplained",
+                )?;
             }
             "--out" | "-o" => {
                 i += 1;
@@ -672,7 +693,10 @@ pub fn parse_validate_args(args: &[String]) -> Result<ValidateCliArgs, String> {
             }
             "--format" | "-f" => {
                 i += 1;
-                format = parse_format(args.get(i).ok_or("--format requires md, json, or csv")?)?;
+                format = parse_csv_json_md_format(
+                    args.get(i).ok_or("--format requires md, json, or csv")?,
+                    "validate",
+                )?;
             }
             "--out" | "-o" => {
                 i += 1;
@@ -881,7 +905,6 @@ pub fn execute_analyze(args: &AnalyzeCliArgs) -> Result<(i32, String), String> {
         HeadlessFormat::PrescriptionMd => state.build_prescription_report_markdown(&opts),
         HeadlessFormat::PrescriptionHtml => state.build_prescription_report_html(&opts),
         HeadlessFormat::PrescriptionJson => state.build_prescription_report_json(&opts),
-        HeadlessFormat::Jsonl => state.build_audit_report_json_with_opts(&opts),
     };
     if let Some(ref out_path) = args.out_path {
         write_output_file(out_path, &report)?;
@@ -1317,7 +1340,7 @@ pub fn execute_unexplained(args: &UnexplainedCliArgs) -> Result<String, String> 
             .retain(|c| allowed_ch.contains(&(c.band, c.channel)));
     }
     let out_str = match args.format {
-        HeadlessFormat::Json | HeadlessFormat::Jsonl => report.to_json(Some(&prov)),
+        HeadlessFormat::Json => report.to_json(Some(&prov)),
         HeadlessFormat::Markdown | HeadlessFormat::PrescriptionMd => {
             report.to_markdown(Some(&prov))
         }
@@ -1399,19 +1422,8 @@ pub fn execute_validate(args: &ValidateCliArgs) -> Result<String, String> {
         pseudo.as_ref(),
     );
     let out_str = match args.format {
-        HeadlessFormat::Json | HeadlessFormat::Jsonl => report.to_json(),
-        HeadlessFormat::Csv => {
-            let csv = report.to_csv();
-            if args.no_header_comments {
-                csv.lines()
-                    .filter(|l| !l.starts_with('#'))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-                    + "\n"
-            } else {
-                csv
-            }
-        }
+        HeadlessFormat::Json => report.to_json(),
+        HeadlessFormat::Csv => report.to_csv_with_comments(!args.no_header_comments),
         _ => report.to_markdown(),
     };
     if let Some(ref p) = args.out_path {
@@ -1721,5 +1733,87 @@ mod tests {
         };
         let n = execute_frames_to_writer(&f_args, &mut w).expect("BrokenPipe must stop cleanly");
         assert!(n > 0 && n < synth_pcap::SAMPLE_PACKET_COUNT as u64);
+    }
+
+    #[test]
+    fn headless_parsers_enforce_strict_policy_formats_and_validate_comments() {
+        assert!(
+            parse_analyze_args(&["--sample".into(), "--policy".into(), "bogus".into()]).is_err()
+        );
+        assert!(
+            parse_analyze_args(&["--sample".into(), "--format".into(), "jsonl".into()]).is_err()
+        );
+        assert!(
+            parse_diff_args(&[
+                "--sample".into(),
+                "--sample".into(),
+                "--format".into(),
+                "csv".into()
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_unexplained_args(&["--sample".into(), "--format".into(), "html".into()]).is_err()
+        );
+        assert!(
+            parse_validate_args(&[
+                "--scenario".into(),
+                "s.json".into(),
+                "--before".into(),
+                "--sample".into(),
+                "--after".into(),
+                "--sample".into(),
+                "--format".into(),
+                "html".into()
+            ])
+            .is_err()
+        );
+
+        let dir = std::env::temp_dir().join(format!("radair_validate_hdr_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let scen_path = dir.join("scen.json");
+        let w_args = parse_whatif_args(&[
+            "--sample".into(),
+            "--disable-11b".into(),
+            "--deterministic".into(),
+            "--out".into(),
+            scen_path.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        let _ = execute_whatif(&w_args).unwrap();
+
+        let v_no_hdr = parse_validate_args(&[
+            "--scenario".into(),
+            scen_path.to_string_lossy().into_owned(),
+            "--before".into(),
+            "--sample".into(),
+            "--after".into(),
+            "--sample".into(),
+            "--format".into(),
+            "csv".into(),
+            "--deterministic".into(),
+            "--no-header-comments".into(),
+        ])
+        .unwrap();
+        let csv_plain = execute_validate(&v_no_hdr).unwrap();
+        assert!(!csv_plain.lines().any(|l| l.starts_with('#')));
+
+        let v_hdr = parse_validate_args(&[
+            "--scenario".into(),
+            scen_path.to_string_lossy().into_owned(),
+            "--before".into(),
+            "--sample".into(),
+            "--after".into(),
+            "--sample".into(),
+            "--format".into(),
+            "csv".into(),
+            "--deterministic".into(),
+        ])
+        .unwrap();
+        let csv_with_hdr = execute_validate(&v_hdr).unwrap();
+        assert!(csv_with_hdr.lines().any(|l| l.starts_with('#')));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

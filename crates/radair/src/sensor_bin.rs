@@ -18,7 +18,7 @@ fn write_stdout_graceful(text: &str) {
 fn print_help() {
     let help = format!(
         "RadAir Sensor {} -- Unattended GUI-free 802.11 RF Telemetry Sensor\n\n\
-         USAGE:\n  radair-sensor sensor --iface IFACE [--channel N[/WIDTH] | --hop all|2.4g|5g|6g] [--interval SECS] [--max-intervals N] --out DIR [--deterministic]\n  radair-sensor sensor --replay <TRACE|--sample> [--interval SECS] [--max-intervals N] --out DIR [--deterministic]\n  radair-sensor trend <DIR> [--period daily|weekly] [--format md|csv|json] [--out PATH] [--deterministic]\n  radair-sensor capture --iface IFACE [--channel N[/WIDTH] | --hop all|2.4g|5g|6g] [--duration SECS] --out PATH\n  radair-sensor capture-multi --spec IFACE:PLAN [--spec IFACE2:PLAN2 ...] [--duration SECS] --out PATH [--dedup-window-us US]\n  radair-sensor merge <IN1> <IN2> [...] --out PATH [--dedup-window-us US] [--format md|json]\n  radair-sensor bench-gen [--frames N --out PATH] [--sample-out PATH] [--multi-phy-out PATH] [--vendor-ie-pair STATIC MUTATING] [--whatif-pair BEFORE AFTER]\n\n\
+         USAGE:\n  radair-sensor sensor --iface IFACE [--channel N[/WIDTH] | --hop all|2.4g|5g|6g] [--interval SECS] [--max-intervals N] [--max-days DAYS] --out DIR [--deterministic]\n  radair-sensor sensor --replay <TRACE|--sample> [--interval SECS] [--max-intervals N] [--max-days DAYS] --out DIR [--deterministic]\n  radair-sensor trend <DIR> [--period daily|weekly] [--format md|csv|json] [--out PATH] [--deterministic]\n  radair-sensor capture --iface IFACE [--channel N[/WIDTH] | --hop all|2.4g|5g|6g] [--duration SECS] --out PATH\n  radair-sensor capture-multi --spec IFACE:PLAN [--spec IFACE2:PLAN2 ...] [--duration SECS] --out PATH [--dedup-window-us US]\n  radair-sensor merge <IN1> <IN2> [...] --out PATH [--dedup-window-us US] [--format md|json]\n  radair-sensor bench-gen [--frames N --out PATH] [--sample-out PATH] [--multi-phy-out PATH] [--vendor-ie-pair STATIC MUTATING] [--whatif-pair BEFORE AFTER]\n\n\
          OPTIONS:\n  -h, --help      Print help information\n  -V, --version   Print version and GPL-3.0-or-later notice\n",
         env!("CARGO_PKG_VERSION")
     );
@@ -48,8 +48,15 @@ fn main() {
             }
         }
         Some("trend") => {
-            match sensor::parse_trend_args(&args[2..]).and_then(|a| sensor::execute_trend(&a)) {
-                Ok(out) => write_stdout_graceful(&out),
+            match sensor::parse_trend_args(&args[2..]).and_then(|a| {
+                let has_out = a.out_path.is_some();
+                sensor::execute_trend(&a).map(|out| (out, has_out))
+            }) {
+                Ok((out, has_out)) => {
+                    if !has_out {
+                        write_stdout_graceful(&out);
+                    }
+                }
                 Err(e) => {
                     eprintln!("radair-sensor trend error: {e}");
                     std::process::exit(1);

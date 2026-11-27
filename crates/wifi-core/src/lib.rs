@@ -138,8 +138,10 @@ pub struct CaptureAnalyzer {
     pub dwell_segments: Vec<ChannelDwellSegment>,
     pending_dwell: Option<ChannelDwellSegment>,
     pub policy: ObservationPolicy,
+    pub oui_db: wifi_oui::OuiDatabase,
     pub parse_errors: u64,
     prev_ampdu_ref: Option<u32>,
+    prev_ampdu_ref_by_ch: BTreeMap<(Band, u8), u32>,
     catalog_last_seen_seq: BTreeMap<MacAddr, u64>,
     catalog_seq_index: BTreeSet<(u64, MacAddr)>,
     ingest_seq: u64,
@@ -165,8 +167,10 @@ impl CaptureAnalyzer {
             dwell_segments: Vec::new(),
             pending_dwell: None,
             policy: ObservationPolicy::default(),
+            oui_db: wifi_oui::OuiDatabase::embedded().clone(),
             parse_errors: 0,
             prev_ampdu_ref: None,
+            prev_ampdu_ref_by_ch: BTreeMap::new(),
             catalog_last_seen_seq: BTreeMap::new(),
             catalog_seq_index: BTreeSet::new(),
             ingest_seq: 0,
@@ -186,6 +190,7 @@ impl CaptureAnalyzer {
         self.pending_dwell = None;
         self.parse_errors = 0;
         self.prev_ampdu_ref = None;
+        self.prev_ampdu_ref_by_ch.clear();
         self.catalog_last_seen_seq.clear();
         self.catalog_seq_index.clear();
         self.ingest_seq = 0;
@@ -328,9 +333,30 @@ impl CaptureAnalyzer {
         all
     }
 
+    /// Replaces the OUI registry (e.g. after loading a user TSV override) and refreshes cached AP vendors.
+    pub fn set_oui_database(&mut self, oui_db: wifi_oui::OuiDatabase) {
+        self.oui_db = oui_db;
+        for (bssid, meta) in &mut self.catalog {
+            if let Some(entry) = self.oui_db.lookup_mac(bssid.0) {
+                meta.vendor_short.clone_from(&entry.short_name);
+            }
+        }
+    }
+
     /// Ingests one raw packet bearing a Radiotap header.
     pub fn ingest_radiotap_packet(&mut self, raw: &[u8], ts_us: u64) -> Option<ParsedFrame> {
-        let Ok(mut frame) = parse_80211_frame(raw, ts_us, self.prev_ampdu_ref) else {
+        let prev_ampdu = parse_radiotap(raw)
+            .ok()
+            .and_then(|rt| {
+                let ch = rt.band_and_channel();
+                if ch.1 > 0 {
+                    self.prev_ampdu_ref_by_ch.get(&ch).copied()
+                } else {
+                    self.prev_ampdu_ref
+                }
+            })
+            .or(self.prev_ampdu_ref);
+        let Ok(mut frame) = parse_80211_frame(raw, ts_us, prev_ampdu) else {
             self.parse_errors += 1;
             self.loss_tracker.parse_errors += 1;
             return None;
@@ -370,17 +396,42 @@ impl CaptureAnalyzer {
 
         let accepted = self.store.record(&frame);
         if accepted {
-            if frame.kind == FrameKind::Data && !frame.protected && !frame.bad_fcs {
+            if frame.kind == FrameKind::Data && !frame.bad_fcs {
                 let mpdu_with_fcs = raw.get(frame.radiotap.header_len..).unwrap_or(&[]);
-                let mpdu = if frame.has_fcs_at_end && mpdu_with_fcs.len() >= 14 {
+                let mpdu_raw = if frame.has_fcs_at_end && mpdu_with_fcs.len() >= 14 {
                     &mpdu_with_fcs[..mpdu_with_fcs.len() - 4]
                 } else {
                     mpdu_with_fcs
                 };
-                self.wpa_decryptor
-                    .observe_mpdu(mpdu, frame.bssid, frame.station_mac);
+                let mpdu =
+                    crate::ieee80211::strip_mpdu_datapad(mpdu_raw, frame.radiotap.has_datapad);
+                if !frame.protected {
+                    self.wpa_decryptor
+                        .observe_mpdu(&mpdu, frame.bssid, frame.station_mac);
+                } else if self.wpa_decryptor.active_key_count() > 0
+                    && let Some(pt) =
+                        self.wpa_decryptor
+                            .try_decrypt_mpdu(&mpdu, frame.bssid, frame.station_mac)
+                    && pt.len() >= 8 + 99
+                    && pt[..8] == [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8E]
+                {
+                    self.wpa_decryptor.observe_eapol_bytes(
+                        &pt[8..],
+                        frame.bssid,
+                        frame.station_mac,
+                    );
+                }
             }
             self.prev_ampdu_ref = frame.ampdu_ref;
+            if frame.channel > 0 {
+                if let Some(aref) = frame.ampdu_ref {
+                    self.prev_ampdu_ref_by_ch
+                        .insert((frame.band, frame.channel), aref);
+                } else {
+                    self.prev_ampdu_ref_by_ch
+                        .remove(&(frame.band, frame.channel));
+                }
+            }
             self.ingest_seq = self.ingest_seq.saturating_add(1);
             let dwell_epoch = if self.pending_dwell.is_some() {
                 Some(self.dwell_segments.len())
@@ -402,6 +453,9 @@ impl CaptureAnalyzer {
                     meta.update_from_frame(&frame);
                 } else {
                     let mut meta = BssidMetadata::from_bssid(bssid, frame.band, frame.channel);
+                    if let Some(entry) = self.oui_db.lookup_mac(bssid.0) {
+                        meta.vendor_short.clone_from(&entry.short_name);
+                    }
                     meta.update_from_frame(&frame);
                     self.catalog.insert(bssid, meta);
                 }
@@ -446,7 +500,11 @@ impl CaptureAnalyzer {
                         }
                         self.touch_catalog_lru(virt_bssid);
                         let entry = self.catalog.entry(virt_bssid).or_insert_with(|| {
-                            BssidMetadata::from_bssid(virt_bssid, frame.band, adv_ch)
+                            let mut m = BssidMetadata::from_bssid(virt_bssid, frame.band, adv_ch);
+                            if let Some(o) = self.oui_db.lookup_mac(virt_bssid.0) {
+                                m.vendor_short.clone_from(&o.short_name);
+                            }
+                            m
                         });
                         entry.is_nontransmitted_mbssid = true;
                         entry.channel = adv_ch;
@@ -492,11 +550,13 @@ impl CaptureAnalyzer {
     ) -> AnalysisSnapshot {
         let slice = self.store.slice(start_rel_us, end_rel_us);
         // Evaluate global unfiltered observations for accurate warning badges & channel context
-        let mut full_tree = NodeTree::build(
+        let mut full_tree = NodeTree::build_with_wids_and_oui(
             &slice,
             &self.catalog,
             &FilterQuery::default(),
             &BTreeMap::new(),
+            &BTreeSet::new(),
+            &self.oui_db,
         );
         let all_observations =
             ObservationEngine::evaluate_with_policy(&full_tree, &slice, &self.policy);
@@ -516,8 +576,14 @@ impl CaptureAnalyzer {
             }
             (full_tree, all_observations)
         } else {
-            let filtered_tree =
-                NodeTree::build_with_wids(&slice, &self.catalog, filter, &warn_map, &wids_bssids);
+            let filtered_tree = NodeTree::build_with_wids_and_oui(
+                &slice,
+                &self.catalog,
+                filter,
+                &warn_map,
+                &wids_bssids,
+                &self.oui_db,
+            );
             let filtered_obs = ObservationEngine::filter_for_tree(all_observations, &filtered_tree);
             (filtered_tree, filtered_obs)
         };

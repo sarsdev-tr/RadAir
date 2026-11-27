@@ -1,6 +1,6 @@
-# RadAir `v0.1.2` -- Consolidated Cross-Platform & Field Test Report
+# RadAir `v0.2.0` consolidated cross-platform and field test report
 
-This standalone, GitHub-ready verification report consolidates **all offline, desktop GUI, live monitor-mode, competitor benchmark, and residential over-the-air field tests** executed across **Linux (`x86_64`)**, **Windows 11 (`AMD64`)**, and **macOS Sequoia (`arm64`, Apple M2)**. (Platform GUI/field hardware runs below retain their verified `v0.1.0-beta.1` measurements alongside updated `v0.1.2` workspace/CI gates.)
+This standalone, GitHub-ready verification report consolidates **all offline, desktop GUI, live monitor-mode, competitor benchmark, and residential over-the-air field tests** executed across **Linux (`x86_64`)**, **Windows 11 (`AMD64`)**, and **macOS Sequoia (`arm64`, Apple M2)**. (Platform GUI/field hardware runs below retain their verified `v0.1.0-beta.1` measurements alongside updated `v0.2.0` workspace and CI gates.)
 
 > **Privacy & Reproducibility Guarantee:** All live residential captures (`86,591` frames on Linux `MT7612U`) were analyzed with `--anonymize-macs radair-field-2026 --keep-oui --deterministic`. No real household/neighbor SSIDs or un-anonymized individual MAC addresses appear anywhere in this document or repository.
 
@@ -10,7 +10,7 @@ This standalone, GitHub-ready verification report consolidates **all offline, de
 
 | Verification Domain | Status | Primary Evidence |
 | :--- | :---: | :--- |
-| **Workspace Tests & Lints** | **PASS** | **`145 / 145`** unit, seeded adversarial smoke, & golden CLI tests (`0` failed, `0` ignored); `0` Clippy warnings on Linux and Windows (`x86_64-pc-windows-gnu`); `0` rustdoc warnings |
+| **Workspace Tests & Lints** | **PASS** | **`156 / 156`** unit, seeded adversarial smoke, & golden CLI tests across workspace binaries (`0` failed, `0` ignored); `0` Clippy warnings on Linux and Windows (`x86_64-pc-windows-gnu`); `0` rustdoc warnings |
 | **License & Distribution Hygiene** | **PASS** | `GPL-3.0-or-later`, **`383`** workspace/third-party packages audited (`LICENSE AUDIT PASSED`), strict ASCII docs/scripts, `0` privacy leaks |
 | **Airtime Calibration (`tshark 4.2.2` & `4.6.10`)** | **PASS** | `sample_capture.pcapng` (`3,156` frames): **`0.00 us` MAE** (`0.00%`) across `11a`, `11b`, `11n`; What-If **`0.01 pp`** error; Vendor-IE **`0.00%` static FPR** |
 | **Linux Live Monitor (`MT7612U`)** | **VERIFIED** | `2.4 GHz CH 6` & `5 GHz CH 36` capture/sensor **`9.9-13.9 MiB` RSS**, `<0.2 s` CPU; clean automatic `managed` restoration |

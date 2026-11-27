@@ -205,14 +205,43 @@ struct PcapTimeval {
     tv_usec: i32,
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "netbsd"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos"
+))]
 #[repr(C)]
 struct PcapTimeval {
     tv_sec: std::ffi::c_long,
     tv_usec: std::ffi::c_int,
 }
 
-#[cfg(all(unix, target_env = "musl"))]
+#[cfg(target_os = "netbsd")]
+#[repr(C)]
+struct PcapTimeval {
+    tv_sec: i64,
+    tv_usec: std::ffi::c_int,
+}
+
+#[cfg(any(
+    target_os = "openbsd",
+    all(target_os = "freebsd", not(target_arch = "x86"))
+))]
+#[repr(C)]
+struct PcapTimeval {
+    tv_sec: i64,
+    tv_usec: std::ffi::c_long,
+}
+
+#[cfg(any(
+    all(unix, target_env = "musl"),
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "32"
+    )
+))]
 #[repr(C)]
 struct PcapTimeval {
     tv_sec: i64,
@@ -221,8 +250,25 @@ struct PcapTimeval {
 
 #[cfg(all(
     not(windows),
-    not(any(target_os = "macos", target_os = "ios", target_os = "netbsd")),
-    not(target_env = "musl")
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos"
+    )),
+    not(target_os = "netbsd"),
+    not(any(
+        target_os = "openbsd",
+        all(target_os = "freebsd", not(target_arch = "x86"))
+    )),
+    not(any(
+        all(unix, target_env = "musl"),
+        all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_pointer_width = "32"
+        )
+    ))
 ))]
 #[repr(C)]
 struct PcapTimeval {
@@ -237,6 +283,20 @@ struct PcapPkthdr {
     len: u32,
 }
 
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "32",
+    target_env = "gnu",
+    not(target_arch = "x86_64")
+))]
+#[repr(C)]
+struct PcapPkthdrT64 {
+    tv_sec: i64,
+    tv_usec: i64,
+    caplen: u32,
+    len: u32,
+}
+
 type FnPcapCreate = unsafe extern "C" fn(*const c_char, *mut c_char) -> *mut c_void;
 type FnPcapSetInt = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type FnPcapActivate = unsafe extern "C" fn(*mut c_void) -> c_int;
@@ -246,6 +306,9 @@ type FnPcapNextEx =
 type FnPcapClose = unsafe extern "C" fn(*mut c_void);
 type FnPcapGetErr = unsafe extern "C" fn(*mut c_void) -> *const c_char;
 type FnPcapStatusToStr = unsafe extern "C" fn(c_int) -> *const c_char;
+type FnPcapBreakloop = unsafe extern "C" fn(*mut c_void);
+#[cfg(unix)]
+type FnPcapGetSelectableFd = unsafe extern "C" fn(*mut c_void) -> c_int;
 
 struct DynPcap {
     _lib: Library,
@@ -262,6 +325,9 @@ struct DynPcap {
     close: FnPcapClose,
     geterr: Option<FnPcapGetErr>,
     statustostr: Option<FnPcapStatusToStr>,
+    breakloop: Option<FnPcapBreakloop>,
+    #[cfg(unix)]
+    get_selectable_fd: Option<FnPcapGetSelectableFd>,
 }
 
 impl DynPcap {
@@ -354,6 +420,15 @@ impl DynPcap {
                     .map(|sym| *sym),
                 statustostr: lib
                     .get::<FnPcapStatusToStr>(b"pcap_statustostr\0")
+                    .ok()
+                    .map(|sym| *sym),
+                breakloop: lib
+                    .get::<FnPcapBreakloop>(b"pcap_breakloop\0")
+                    .ok()
+                    .map(|sym| *sym),
+                #[cfg(unix)]
+                get_selectable_fd: lib
+                    .get::<FnPcapGetSelectableFd>(b"pcap_get_selectable_fd\0")
                     .ok()
                     .map(|sym| *sym),
                 _lib: lib,
@@ -469,7 +544,9 @@ pub fn run_live_capture_loop_with_channel(
     tx: &Sender<CaptureEvent>,
 ) {
     #[cfg(target_os = "linux")]
-    if !crate::radio_linux::has_capture_privileges() {
+    if !crate::radio_linux::has_capture_privileges()
+        || (adapter_guid.starts_with("usb-recover:") && !crate::radio_linux::is_effective_root())
+    {
         run_elevated_worker_linux(adapter_guid, npf_device, channel_plan, stop_flag, tx);
         return;
     }
@@ -482,6 +559,9 @@ fn prepare_live_adapter(
     npf_device: &str,
     stop_flag: &AtomicBool,
 ) -> Result<Option<(String, String)>, ActionableCaptureError> {
+    if stop_flag.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     #[cfg(target_os = "linux")]
     {
         if !crate::radio_linux::is_safe_adapter_ident(adapter_guid)
@@ -508,7 +588,6 @@ fn prepare_live_adapter(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = stop_flag;
         Ok(Some((adapter_guid.to_owned(), npf_device.to_owned())))
     }
 }
@@ -670,7 +749,26 @@ fn resolve_effective_hopper_channels(
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = adapter_guid;
+    {
+        let _ = adapter_guid;
+        let filtered: Vec<u32> = base.iter().copied().filter(|&ch| ch <= 255).collect();
+        if filtered.is_empty() {
+            return Err(ActionableCaptureError {
+                what_happened:
+                    "Selected channel plan has no channels supported on this platform.".into(),
+                why_it_happened:
+                    "6 GHz MHz channel tuning (frequencies > 255) is only supported on Linux nl80211/iw."
+                        .into(),
+                what_to_do_next:
+                    "Select 'Hop All', '2.4 GHz', or '5 GHz', or connect a Remote Linux Sensor ('ssh://' / 'tcp://')."
+                        .into(),
+                can_fallback_to_offline: true,
+                requires_elevation: false,
+            });
+        }
+        Ok(filtered)
+    }
+    #[cfg(target_os = "linux")]
     Ok(base.to_vec())
 }
 
@@ -695,6 +793,7 @@ fn apply_initial_channel_plan(
     initial_hop_channel: Option<u32>,
     fail_on_fixed_err: bool,
     retry_once_on_windows: bool,
+    passive_fallback_ok: bool,
     tx: Option<&Sender<CaptureEvent>>,
 ) -> Result<(), ActionableCaptureError> {
     let (target_ch, width) = match channel_plan {
@@ -733,6 +832,13 @@ fn apply_initial_channel_plan(
                 );
                 Ok(())
             }
+            Err(ref err) if passive_fallback_ok && cfg!(windows) => {
+                eprintln!(
+                    "[radair capture] Warning: Windows WLAN API could not tune channel {target_ch} ({}); continuing passive Npcap rfmon capture on current channel.",
+                    err.why_it_happened
+                );
+                Ok(())
+            }
             Err(err) => Err(err),
         }
     } else {
@@ -755,6 +861,9 @@ fn spawn_channel_hopper(
         let mut consecutive_failures = 0usize;
         let mut any_succeeded = false;
         let mut dwell = true;
+        let mut skipped_error_50 = vec![false; channels.len()];
+        let mut skipped_count = 0usize;
+
         while !stop_flag.load(Ordering::Relaxed) {
             if dwell {
                 std::thread::sleep(Duration::from_millis(250));
@@ -762,7 +871,19 @@ fn spawn_channel_hopper(
                     break;
                 }
             }
-            hop_idx = (hop_idx + 1) % channels.len();
+
+            let mut found_next = false;
+            for _ in 0..channels.len() {
+                hop_idx = (hop_idx + 1) % channels.len();
+                if !skipped_error_50[hop_idx] {
+                    found_next = true;
+                    break;
+                }
+            }
+            if !found_next {
+                break;
+            }
+
             let ch = channels[hop_idx];
             match set_adapter_channel(&guid_hop, ch) {
                 Ok(()) => {
@@ -778,10 +899,18 @@ fn spawn_channel_hopper(
                 }
                 Err(err) => {
                     if should_fallback_on_channel_tune_error(cfg!(windows), &err) {
-                        eprintln!(
-                            "[radair capture] Warning: Windows driver rejected channel hopping (ERROR_NOT_SUPPORTED / 50); continuing passive capture on current adapter channel."
-                        );
-                        break;
+                        if !skipped_error_50[hop_idx] {
+                            skipped_error_50[hop_idx] = true;
+                            skipped_count += 1;
+                        }
+                        if skipped_count >= channels.len() {
+                            eprintln!(
+                                "[radair capture] Warning: Windows driver rejected all channels (ERROR_NOT_SUPPORTED / 50); continuing passive capture on current adapter channel."
+                            );
+                            break;
+                        }
+                        dwell = false;
+                        continue;
                     }
                     consecutive_failures += 1;
                     let _ = tx.send(CaptureEvent::ChannelSwitch {
@@ -800,42 +929,169 @@ fn spawn_channel_hopper(
     })
 }
 
+#[cfg(unix)]
+#[repr(C)]
+struct PollFd {
+    fd: c_int,
+    events: i16,
+    revents: i16,
+}
+
+#[cfg(all(unix, target_os = "linux"))]
+type PollNfdsT = std::ffi::c_ulong;
+#[cfg(all(unix, not(target_os = "linux")))]
+type PollNfdsT = std::ffi::c_uint;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn poll(fds: *mut PollFd, nfds: PollNfdsT, timeout: c_int) -> c_int;
+}
+
+/// # Safety
+/// `hdr_ptr` and `data_ptr` must be valid pointers produced by `pcap_next_ex` with `rc == 1`.
+unsafe fn extract_pcap_packet(
+    hdr_ptr: *const PcapPkthdr,
+    data_ptr: *const u8,
+) -> Option<(u64, Vec<u8>)> {
+    if (hdr_ptr as usize).is_multiple_of(std::mem::align_of::<PcapPkthdr>()) {
+        // SAFETY: `hdr_ptr` alignment was verified and libpcap guarantees valid `PcapPkthdr` when `rc == 1`.
+        let hdr = unsafe { &*hdr_ptr };
+        #[allow(clippy::useless_conversion)]
+        let sec = i64::from(hdr.ts.tv_sec);
+        #[allow(clippy::useless_conversion)]
+        let usec = i64::from(hdr.ts.tv_usec);
+        if sec >= 0
+            && (0..1_000_000).contains(&usec)
+            && hdr.caplen > 0
+            && hdr.caplen <= hdr.len
+            && hdr.caplen <= 65_535
+        {
+            let us = (sec as u64)
+                .saturating_mul(1_000_000)
+                .saturating_add(usec as u64);
+            // SAFETY: `caplen` passed bounds validation (`1..=65_535`, `<= len`).
+            let bytes =
+                unsafe { std::slice::from_raw_parts(data_ptr, hdr.caplen as usize) }.to_vec();
+            return Some((us, bytes));
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_pointer_width = "32",
+        target_env = "gnu",
+        not(target_arch = "x86_64")
+    ))]
+    {
+        let raw_ptr = hdr_ptr.cast::<PcapPkthdrT64>();
+        if (raw_ptr as usize).is_multiple_of(std::mem::align_of::<PcapPkthdrT64>()) {
+            // SAFETY: fallback 64-bit timeval header check for 32-bit `_TIME_BITS=64` glibc libpcap.
+            let t64 = unsafe { &*raw_ptr };
+            if t64.tv_sec >= 0
+                && (0..1_000_000).contains(&t64.tv_usec)
+                && t64.caplen > 0
+                && t64.caplen <= t64.len
+                && t64.caplen <= 65_535
+            {
+                let us = (t64.tv_sec as u64)
+                    .saturating_mul(1_000_000)
+                    .saturating_add(t64.tv_usec as u64);
+                // SAFETY: `caplen` passed t64 bounds validation (`1..=65_535`, `<= len`).
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(data_ptr, t64.caplen as usize) }.to_vec();
+                return Some((us, bytes));
+            }
+        }
+    }
+
+    None
+}
+
 fn pump_live_packets(
     pcap: &DynPcap,
     handle: *mut c_void,
-    stop_flag: &AtomicBool,
+    stop_flag: &Arc<AtomicBool>,
     tx: &Sender<CaptureEvent>,
 ) -> (u64, Option<ActionableCaptureError>) {
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+
+    #[cfg(unix)]
+    let poll_fd: Option<c_int> = if pcap.set_immediate_mode.is_some()
+        && let Some(get_fd) = pcap.get_selectable_fd
+    {
+        // SAFETY: `handle` is activated and open.
+        let fd = unsafe { get_fd(handle) };
+        (fd >= 0).then_some(fd)
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    let poll_fd: Option<c_int> = None;
+
+    struct ActiveSlot {
+        handle_addr: AtomicUsize,
+        lock: Mutex<()>,
+    }
+
+    let slot = Arc::new(ActiveSlot {
+        handle_addr: AtomicUsize::new(handle as usize),
+        lock: Mutex::new(()),
+    });
+    let pump_done = Arc::new(AtomicBool::new(false));
+    let breaker_handle = if poll_fd.is_none()
+        && let Some(break_fn) = pcap.breakloop
+    {
+        let stop_b = Arc::clone(stop_flag);
+        let done_b = Arc::clone(&pump_done);
+        let slot_b = Arc::clone(&slot);
+        Some(std::thread::spawn(move || {
+            while !done_b.load(Ordering::Relaxed) {
+                if stop_b.load(Ordering::Relaxed) {
+                    let _g = slot_b.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let addr = slot_b.handle_addr.load(Ordering::SeqCst);
+                    if addr != 0 && !done_b.load(Ordering::Relaxed) {
+                        // SAFETY: `slot_b.lock` prevents `pcap_close` until `breakloop` returns.
+                        unsafe { break_fn(addr as *mut c_void) };
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }))
+    } else {
+        None
+    };
+
     let mut total = 0u64;
     let mut disconnect_err = None;
     while !stop_flag.load(Ordering::Relaxed) {
+        #[cfg(unix)]
+        if let Some(fd) = poll_fd {
+            let mut pfd = PollFd {
+                fd,
+                events: 1, // POLLIN
+                revents: 0,
+            };
+            // SAFETY: stack `PollFd` is valid for 1 descriptor with 50ms timeout.
+            let ready = unsafe { poll(&mut pfd, 1, 50) };
+            if ready == 0 {
+                continue;
+            }
+            if ready < 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
+                continue;
+            }
+        }
+
         let mut hdr_ptr: *const PcapPkthdr = null();
         let mut data_ptr: *const u8 = null();
         // SAFETY: `handle` is active and `hdr_ptr`/`data_ptr` are valid stack out-pointers.
         let rc = unsafe { (pcap.next_ex)(handle, &mut hdr_ptr, &mut data_ptr) };
         if rc == 1 && !hdr_ptr.is_null() && !data_ptr.is_null() {
-            // SAFETY: `rc == 1` guarantees non-null `hdr_ptr` and `data_ptr` valid for `caplen` bytes until the next pcap call.
-            let pkt_opt = unsafe {
-                let hdr = &*hdr_ptr;
-                if hdr.caplen == 0 || hdr.caplen > hdr.len || hdr.caplen > 65_535 {
-                    None
-                } else {
-                    #[allow(clippy::useless_conversion)]
-                    let sec = i64::from(hdr.ts.tv_sec);
-                    #[allow(clippy::useless_conversion)]
-                    let usec = i64::from(hdr.ts.tv_usec);
-                    let us = if sec > 0 && (0..1_000_000).contains(&usec) {
-                        (sec as u64)
-                            .saturating_mul(1_000_000)
-                            .saturating_add(usec as u64)
-                    } else {
-                        fallback_now_us()
-                    };
-                    let bytes = std::slice::from_raw_parts(data_ptr, hdr.caplen as usize).to_vec();
-                    Some((us, bytes))
-                }
-            };
-            let Some((ts_us, slice)) = pkt_opt else {
+            // SAFETY: `rc == 1` guarantees non-null `hdr_ptr` and `data_ptr` valid until the next pcap call.
+            let Some((ts_us, slice)) = (unsafe { extract_pcap_packet(hdr_ptr, data_ptr) }) else {
                 continue;
             };
             total += 1;
@@ -846,6 +1102,9 @@ fn pump_live_packets(
                 stop_flag.store(true, Ordering::Relaxed);
                 break;
             }
+        } else if rc == -2 {
+            // PCAP_ERROR_BREAK triggered via pcap_breakloop or shutdown signal.
+            break;
         } else if rc < 0 {
             stop_flag.store(true, Ordering::Relaxed);
             disconnect_err = Some(ActionableCaptureError {
@@ -860,7 +1119,36 @@ fn pump_live_packets(
             break;
         }
     }
+
+    pump_done.store(true, Ordering::Relaxed);
+    {
+        let _g = slot.lock.lock().unwrap_or_else(|e| e.into_inner());
+        slot.handle_addr.store(0, Ordering::SeqCst);
+    }
+    if let Some(h) = breaker_handle {
+        let _ = h.join();
+    }
     (total, disconnect_err)
+}
+
+struct HopperGuard {
+    stop_flag: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HopperGuard {
+    fn stop_and_join(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for HopperGuard {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
 }
 
 /// Runs the live capture worker directly inside the current process (used when already privileged
@@ -872,6 +1160,14 @@ pub fn run_live_capture_loop_direct(
     stop_flag: &Arc<AtomicBool>,
     tx: &Sender<CaptureEvent>,
 ) {
+    if stop_flag.load(Ordering::Relaxed) {
+        let _ = tx.send(CaptureEvent::Completed {
+            total_packets: 0,
+            duration_ms: 0,
+        });
+        return;
+    }
+
     let (effective_guid_owned, effective_dev_owned) =
         match prepare_live_adapter(adapter_guid, npf_device, stop_flag) {
             Ok(Some(pair)) => pair,
@@ -887,6 +1183,14 @@ pub fn run_live_capture_loop_direct(
                 return;
             }
         };
+
+    if stop_flag.load(Ordering::Relaxed) {
+        let _ = tx.send(CaptureEvent::Completed {
+            total_packets: 0,
+            duration_ms: 0,
+        });
+        return;
+    }
 
     let adapter_guid = effective_guid_owned.as_str();
     let npf_device = effective_dev_owned.as_str();
@@ -927,7 +1231,7 @@ pub fn run_live_capture_loop_direct(
 
     let mut cleanup_guard = MonitorRestoreOnDrop {
         adapter_guid: adapter_guid.to_owned(),
-        restore: cfg!(windows) || entered_monitor,
+        restore: entered_monitor,
     };
 
     #[cfg(not(windows))]
@@ -938,6 +1242,7 @@ pub fn run_live_capture_loop_direct(
             initial_hop_channel,
             cfg!(target_os = "linux"),
             false,
+            false,
             Some(tx),
         )
     {
@@ -947,7 +1252,10 @@ pub fn run_live_capture_loop_direct(
     }
 
     let handle = match open_activated_radiotap_handle(&pcap, npf_device, win_monitor_err) {
-        Ok(h) => h,
+        Ok(h) => {
+            cleanup_guard.restore = true;
+            h
+        }
         Err(err) => {
             cleanup_guard.restore_now();
             let _ = tx.send(CaptureEvent::Error(err));
@@ -959,6 +1267,7 @@ pub fn run_live_capture_loop_direct(
         handle,
     };
 
+    let passive_fallback_ok = cfg!(windows) && !entered_monitor;
     if (cfg!(windows) || !entered_monitor)
         && let Err(err) = apply_initial_channel_plan(
             adapter_guid,
@@ -966,6 +1275,7 @@ pub fn run_live_capture_loop_direct(
             initial_hop_channel,
             true,
             true,
+            passive_fallback_ok,
             Some(tx),
         )
     {
@@ -976,21 +1286,21 @@ pub fn run_live_capture_loop_direct(
     }
 
     let capture_started = Instant::now();
-    let hopper_handle = channel_plan.is_hopper().then(|| {
-        spawn_channel_hopper(
-            adapter_guid,
-            effective_hop_channels,
-            Arc::clone(stop_flag),
-            tx.clone(),
-        )
-    });
+    let mut hopper_guard = HopperGuard {
+        stop_flag: Arc::clone(stop_flag),
+        handle: channel_plan.is_hopper().then(|| {
+            spawn_channel_hopper(
+                adapter_guid,
+                effective_hop_channels,
+                Arc::clone(stop_flag),
+                tx.clone(),
+            )
+        }),
+    };
 
     let (total, disconnect_err) = pump_live_packets(&pcap, pcap_guard.handle, stop_flag, tx);
 
-    stop_flag.store(true, Ordering::Relaxed);
-    if let Some(h) = hopper_handle {
-        let _ = h.join();
-    }
+    hopper_guard.stop_and_join();
     pcap_guard.close_now();
     cleanup_guard.restore_now();
     if let Some(err) = disconnect_err {
@@ -1003,8 +1313,11 @@ pub fn run_live_capture_loop_direct(
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 static WORKER_SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
+
+#[cfg(any(unix, windows))]
+static SIGNAL_WATCHER_INIT: std::sync::Once = std::sync::Once::new();
 
 #[cfg(unix)]
 extern "C" fn handle_worker_signal(_sig: c_int) {
@@ -1016,17 +1329,47 @@ unsafe extern "C" {
     fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
 }
 
-/// Installs an async-signal-safe `SIGINT`/`SIGTERM` watcher on Unix that flips `stop_flag` when signaled.
+#[cfg(windows)]
+extern "system" fn handle_win_console_ctrl(_ctrl_type: u32) -> i32 {
+    WORKER_SIGNAL_STOP.store(true, Ordering::SeqCst);
+    1
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
+}
+
+/// Explicitly clears any previously latched OS termination signal before starting a fresh session.
+pub fn reset_signal_stop() {
+    #[cfg(any(unix, windows))]
+    WORKER_SIGNAL_STOP.store(false, Ordering::SeqCst);
+}
+
+/// Installs a one-time `SIGINT`/`SIGTERM` (Unix) or Console Ctrl (Windows) watcher that flips
+/// `stop_flag` without clearing a signal that arrived before installation.
 pub fn install_signal_stop_watcher(
     stop_flag: &Arc<AtomicBool>,
 ) -> Option<std::thread::JoinHandle<()>> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
-        WORKER_SIGNAL_STOP.store(false, Ordering::SeqCst);
-        // SAFETY: `handle_worker_signal` is async-signal-safe and only writes an `AtomicBool`.
-        unsafe {
-            let _ = signal(2, handle_worker_signal); // SIGINT
-            let _ = signal(15, handle_worker_signal); // SIGTERM
+        SIGNAL_WATCHER_INIT.call_once(|| {
+            #[cfg(unix)]
+            // SAFETY: `handle_worker_signal` is async-signal-safe and only writes an `AtomicBool`.
+            unsafe {
+                let _ = signal(2, handle_worker_signal); // SIGINT
+                let _ = signal(15, handle_worker_signal); // SIGTERM
+            }
+            #[cfg(windows)]
+            // SAFETY: `handle_win_console_ctrl` only writes an `AtomicBool` and returns TRUE (1).
+            unsafe {
+                let _ = SetConsoleCtrlHandler(Some(handle_win_console_ctrl), 1);
+            }
+        });
+        if WORKER_SIGNAL_STOP.load(Ordering::SeqCst) {
+            stop_flag.store(true, Ordering::Relaxed);
+            return None;
         }
         let sig_stop = Arc::clone(stop_flag);
         Some(std::thread::spawn(move || {
@@ -1039,20 +1382,20 @@ pub fn install_signal_stop_watcher(
             }
         }))
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = stop_flag;
         None
     }
 }
 
-/// Returns `true` if `SIGINT` or `SIGTERM` was delivered since the last [`install_signal_stop_watcher`].
+/// Returns `true` if a process termination signal (`SIGINT`/`SIGTERM`/Console Ctrl) was observed.
 pub fn signal_stop_requested() -> bool {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         WORKER_SIGNAL_STOP.load(Ordering::Relaxed)
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         false
     }
@@ -1072,6 +1415,7 @@ pub fn run_privileged_worker_stdio(
         return 1;
     }
 
+    reset_signal_stop();
     let stop_flag = Arc::new(AtomicBool::new(false));
     let sig_handle = install_signal_stop_watcher(&stop_flag);
     let stop_for_stdin = Arc::clone(&stop_flag);
@@ -1163,7 +1507,7 @@ pub(crate) fn elevated_stop_timeout_error(
         KillDisposition::ReapAndJoin => ActionableCaptureError {
             what_happened: "Live capture worker timed out during stop and was terminated.".into(),
             why_it_happened: if stderr_trimmed.is_empty() {
-                "The privileged worker did not finish shutting down within 1.5s after stop was requested."
+                "The privileged worker did not finish shutting down within 5s after stop was requested."
                     .into()
             } else {
                 stderr_trimmed.to_owned()
@@ -1194,7 +1538,7 @@ pub(crate) fn elevated_stop_timeout_error(
                 (Some(kerr), true) => format!("kill error: {kerr}"),
                 (None, false) => stderr_trimmed.to_owned(),
                 (None, true) => {
-                    "The privileged worker did not exit within the 1.5s shutdown grace period."
+                    "The privileged worker did not exit within the 5s shutdown grace period."
                         .into()
                 }
             },
@@ -1388,7 +1732,10 @@ fn run_elevated_worker_linux(
     let sudo_bin = crate::radio_linux::resolve_tool("sudo");
     let pkexec_bin = crate::radio_linux::resolve_tool("pkexec");
     let can_sudo_nopass = Command::new(&sudo_bin)
-        .args(["-n", "true"])
+        .arg("-n")
+        .arg("-l")
+        .arg(&exe)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -1433,9 +1780,14 @@ fn run_elevated_worker_linux(
 
     let stderr_handle = child.stderr.take().map(|mut err_pipe| {
         std::thread::spawn(move || {
-            let mut text = String::new();
-            let _ = err_pipe.read_to_string(&mut text);
-            text
+            const MAX_STDERR: usize = 65_536;
+            let mut buf = Vec::new();
+            let _ = err_pipe
+                .by_ref()
+                .take(MAX_STDERR as u64)
+                .read_to_end(&mut buf);
+            let _ = std::io::copy(&mut err_pipe, &mut std::io::sink());
+            String::from_utf8_lossy(&buf).into_owned()
         })
     });
 
@@ -1450,16 +1802,25 @@ fn run_elevated_worker_linux(
             let mut reader = BufReader::new(stdout_pipe);
             let mut terminal = false;
             let mut tx_stdout_opt = Some(tx_stdout);
-            while let Ok(Some(ev)) = read_capture_event(&mut reader) {
-                if matches!(ev, CaptureEvent::Completed { .. } | CaptureEvent::Error(_)) {
-                    terminal = true;
-                    saw_terminal_reader.store(true, Ordering::Relaxed);
-                }
-                if let Some(ref sender) = tx_stdout_opt
-                    && sender.send(ev).is_err()
-                {
-                    tx_stdout_opt = None;
-                    stop_for_stdout.store(true, Ordering::Relaxed);
+            loop {
+                match read_capture_event(&mut reader) {
+                    Ok(Some(ev)) => {
+                        if matches!(ev, CaptureEvent::Completed { .. } | CaptureEvent::Error(_)) {
+                            terminal = true;
+                            saw_terminal_reader.store(true, Ordering::Relaxed);
+                        }
+                        if let Some(ref sender) = tx_stdout_opt
+                            && sender.send(ev).is_err()
+                        {
+                            tx_stdout_opt = None;
+                            stop_for_stdout.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        stop_for_stdout.store(true, Ordering::Relaxed);
+                        break;
+                    }
                 }
             }
             stdout_done_reader.store(true, Ordering::Relaxed);
@@ -1467,7 +1828,7 @@ fn run_elevated_worker_linux(
         })
     });
 
-    // Wait while running; once stopped, give worker/MonitorRestore up to 1.5s to finish cleanly
+    // Wait while running; once stopped, give worker/MonitorRestore up to 5s to finish cleanly
     // without deadlocking GUI shutdown if a PolKit password dialog is still waiting.
     let outcome = wait_or_kill_elevated_child(
         child,
@@ -1479,7 +1840,7 @@ fn run_elevated_worker_linux(
         stdout_handle,
         stderr_handle,
         tx,
-        Duration::from_millis(1_500),
+        Duration::from_secs(5),
     );
 
     let ElevatedWaitOutcome::FinishedNormally {
@@ -1549,6 +1910,32 @@ fn read_len_bytes<R: Read>(r: &mut R) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+fn write_opt_str<W: Write>(w: &mut W, s: Option<&str>) -> std::io::Result<()> {
+    match s {
+        Some(text) => {
+            w.write_all(&[1u8])?;
+            write_len_bytes(w, text.as_bytes())
+        }
+        None => w.write_all(&[0u8]),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_opt_str<R: Read>(r: &mut R) -> std::io::Result<Option<String>> {
+    let mut present = [0u8; 1];
+    r.read_exact(&mut present)?;
+    match present[0] {
+        0 => Ok(None),
+        1 => Ok(Some(
+            String::from_utf8_lossy(&read_len_bytes(r)?).into_owned(),
+        )),
+        other => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid option tag in capture event: {other}"),
+        )),
+    }
+}
+
 pub(crate) fn write_capture_event<W: Write>(w: &mut W, ev: &CaptureEvent) -> std::io::Result<()> {
     match ev {
         CaptureEvent::Packet { ts_us, data } => {
@@ -1589,6 +1976,16 @@ pub(crate) fn write_capture_event<W: Write>(w: &mut W, ev: &CaptureEvent) -> std
             w.write_all(&channel.to_le_bytes())?;
             w.write_all(&width_mhz.to_le_bytes())?;
             w.write_all(&[u8::from(*ok)])
+        }
+        CaptureEvent::FileMetadata(meta) => {
+            w.write_all(&[6u8])?;
+            w.write_all(&meta.file_bytes.to_le_bytes())?;
+            write_len_bytes(w, meta.file_sha256.as_bytes())?;
+            write_opt_str(w, meta.shb_hardware.as_deref())?;
+            write_opt_str(w, meta.shb_os.as_deref())?;
+            write_opt_str(w, meta.shb_userappl.as_deref())?;
+            write_opt_str(w, meta.if_name.as_deref())?;
+            write_opt_str(w, meta.if_description.as_deref())
         }
     }
 }
@@ -1664,6 +2061,27 @@ pub(crate) fn read_capture_event<R: Read>(r: &mut R) -> std::io::Result<Option<C
                 width_mhz: u16::from_le_bytes(bw),
                 ok: ok[0] != 0,
             }))
+        }
+        6 => {
+            let mut bytes_buf = [0u8; 8];
+            r.read_exact(&mut bytes_buf)?;
+            let sha = String::from_utf8_lossy(&read_len_bytes(r)?).into_owned();
+            let shb_hardware = read_opt_str(r)?;
+            let shb_os = read_opt_str(r)?;
+            let shb_userappl = read_opt_str(r)?;
+            let if_name = read_opt_str(r)?;
+            let if_description = read_opt_str(r)?;
+            Ok(Some(CaptureEvent::FileMetadata(
+                crate::CaptureFileMetadata {
+                    file_bytes: u64::from_le_bytes(bytes_buf),
+                    file_sha256: sha,
+                    shb_hardware,
+                    shb_os,
+                    shb_userappl,
+                    if_name,
+                    if_description,
+                },
+            )))
         }
         other => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,

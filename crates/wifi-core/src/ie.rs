@@ -676,6 +676,7 @@ pub fn parse_ies(ie_bytes: &[u8], privacy_bit: bool) -> ParsedIeList {
                             sec.privacy_bit = privacy;
                             if let Some(idx) = bssid_idx
                                 && idx > 0
+                                && u16::from(idx) < (1u16 << max_ind)
                             {
                                 decoded_cnt += 1;
                                 let profile_pos = out.non_transmitted_bssids.len();

@@ -15,6 +15,7 @@ pub mod remote;
 pub(crate) mod win_helpers;
 
 pub use live::{ChannelWidth, LiveChannelPlan};
+pub use offline::CaptureFileMetadata;
 use serde::{Deserialize, Serialize};
 pub use wifi_core;
 
@@ -94,6 +95,7 @@ pub enum CaptureEvent {
         width_mhz: u16,
         ok: bool,
     },
+    FileMetadata(offline::CaptureFileMetadata),
     Error(ActionableCaptureError),
 }
 
@@ -211,7 +213,7 @@ mod tests {
                         wifi_core::synth_pcap::SAMPLE_PACKET_COUNT as u64
                     );
                 }
-                CaptureEvent::ChannelSwitch { .. } => {}
+                CaptureEvent::ChannelSwitch { .. } | CaptureEvent::FileMetadata(_) => {}
                 CaptureEvent::Error(e) => panic!("unexpected error: {e}"),
             }
         }
@@ -379,7 +381,9 @@ mod tests {
                     errors.push(err);
                     break;
                 }
-                Ok(CaptureEvent::Progress(_)) | Ok(CaptureEvent::ChannelSwitch { .. }) => {}
+                Ok(CaptureEvent::Progress(_))
+                | Ok(CaptureEvent::ChannelSwitch { .. })
+                | Ok(CaptureEvent::FileMetadata(_)) => {}
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
             }
@@ -402,7 +406,9 @@ mod tests {
                     completed_count = Some(total_packets);
                 }
                 CaptureEvent::Error(err) => errors.push(err),
-                CaptureEvent::Progress(_) | CaptureEvent::ChannelSwitch { .. } => {}
+                CaptureEvent::Progress(_)
+                | CaptureEvent::ChannelSwitch { .. }
+                | CaptureEvent::FileMetadata(_) => {}
             }
         }
 

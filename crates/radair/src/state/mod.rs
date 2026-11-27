@@ -284,6 +284,16 @@ impl RadAirState {
     fn init_with_config(config: RadAirConfig, discover_adapters: bool) -> Self {
         let mut analyzer = CaptureAnalyzer::new(FcsFilterMode::AcceptValidOnly);
         analyzer.policy = config.to_observation_policy();
+        if let Some(ref raw_path) = config.oui_override_path {
+            let trimmed = raw_path.trim();
+            if !trimmed.is_empty()
+                && let Ok(tsv) = std::fs::read_to_string(trimmed)
+            {
+                let mut db = wifi_oui::OuiDatabase::embedded().clone();
+                db.merge_tsv(&tsv);
+                analyzer.set_oui_database(db);
+            }
+        }
         let snapshot = analyzer.snapshot(None, None, &FilterQuery::default());
         let unexplained = wifi_core::UnexplainedOccupancyReport::default();
         let default_remote = config
@@ -411,6 +421,7 @@ impl RadAirState {
             .wpa_decryptor
             .pending_anonces_reset_preserve_psk();
         next_analyzer.policy = self.analyzer.policy.clone();
+        next_analyzer.set_oui_database(self.analyzer.oui_db.clone());
         next_analyzer
     }
 
@@ -774,7 +785,6 @@ impl RadAirState {
             } else {
                 self.selected = SelectedEntity::None;
             }
-            self.trace_epoch = self.trace_epoch.saturating_add(1);
         }
         if ctrl_f {
             self.focus_filter_next_frame = true;
@@ -795,23 +805,17 @@ impl RadAirState {
         }
         if key1 {
             self.view_mode = ViewMode::Treemap;
-            self.trace_epoch = self.trace_epoch.saturating_add(1);
         } else if key2 {
             self.view_mode = ViewMode::Networks;
-            self.trace_epoch = self.trace_epoch.saturating_add(1);
         } else if key3 {
             self.view_mode = ViewMode::VendorIeDetective;
-            self.trace_epoch = self.trace_epoch.saturating_add(1);
         } else if key4 {
             self.view_mode = ViewMode::Packets;
-            self.trace_epoch = self.trace_epoch.saturating_add(1);
         } else if key5 {
             self.view_mode = ViewMode::Spectrum;
-            self.trace_epoch = self.trace_epoch.saturating_add(1);
         }
         if backspace && self.view_mode == ViewMode::Treemap {
             self.drill_up_treemap();
-            self.trace_epoch = self.trace_epoch.saturating_add(1);
         }
         if arrow_down {
             self.step_selection(1);

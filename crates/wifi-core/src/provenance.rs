@@ -40,16 +40,31 @@ pub fn escape_csv_cell(s: &str) -> String {
 }
 
 /// Keyed HMAC-SHA256 MAC pseudonymizer producing consistent aliases across capture files.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MacPseudonymizer {
-    key: String,
+    key: Vec<u8>,
     pub keep_oui: bool,
+}
+
+impl std::fmt::Debug for MacPseudonymizer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MacPseudonymizer")
+            .field("key", &"<redacted>")
+            .field("keep_oui", &self.keep_oui)
+            .finish()
+    }
+}
+
+impl Drop for MacPseudonymizer {
+    fn drop(&mut self) {
+        crate::crypto_wpa::zeroize_slice(&mut self.key);
+    }
 }
 
 impl MacPseudonymizer {
     pub fn new(key: impl Into<String>, keep_oui: bool) -> Self {
         Self {
-            key: key.into(),
+            key: key.into().into_bytes(),
             keep_oui,
         }
     }
@@ -60,7 +75,7 @@ impl MacPseudonymizer {
         if mac.0 == [0xFF; 6] || mac.0 == [0x00; 6] {
             return mac;
         }
-        let d = hmac_sha256(self.key.as_bytes(), &mac.0);
+        let d = hmac_sha256(&self.key, &mac.0);
         if self.keep_oui {
             MacAddr([mac.0[0], mac.0[1], mac.0[2], d[0], d[1], d[2]])
         } else {
@@ -100,10 +115,12 @@ pub fn anonymize_macs_in_text(text: &str, pseudo: Option<&MacPseudonymizer>) -> 
     let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
     while i < bytes.len() {
+        let prev_colon_hex = i >= 2 && bytes[i - 1] == b':' && bytes[i - 2].is_ascii_hexdigit();
+        let next_colon_hex =
+            i + 18 < bytes.len() && bytes[i + 17] == b':' && bytes[i + 18].is_ascii_hexdigit();
         if i + 17 <= bytes.len()
-            && (i == 0 || (!bytes[i - 1].is_ascii_hexdigit() && bytes[i - 1] != b':'))
-            && (i + 17 == bytes.len()
-                || (!bytes[i + 17].is_ascii_hexdigit() && bytes[i + 17] != b':'))
+            && (i == 0 || (!bytes[i - 1].is_ascii_hexdigit() && !prev_colon_hex))
+            && (i + 17 == bytes.len() || (!bytes[i + 17].is_ascii_hexdigit() && !next_colon_hex))
             && is_colon_mac_slice(&bytes[i..i + 17])
             && let Ok(mac) = text[i..i + 17].parse::<MacAddr>()
         {

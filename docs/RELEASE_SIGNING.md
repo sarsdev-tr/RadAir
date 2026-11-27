@@ -18,16 +18,22 @@ RadAir separates **cryptographic supply-chain integrity** (always enabled on eve
 
 ## 2. Verifying Official Releases (End Users)
 
-### A. SHA-256 Integrity Check
+### SHA-256 integrity check
 ```bash
-# Linux / macOS
-sha256sum -c SHA256SUMS.txt
+# Linux (checks whichever downloaded release files exist in the current directory)
+sha256sum --ignore-missing -c SHA256SUMS.txt
+
+# macOS (checks whichever downloaded release files exist in the current directory)
+shasum -a 256 --ignore-missing -c SHA256SUMS.txt
 
 # Windows PowerShell
 Get-Content SHA256SUMS.txt | ForEach-Object {
   $expected, $file = $_ -split '\s+', 2
-  $actual = (Get-FileHash $file.Trim() -Algorithm SHA256).Hash.ToLower()
-  [PSCustomObject]@{ File = $file.Trim(); Match = ($actual -eq $expected.ToLower()) }
+  $name = $file.Trim()
+  if (Test-Path $name) {
+    $actual = (Get-FileHash $name -Algorithm SHA256).Hash.ToLower()
+    [PSCustomObject]@{ File = $name; Match = ($actual -eq $expected.ToLower()) }
+  }
 }
 ```
 
@@ -39,7 +45,10 @@ gh attestation verify radair-linux-x86_64.tar.gz --owner sarsdev-tr
 gh attestation verify RadAir-macos-universal.dmg --owner sarsdev-tr
 ```
 
-### C. Optional Maintainer GPG Check (When `SHA256SUMS.txt.asc` Is Attached)
+### Optional maintainer GPG check
+
+Release tags include `SHA256SUMS.txt.asc` and `radair-release-pubkey.asc` only when optional maintainer GPG signing secrets are enabled in the repository workflow. When both files are present alongside the release assets, verify the detached signature with GPG:
+
 ```bash
 gpg --import radair-release-pubkey.asc
 gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt

@@ -669,7 +669,7 @@ def run_live(
     if platform.system() != "Linux":
         print(
             "Live multi-tool CLI harness targets Linux monitor interfaces. "
-            "Use 1_WINDOWS_TESTS/RUN_LIVE_ADAPTER_TEST.bat on Windows or 2_MACOS_TESTS/RUN_LIVE_ADAPTER_TEST.command on macOS."
+            "Run 'radair capture --iface <IFACE> --duration <SECS> --out <PATH>' directly on Windows or macOS."
         )
         return 1, live_rows
 

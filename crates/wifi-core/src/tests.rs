@@ -2323,3 +2323,174 @@ fn phase3_parses_reason_action_mbssid_decloak_roaming_tsf_skew_and_sticky_client
         "expected StickyClient observation"
     );
 }
+
+#[test]
+fn radiotap_datapad_strips_padding_preserves_airtime_and_decrypts_ccmp() {
+    use crate::crypto_wpa::{Wpa2Decryptor, encrypt_ccmp_mpdu};
+
+    let bssid = MacAddr([0xAA, 0xBB, 0xCC, 0x10, 0x20, 0x30]);
+    let sta = MacAddr([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    let tk = [0x42u8; 16];
+    let pn = [1, 0, 0, 0x20, 0, 0, 0, 0];
+
+    // 26-byte QoS Data header (ToDS=1, Protected=1) requires 2 bytes F_DATAPAD to 4-byte boundary.
+    let mut hdr = vec![0x88, 0x41, 0x00, 0x00];
+    hdr.extend_from_slice(&bssid.0);
+    hdr.extend_from_slice(&sta.0);
+    hdr.extend_from_slice(&bssid.0);
+    hdr.extend_from_slice(&[0x10, 0x00, 0x00, 0x00]); // seq + qos=0
+
+    let plaintext = vec![0xAA, 0xAA, 0x03, 0, 0, 0, 0x08, 0x06, 0, 1];
+    let unpadded_mpdu = encrypt_ccmp_mpdu(&hdr, pn, &plaintext, &tk).expect("encrypt ccmp");
+
+    let mut padded_mpdu = unpadded_mpdu[..26].to_vec();
+    padded_mpdu.extend_from_slice(&[0x00, 0x00]); // 2-byte Atheros/F_DATAPAD
+    padded_mpdu.extend_from_slice(&unpadded_mpdu[26..]);
+
+    // Radiotap header with Flags bit (bit 1 -> present = 0x0000_0002), Flags = 0x20 (F_DATAPAD)
+    let mut rt_frame = vec![0x00, 0x00, 9, 0, 0x02, 0x00, 0x00, 0x00, 0x20];
+    rt_frame.extend_from_slice(&padded_mpdu);
+
+    let parsed = parse_80211_frame(&rt_frame, 1000, None).expect("parse F_DATAPAD frame");
+    assert_eq!(parsed.on_air_bytes, unpadded_mpdu.len() + 4);
+    assert_eq!(parsed.qos_tid, Some(0));
+
+    let mut dec = Wpa2Decryptor::default();
+    dec.register_tk(bssid, sta, tk);
+    let (pt_out, summary) = dec
+        .try_decrypt_frame(&rt_frame)
+        .expect("decrypt F_DATAPAD CCMP frame");
+    assert_eq!(pt_out, plaintext);
+    assert!(summary.contains("ARP"));
+}
+
+#[test]
+fn data_only_bssid_keeps_unknown_security_and_what_if_isolates_channels() {
+    let mut analyzer = CaptureAnalyzer::new(FcsFilterMode::AcceptValidOnly);
+    let data_only_bssid = MacAddr([0x10, 0x20, 0x30, 0x40, 0x50, 0x60]);
+    let sta = MacAddr([0x02, 0x20, 0x30, 0x40, 0x50, 0x61]);
+
+    // Data frame without Beacon/ProbeResp IEs should report SecurityLevel::Unknown, not weak Open.
+    let mut hdr = vec![0x08, 0x01, 0, 0];
+    hdr.extend_from_slice(&data_only_bssid.0);
+    hdr.extend_from_slice(&sta.0);
+    hdr.extend_from_slice(&data_only_bssid.0);
+    hdr.extend_from_slice(&[0x10, 0x00]);
+    hdr.extend_from_slice(&[0xAA; 64]);
+    let pkt = build_radiotap_frame(
+        SynthRadio {
+            tsft_us: 1_000_000,
+            freq_mhz: 2412,
+            rssi_dbm: -60,
+            bad_fcs: false,
+            ampdu_ref: None,
+            phy: SynthPhy::Legacy { rate_500kbps: 2 },
+        },
+        &hdr,
+    );
+    analyzer.ingest_radiotap_packet(&pkt, 1_000_000);
+
+    // Same BSSID seen on CH 6 (11b) and CH 36 (VHT) must keep per-channel airtime separate.
+    let dual_bssid = MacAddr([0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33]);
+    for i in 0..4u64 {
+        let mut d_24 = vec![0x08, 0x01, 0, 0];
+        d_24.extend_from_slice(&dual_bssid.0);
+        d_24.extend_from_slice(&sta.0);
+        d_24.extend_from_slice(&dual_bssid.0);
+        d_24.extend_from_slice(&[((i << 4) as u8), 0]);
+        d_24.extend_from_slice(&[0xBB; 128]);
+        let p24 = build_radiotap_frame(
+            SynthRadio {
+                tsft_us: 2_000_000 + i * 20_000,
+                freq_mhz: 2437,
+                rssi_dbm: -55,
+                bad_fcs: false,
+                ampdu_ref: None,
+                phy: SynthPhy::Legacy { rate_500kbps: 2 },
+            },
+            &d_24,
+        );
+        analyzer.ingest_radiotap_packet(&p24, 2_000_000 + i * 20_000);
+
+        let p5 = build_radiotap_frame(
+            SynthRadio {
+                tsft_us: 2_500_000 + i * 20_000,
+                freq_mhz: 5180,
+                rssi_dbm: -52,
+                bad_fcs: false,
+                ampdu_ref: None,
+                phy: SynthPhy::Vht11ac {
+                    mcs: 8,
+                    nss: 2,
+                    bw_code: 4,
+                    short_gi: true,
+                },
+            },
+            &d_24,
+        );
+        analyzer.ingest_radiotap_packet(&p5, 2_500_000 + i * 20_000);
+    }
+
+    let snap = analyzer.snapshot(None, None, &FilterQuery::default());
+    let data_node = snap
+        .tree
+        .all_bssids()
+        .into_iter()
+        .find(|b| b.meta.bssid == data_only_bssid)
+        .expect("data-only BSSID node");
+    assert_eq!(data_node.meta.security, SecurityLevel::Unknown);
+    assert!(!data_node.meta.security.is_weak());
+    assert!(
+        !snap
+            .observations
+            .iter()
+            .any(|o| o.bssid == Some(data_only_bssid) && o.kind == ObservationKind::WeakSecurity)
+    );
+
+    let wf = simulate_what_if(
+        &snap.tree,
+        &WhatIfConfig {
+            disable_11b_rates: true,
+            retry_cap_pct: None,
+            beacon_interval_multiplier: 1,
+        },
+    );
+    let ch36 = wf
+        .channels
+        .iter()
+        .find(|c| c.channel == 36)
+        .expect("CH 36 What-If delta");
+    assert_eq!(
+        ch36.saved_airtime_us, 0,
+        "11b savings on CH 6 must not bleed into CH 36"
+    );
+}
+
+#[test]
+fn filter_fully_quoted_inverted_slice_and_pseudonymizer_security() {
+    use crate::filter::{FilterExpr, FilterPredicate};
+    use crate::provenance::{MacPseudonymizer, anonymize_macs_in_text};
+
+    let q_free = FilterQuery::parse(r#""Corp:5G""#);
+    assert!(matches!(
+        q_free.expr,
+        Some(FilterExpr::Atom(FilterPredicate::FreeText(ref s))) if s == "corp:5g"
+    ));
+
+    let q_field = FilterQuery::parse(r#"ssid:"Guest (5G)""#);
+    assert!(matches!(
+        q_field.expr,
+        Some(FilterExpr::Atom(FilterPredicate::SsidContains(ref s))) if s == "guest (5g)"
+    ));
+
+    let store = TimeSeriesStore::default();
+    assert!(store.slice(Some(5_000), Some(1_000)).by_channel.is_empty());
+
+    let pseudo = MacPseudonymizer::new("super-secret-salt", false);
+    let dbg = format!("{pseudo:?}");
+    assert!(dbg.contains("<redacted>"));
+    assert!(!dbg.contains("super-secret-salt"));
+
+    let oct8 = "00:11:22:33:44:55:66:77";
+    assert_eq!(anonymize_macs_in_text(oct8, Some(&pseudo)), oct8);
+}

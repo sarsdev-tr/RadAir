@@ -2,26 +2,26 @@
 
 ## Supported Versions
 
-Security updates are applied to the latest `0.1.x` release line:
+Security updates apply to the `0.2.x` release line:
 
 | Version | Supported |
 | :--- | :--- |
-| `0.1.2` | Yes |
-| `< 0.1.2` | Upgrade to latest |
+| `0.2.0` | Yes |
+| `< 0.2.0` | Upgrade to latest |
 
-## Reporting a Vulnerability
+## Reporting a vulnerability
 
-Please **do not** open public GitHub issues for suspected security vulnerabilities (especially parser panics/OOMs, privilege escalation in `--capture-worker`, FFI loader bugs, or MAC pseudonymization leaks).
+Do not open public GitHub issues for suspected security bugs, especially parser panics or out-of-memory paths, privilege escalation in `--capture-worker`, FFI loader bugs, or MAC pseudonymization leaks.
 
-Report vulnerabilities privately via one of:
-- **GitHub Security Advisories:** [https://github.com/sarsdev-tr/RadAir/security/advisories/new](https://github.com/sarsdev-tr/RadAir/security/advisories/new)
-- **Email:** `contact@sarsdev.com`
+Send reports privately through either channel:
+- GitHub Security Advisories at [https://github.com/sarsdev-tr/RadAir/security/advisories/new](https://github.com/sarsdev-tr/RadAir/security/advisories/new)
+- Email at `contact@sarsdev.com`
 
-Include RadAir version, OS/architecture, minimal reproduction steps or malformed `.pcap` / `.pcapng` sample, and impact summary. We aim to acknowledge reports within 72 hours.
+Include the RadAir version, OS and CPU architecture, minimal reproduction steps or a malformed `.pcap` or `.pcapng` sample, and an impact summary. Expect an initial reply within 72 hours.
 
-## Security Model & Scope Notes
+## Security model and scope notes
 
-- **Untrusted Frame & File Ingestion:** `wifi-core` (`parse_radiotap`, `parse_80211_frame`, `parse_ies`, `FilterQuery`, `json_min`) and `wifi-capture` (`offline`, `remote`) are written in safe Rust (`0` `unsafe` across all parsers, analytics, and `wifi-oui`; the sole `unsafe` block in `wifi-core` is `core::ptr::write_volatile` inside `crypto_wpa::primitives::zeroize_slice`) with strict bounds checks and zero production `.unwrap()` calls. Seeded adversarial smoke tests run in CI (`fuzz_smoke_tests.rs`), and standalone `cargo-fuzz` targets live in [`fuzz/`](fuzz/README.md).
-- **Privileged Live Capture:** On Linux, only `--capture-worker` runs elevated via `pkexec` / `sudo -n` with interface-name allowlists and automatic monitor-mode restoration on drop/signal. On Windows, dynamic DLL resolution anchors to `GetSystemDirectoryW` + `LOAD_LIBRARY_SEARCH_SYSTEM32`.
-- **Offline WPA2/WPA3 Decryption (`wifi-core::crypto_wpa`):** Pure-Rust AES-128/256 primitives use table lookup S-boxes and are intended **strictly for offline / passive packet capture decryption**, not constant-time online protocol endpoints. In-memory key material is wiped with volatile writes (`zeroize_slice`) on clear and drop.
-- **Privacy & MAC Pseudonymization:** `--anonymize-macs <KEY>` uses HMAC-SHA256 truncation (`--keep-oui` preserves the 24-bit vendor prefix) across frame exports, diff reports, and audit observations.
+- Frame and file parsers (`wifi-core`: `parse_radiotap`, `parse_80211_frame`, `parse_ies`, `FilterQuery`, `json_min`; `wifi-capture`: `offline`, `remote`) are written in safe Rust with bounds checks and zero production `.unwrap()` calls. Both `crates/wifi-core/src/provenance.rs` and `wifi-oui` contain zero `unsafe` blocks; the only `unsafe` block in `wifi-core` is `core::ptr::write_volatile` inside `crypto_wpa::primitives::zeroize_slice`. Seeded adversarial smoke tests run in CI (`fuzz_smoke_tests.rs`), and standalone `cargo-fuzz` targets live in [`fuzz/`](fuzz/README.md).
+- On Linux, only `--capture-worker` runs with root privileges via `pkexec` or `sudo -n` with interface-name allowlists and automatic monitor-mode cleanup on drop or signal. On Windows, dynamic DLL loading uses `GetSystemDirectoryW` with `LOAD_LIBRARY_SEARCH_SYSTEM32`.
+- Pure-Rust AES-128 and AES-256 primitives in `wifi-core::crypto_wpa` use lookup-table S-boxes and are built only for offline passive capture decryption rather than constant-time online protocol endpoints. In-memory key buffers are wiped via `zeroize_slice` on clear and drop.
+- `--anonymize-macs <KEY>` applies truncated HMAC-SHA256 pseudonymization across frame exports, diff reports, and audit observations, while `--keep-oui` retains the 24-bit vendor prefix.

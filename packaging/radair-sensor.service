@@ -4,6 +4,7 @@ After=network.target
 
 [Service]
 Type=simple
+DynamicUser=yes
 ExecStart=/usr/local/bin/radair-sensor sensor --iface wlan1 --hop 5g --interval 60 --out /var/lib/radair-sensor
 Restart=on-failure
 RestartSec=5

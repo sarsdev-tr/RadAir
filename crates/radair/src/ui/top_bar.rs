@@ -21,7 +21,6 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             .clicked()
             {
                 state.view_mode = ViewMode::Spectrum;
-                state.trace_epoch = state.trace_epoch.saturating_add(1);
             }
             if mode_tab(
                 ui,
@@ -31,7 +30,6 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             .clicked()
             {
                 state.view_mode = ViewMode::Packets;
-                state.trace_epoch = state.trace_epoch.saturating_add(1);
             }
             if mode_tab(
                 ui,
@@ -41,7 +39,6 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             .clicked()
             {
                 state.view_mode = ViewMode::VendorIeDetective;
-                state.trace_epoch = state.trace_epoch.saturating_add(1);
             }
             if mode_tab(
                 ui,
@@ -51,7 +48,6 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             .clicked()
             {
                 state.view_mode = ViewMode::Networks;
-                state.trace_epoch = state.trace_epoch.saturating_add(1);
             }
             if mode_tab(
                 ui,
@@ -61,7 +57,6 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             .clicked()
             {
                 state.view_mode = ViewMode::Treemap;
-                state.trace_epoch = state.trace_epoch.saturating_add(1);
             }
 
             ui.separator();

@@ -30,6 +30,7 @@ pub struct SensorCliArgs {
     pub plan: LiveChannelPlan,
     pub interval_s: u64,
     pub max_intervals: Option<u64>,
+    pub max_days: u64,
     pub out_dir: PathBuf,
     pub replay_trace: Option<String>,
     pub deterministic: bool,
@@ -98,6 +99,7 @@ pub fn parse_sensor_args(args: &[String]) -> Result<SensorCliArgs, String> {
     let mut plan = LiveChannelPlan::Hopper;
     let mut interval_s = 60u64;
     let mut max_intervals: Option<u64> = None;
+    let mut max_days = 30u64;
     let mut out_dir: Option<PathBuf> = None;
     let mut replay_trace: Option<String> = None;
     let mut deterministic = false;
@@ -137,6 +139,15 @@ pub fn parse_sensor_args(args: &[String]) -> Result<SensorCliArgs, String> {
                 }
                 max_intervals = Some(n);
             }
+            "--max-days" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or("--max-days requires integer >= 0 (0 disables pruning)")?;
+                max_days = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid --max-days '{val}'"))?;
+            }
             "--out" | "-o" => {
                 i += 1;
                 out_dir = Some(PathBuf::from(
@@ -170,10 +181,57 @@ pub fn parse_sensor_args(args: &[String]) -> Result<SensorCliArgs, String> {
         plan,
         interval_s,
         max_intervals,
+        max_days,
         out_dir,
         replay_trace,
         deterministic,
     })
+}
+
+fn days_since_unix_epoch(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn parse_sensor_jsonl_ymd(file_name: &str) -> Option<(i64, u32, u32)> {
+    let rest = file_name
+        .strip_prefix("radair_sensor_")?
+        .strip_suffix(".jsonl")?;
+    let mut parts = rest.split('-');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let d: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some((y, m, d))
+}
+
+pub(crate) fn prune_old_sensor_logs(out_dir: &Path, ref_unix_s: u64, max_days: u64) {
+    if max_days == 0 {
+        return;
+    }
+    let ref_days = (ref_unix_s / 86_400) as i64;
+    let cutoff_days = ref_days.saturating_sub(max_days.min(i64::MAX as u64) as i64);
+    let Ok(entries) = std::fs::read_dir(out_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some((y, m, d)) = parse_sensor_jsonl_ymd(name)
+            && days_since_unix_epoch(y, m, d) < cutoff_days
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 /// Converts UNIX epoch seconds to UTC `(year, month, day)` using Howard Hinnant's civil algorithm.
@@ -347,24 +405,36 @@ pub fn execute_sensor(args: &SensorCliArgs) -> Result<String, String> {
         ));
     }
 
-    let mut idx = 0u64;
-    while args.max_intervals.is_none_or(|max| idx < max) {
-        let win_start = current_unix_s(args.deterministic);
-        let analyzer = offline::run_headless_capture_to_analyzer(
-            &args.iface,
-            args.plan,
-            Duration::from_secs(args.interval_s),
-            FcsFilterMode::AcceptValidOnly,
-        )
-        .map_err(|e| format!("{}: {}", e.what_happened, e.why_it_happened))?;
-
-        let _ = append_sensor_summary_jsonl(&args.out_dir, win_start, args.interval_s, &analyzer)?;
-        windows_written += 1;
-        idx += 1;
-        if wifi_capture::live::signal_stop_requested() {
-            break;
-        }
-    }
+    let live_base_ts = current_unix_s(args.deterministic);
+    let mut last_pruned_day: Option<(i64, u32, u32)> = None;
+    offline::run_headless_sensor_stream(
+        &args.iface,
+        args.plan,
+        Duration::from_secs(args.interval_s),
+        args.max_intervals,
+        FcsFilterMode::AcceptValidOnly,
+        |idx, analyzer, elapsed_s| {
+            let win_start = if args.deterministic {
+                live_base_ts.saturating_add(idx.saturating_mul(args.interval_s))
+            } else {
+                current_unix_s(false)
+            };
+            let recorded_s = if wifi_capture::live::signal_stop_requested() {
+                elapsed_s.min(args.interval_s.max(1))
+            } else {
+                args.interval_s.max(1)
+            };
+            let _ = append_sensor_summary_jsonl(&args.out_dir, win_start, recorded_s, analyzer)?;
+            let ymd = unix_to_utc_ymd(win_start);
+            if last_pruned_day != Some(ymd) {
+                prune_old_sensor_logs(&args.out_dir, win_start, args.max_days);
+                last_pruned_day = Some(ymd);
+            }
+            windows_written += 1;
+            Ok(true)
+        },
+    )
+    .map_err(|e| format!("{}: {}", e.what_happened, e.why_it_happened))?;
     Ok(format!(
         "Sensor completed {windows_written} interval(s) in {}.\n",
         args.out_dir.display()
@@ -707,7 +777,15 @@ pub fn parse_capture_multi_args(args: &[String]) -> Result<CaptureMultiCliArgs, 
             "--format" | "-f" => {
                 i += 1;
                 let v = args.get(i).ok_or("--format requires md or json")?;
-                format_json = v.trim().eq_ignore_ascii_case("json");
+                format_json = match v.trim().to_ascii_lowercase().as_str() {
+                    "md" | "markdown" => false,
+                    "json" => true,
+                    other => {
+                        return Err(format!(
+                            "Unsupported --format '{other}' for 'capture-multi'. Expected md or json."
+                        ));
+                    }
+                };
             }
             "--out" | "-o" => {
                 i += 1;
@@ -776,7 +854,15 @@ pub fn parse_merge_args(args: &[String]) -> Result<MergeCliArgs, String> {
             "--format" | "-f" => {
                 i += 1;
                 let v = args.get(i).ok_or("--format requires md or json")?;
-                format_json = v.trim().eq_ignore_ascii_case("json");
+                format_json = match v.trim().to_ascii_lowercase().as_str() {
+                    "md" | "markdown" => false,
+                    "json" => true,
+                    other => {
+                        return Err(format!(
+                            "Unsupported --format '{other}' for 'merge'. Expected md or json."
+                        ));
+                    }
+                };
             }
             other if other.starts_with('-') => {
                 return Err(format!("Unknown option for 'merge': {other}"));
@@ -1005,6 +1091,80 @@ mod tests {
         .expect("parse weekly trend");
         let md = execute_trend(&trend_weekly).expect("trend md");
         assert!(md.contains("1970-W01"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sensor_max_days_pruning_and_strict_format_validation() {
+        let def_args = parse_sensor_args(&[
+            "--replay".into(),
+            "--sample".into(),
+            "--out".into(),
+            "/tmp".into(),
+        ])
+        .expect("default max_days");
+        assert_eq!(def_args.max_days, 30);
+
+        let zero_args = parse_sensor_args(&[
+            "--replay".into(),
+            "--sample".into(),
+            "--max-days".into(),
+            "0".into(),
+            "--out".into(),
+            "/tmp".into(),
+        ])
+        .expect("max_days=0");
+        assert_eq!(zero_args.max_days, 0);
+
+        let seven_args = parse_sensor_args(&[
+            "--replay".into(),
+            "--sample".into(),
+            "--max-days".into(),
+            "7".into(),
+            "--out".into(),
+            "/tmp".into(),
+        ])
+        .expect("max_days=7");
+        assert_eq!(seven_args.max_days, 7);
+
+        let dir = std::env::temp_dir().join(format!("radair_prune_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old_file = dir.join("radair_sensor_2026-10-01.jsonl");
+        let recent_file = dir.join("radair_sensor_2026-11-26.jsonl");
+        let keep_other = dir.join("notes.txt");
+        std::fs::write(&old_file, "{}\n").unwrap();
+        std::fs::write(&recent_file, "{}\n").unwrap();
+        std::fs::write(&keep_other, "keep\n").unwrap();
+
+        // Reference date: 2026-11-27 12:00:00 UTC -> cutoff 30 days back = 2026-10-28.
+        prune_old_sensor_logs(&dir, 1_795_780_800, 30);
+        assert!(!old_file.exists(), "expired sensor JSONL must be removed");
+        assert!(recent_file.exists(), "recent sensor JSONL must remain");
+        assert!(keep_other.exists(), "unrelated files must never be pruned");
+
+        assert!(
+            parse_capture_multi_args(&[
+                "--spec".into(),
+                "wlan0:6".into(),
+                "--out".into(),
+                "out.pcapng".into(),
+                "--format".into(),
+                "csv".into(),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_merge_args(&[
+                "a.pcapng".into(),
+                "--out".into(),
+                "out.pcapng".into(),
+                "--format".into(),
+                "csv".into(),
+            ])
+            .is_err()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

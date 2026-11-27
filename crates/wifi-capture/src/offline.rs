@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,9 @@ use crate::{ActionableCaptureError, CaptureEvent, CaptureProgress};
 /// Hard per-packet payload byte ceiling enforced before copying decoded packet slices into heap buffers.
 pub const MAX_CAPTURED_PACKET_BYTES: usize = 65_536;
 
+/// Maximum PCAPNG `InterfaceDescriptionBlock` entries accepted in a single section.
+pub const MAX_PCAPNG_INTERFACES: usize = 256;
+
 pub(crate) fn bounded_packet_vec(data: &[u8]) -> Vec<u8> {
     data[..data.len().min(MAX_CAPTURED_PACKET_BYTES)].to_vec()
 }
@@ -33,13 +36,54 @@ pub(crate) fn bounded_packet_vec(data: &[u8]) -> Vec<u8> {
 struct CountingReader<'a, R: Read> {
     inner: R,
     bytes_read: &'a Cell<u64>,
+    hasher: Option<&'a mut Sha256Hasher>,
 }
 
 impl<R: Read> Read for CountingReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
         self.bytes_read.set(self.bytes_read.get() + n as u64);
+        if let Some(hasher) = self.hasher.as_deref_mut()
+            && n > 0
+        {
+            hasher.update(&buf[..n]);
+        }
         Ok(n)
+    }
+}
+
+fn record_shb_options(shb: &SectionHeaderBlock<'_>, meta: &mut CaptureFileMetadata) {
+    for opt in &shb.options {
+        match opt {
+            SectionHeaderOption::Hardware(s) if !s.is_empty() && meta.shb_hardware.is_none() => {
+                meta.shb_hardware = Some(s.as_ref().to_owned());
+            }
+            SectionHeaderOption::OS(s) if !s.is_empty() && meta.shb_os.is_none() => {
+                meta.shb_os = Some(s.as_ref().to_owned());
+            }
+            SectionHeaderOption::UserApplication(s)
+                if !s.is_empty() && meta.shb_userappl.is_none() =>
+            {
+                meta.shb_userappl = Some(s.as_ref().to_owned());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn record_idb_options(idb: &InterfaceDescriptionBlock<'_>, meta: &mut CaptureFileMetadata) {
+    for opt in &idb.options {
+        match opt {
+            InterfaceDescriptionOption::IfName(s) if !s.is_empty() && meta.if_name.is_none() => {
+                meta.if_name = Some(s.as_ref().to_owned());
+            }
+            InterfaceDescriptionOption::IfDescription(s)
+                if !s.is_empty() && meta.if_description.is_none() =>
+            {
+                meta.if_description = Some(s.as_ref().to_owned());
+            }
+            _ => {}
+        }
     }
 }
 
@@ -62,9 +106,19 @@ fn ensure_radiotap(link: DataLink, path: &Path) -> Result<(), ActionableCaptureE
 
 pub fn read_file_packets(
     path: &Path,
+    on_packet: impl FnMut(u64, Vec<u8>) -> bool,
+    on_progress: impl FnMut(CaptureProgress),
+) -> Result<(u64, u64), ActionableCaptureError> {
+    let (count, dur, _) = read_file_packets_with_meta(path, on_packet, on_progress, false)?;
+    Ok((count, dur))
+}
+
+fn read_file_packets_with_meta(
+    path: &Path,
     mut on_packet: impl FnMut(u64, Vec<u8>) -> bool,
     mut on_progress: impl FnMut(CaptureProgress),
-) -> Result<(u64, u64), ActionableCaptureError> {
+    compute_metadata: bool,
+) -> Result<(u64, u64, CaptureFileMetadata), ActionableCaptureError> {
     let started = Instant::now();
     let total_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let file = File::open(path).map_err(|e| ActionableCaptureError {
@@ -79,19 +133,19 @@ pub fn read_file_packets(
 
     let mut peek = [0u8; 4];
     let mut raw_reader = BufReader::new(file);
-    let n = raw_reader
-        .read(&mut peek)
-        .map_err(|e| ActionableCaptureError {
-            what_happened: "Failed to read capture file.".into(),
-            why_it_happened: e.to_string(),
-            what_to_do_next: "Ensure the file is neither corrupted nor empty.".into(),
-            can_fallback_to_offline: true,
-            requires_elevation: false,
-        })?;
-    if n < 4 {
+    if let Err(e) = raw_reader.read_exact(&mut peek) {
+        let is_short = e.kind() == std::io::ErrorKind::UnexpectedEof;
         return Err(ActionableCaptureError {
-            what_happened: "Capture file is too short or empty.".into(),
-            why_it_happened: "No valid PCAP/PCAPNG header found (< 4 bytes).".into(),
+            what_happened: if is_short {
+                "Capture file is too short or empty.".into()
+            } else {
+                "Failed to read capture file.".into()
+            },
+            why_it_happened: if is_short {
+                "No valid PCAP/PCAPNG header found (< 4 bytes).".into()
+            } else {
+                e.to_string()
+            },
             what_to_do_next: "Select a valid .pcap or .pcapng trace.".into(),
             can_fallback_to_offline: true,
             requires_elevation: false,
@@ -101,12 +155,16 @@ pub fn read_file_packets(
     let is_pcapng = peek == [0x0A, 0x0D, 0x0D, 0x0A];
     let chained = std::io::Cursor::new(peek).chain(raw_reader);
     let bytes_counter = Cell::new(0u64);
+    let mut hasher = compute_metadata.then(Sha256Hasher::new);
+    let mut meta = CaptureFileMetadata::default();
     let mut reader = CountingReader {
         inner: chained,
         bytes_read: &bytes_counter,
+        hasher: hasher.as_mut(),
     };
 
     let mut packet_count = 0u64;
+    let mut stopped_early = false;
     if is_pcapng {
         let mut ng = PcapNgReader::new(&mut reader).map_err(|e| ActionableCaptureError {
             what_happened: "Failed to parse PCAPNG stream.".into(),
@@ -115,6 +173,7 @@ pub fn read_file_packets(
             can_fallback_to_offline: true,
             requires_elevation: false,
         })?;
+        record_shb_options(ng.section(), &mut meta);
         let mut interfaces: Vec<wifi_core::PcapNgIfaceMeta> = Vec::new();
         while let Some(block_res) = ng.next_block() {
             let block = block_res.map_err(|e| ActionableCaptureError {
@@ -126,10 +185,27 @@ pub fn read_file_packets(
                 requires_elevation: false,
             })?;
             match block {
-                Block::SectionHeader(_) => {
+                Block::SectionHeader(shb) => {
+                    record_shb_options(&shb, &mut meta);
                     interfaces.clear();
                 }
                 Block::InterfaceDescription(idb) => {
+                    if interfaces.len() >= MAX_PCAPNG_INTERFACES {
+                        return Err(ActionableCaptureError {
+                            what_happened: format!(
+                                "PCAPNG exceeds maximum supported interfaces ({MAX_PCAPNG_INTERFACES})."
+                            ),
+                            why_it_happened:
+                                "Too many InterfaceDescriptionBlocks in a single PCAPNG section."
+                                    .into(),
+                            what_to_do_next:
+                                "Split the trace or export a subset before opening in RadAir."
+                                    .into(),
+                            can_fallback_to_offline: true,
+                            requires_elevation: false,
+                        });
+                    }
+                    record_idb_options(&idb, &mut meta);
                     interfaces.push(wifi_core::PcapNgIfaceMeta::from_idb(&idb));
                 }
                 Block::EnhancedPacket(epb) => {
@@ -154,14 +230,15 @@ pub fn read_file_packets(
                                     "Re-save the capture in Wireshark or check PCAPNG section integrity."
                                         .into(),
                                 can_fallback_to_offline: true,
-        requires_elevation: false,
+                                requires_elevation: false,
                             })?
                     };
                     ensure_radiotap(iface.linktype, path)?;
                     let raw_ticks = epb.timestamp.as_nanos().min(u128::from(u64::MAX)) as u64;
                     let ts_us = iface.epb_ts_us(raw_ticks);
                     if !on_packet(ts_us, bounded_packet_vec(epb.data.as_ref())) {
-                        return Ok((packet_count, started.elapsed().as_millis() as u64));
+                        stopped_early = true;
+                        break;
                     }
                     packet_count += 1;
                     if packet_count.is_multiple_of(250) {
@@ -179,7 +256,8 @@ pub fn read_file_packets(
                         .unwrap_or(DataLink::IEEE802_11_RADIOTAP);
                     ensure_radiotap(link, path)?;
                     if !on_packet(0, bounded_packet_vec(spb.data.as_ref())) {
-                        return Ok((packet_count, started.elapsed().as_millis() as u64));
+                        stopped_early = true;
+                        break;
                     }
                     packet_count += 1;
                     if packet_count.is_multiple_of(250) {
@@ -212,7 +290,8 @@ pub fn read_file_packets(
             })?;
             let ts_us = pkt.timestamp.as_micros().min((u64::MAX / 2) as u128) as u64;
             if !on_packet(ts_us, bounded_packet_vec(pkt.data.as_ref())) {
-                return Ok((packet_count, started.elapsed().as_millis() as u64));
+                stopped_early = true;
+                break;
             }
             packet_count += 1;
             if packet_count.is_multiple_of(250) {
@@ -225,31 +304,64 @@ pub fn read_file_packets(
         }
     }
 
+    if stopped_early {
+        return Ok((packet_count, started.elapsed().as_millis() as u64, meta));
+    }
+
+    if compute_metadata {
+        let mut tail = [0u8; 4096];
+        loop {
+            match reader.read(&mut tail) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+
+    if let Some(h) = hasher {
+        meta.file_bytes = bytes_counter.get().max(total_bytes);
+        meta.file_sha256 = to_lower_hex(&h.finalize());
+    }
+
     on_progress(CaptureProgress {
         bytes_read: total_bytes,
         total_bytes,
         packets_read: packet_count,
     });
 
-    Ok((packet_count, started.elapsed().as_millis() as u64))
+    Ok((packet_count, started.elapsed().as_millis() as u64, meta))
 }
 
-/// Streams packets and progress events from `path` over `tx`.
+/// Streams packets, inline file provenance metadata, and progress events from `path` over `tx`.
 pub fn stream_capture_file(
     path: &Path,
     tx: &Sender<CaptureEvent>,
 ) -> Result<u64, ActionableCaptureError> {
-    let (count, duration_ms) = read_file_packets(
+    let mut channel_closed = false;
+    let (count, duration_ms, meta) = read_file_packets_with_meta(
         path,
-        |ts_us, data| tx.send(CaptureEvent::Packet { ts_us, data }).is_ok(),
+        |ts_us, data| {
+            if tx.send(CaptureEvent::Packet { ts_us, data }).is_err() {
+                channel_closed = true;
+                false
+            } else {
+                true
+            }
+        },
         |prog| {
             let _ = tx.send(CaptureEvent::Progress(prog));
         },
+        true,
     )?;
-    let _ = tx.send(CaptureEvent::Completed {
-        total_packets: count,
-        duration_ms,
-    });
+    if !channel_closed {
+        let _ = tx.send(CaptureEvent::FileMetadata(meta));
+        let _ = tx.send(CaptureEvent::Completed {
+            total_packets: count,
+            duration_ms,
+        });
+    }
     Ok(count)
 }
 
@@ -400,7 +512,7 @@ pub fn read_pcapng_capture_metadata(
         requires_elevation: false,
     })?;
     let mut hasher = Sha256Hasher::new();
-    let mut buf = [0u8; 65_536];
+    let mut buf = vec![0u8; 65_536];
     let mut file_bytes = 0u64;
     loop {
         let n = f.read(&mut buf).map_err(|e| ActionableCaptureError {
@@ -588,9 +700,81 @@ pub fn export_packet_slices_to_pcapng_with_meta<'a>(
     Ok(written)
 }
 
+struct StagedFileSink {
+    file: File,
+    file_len: u64,
+    pending: Vec<u8>,
+    staged: Vec<u8>,
+}
+
+impl StagedFileSink {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            file_len: 0,
+            pending: Vec::with_capacity(65_536),
+            staged: Vec::with_capacity(2_048),
+        }
+    }
+
+    fn discard_staged(&mut self) {
+        self.staged.clear();
+    }
+
+    fn flush_pending(&mut self) -> std::io::Result<()> {
+        if self.pending.is_empty() {
+            return self.file.flush();
+        }
+        match self.file.write_all(&self.pending) {
+            Ok(()) => {
+                self.file_len = self.file_len.saturating_add(self.pending.len() as u64);
+                self.pending.clear();
+                self.file.flush()
+            }
+            Err(e) => {
+                let _ = self.file.set_len(self.file_len);
+                let _ = self.file.seek(SeekFrom::Start(self.file_len));
+                self.pending.clear();
+                Err(e)
+            }
+        }
+    }
+
+    fn commit_staged(&mut self, force_flush: bool) -> std::io::Result<()> {
+        self.pending.extend_from_slice(&self.staged);
+        self.staged.clear();
+        if force_flush || self.pending.len() >= 65_536 {
+            self.flush_pending()?;
+        }
+        Ok(())
+    }
+
+    fn total_bytes(&self) -> u64 {
+        self.file_len.saturating_add(self.pending.len() as u64)
+    }
+}
+
+impl Write for StagedFileSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.staged.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flush_pending()
+    }
+}
+
+impl Drop for StagedFileSink {
+    fn drop(&mut self) {
+        self.staged.clear();
+        let _ = self.flush_pending();
+    }
+}
+
 /// Rolling streaming `.pcapng` writer for packets evicted above the in-memory UI buffer cap.
 pub struct PcapNgSpillWriter {
-    writer: PcapNgWriter<BufWriter<File>>,
+    writer: PcapNgWriter<StagedFileSink>,
 }
 
 impl PcapNgSpillWriter {
@@ -611,6 +795,10 @@ impl PcapNgSpillWriter {
         meta: &PcapNgWriteMetadata,
     ) -> Result<Self, ActionableCaptureError> {
         Self::open_internal(path, meta, true)
+    }
+
+    pub fn bytes_written(&self) -> u64 {
+        self.writer.get_ref().total_bytes()
     }
 
     fn open_internal(
@@ -643,7 +831,7 @@ impl PcapNgSpillWriter {
             requires_elevation: false,
         })?;
         let mut writer = match PcapNgWriter::with_section_header(
-            BufWriter::new(file),
+            StagedFileSink::new(file),
             make_section_header(meta),
         ) {
             Ok(w) => w,
@@ -660,8 +848,25 @@ impl PcapNgSpillWriter {
                 });
             }
         };
+        if let Err(e) = writer.get_mut().commit_staged(false) {
+            drop(writer);
+            if !allow_overwrite {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(ActionableCaptureError {
+                what_happened: "Failed to write PCAPNG section header.".into(),
+                why_it_happened: e.to_string(),
+                what_to_do_next: "Check available disk space.".into(),
+                can_fallback_to_offline: true,
+                requires_elevation: false,
+            });
+        }
         let idb = make_radiotap_idb(meta);
-        if let Err(e) = writer.write_block(&idb.into_block()) {
+        if let Err(e) = writer
+            .write_block(&idb.into_block())
+            .map_err(|e| std::io::Error::other(e.to_string()))
+            .and_then(|_| writer.get_mut().commit_staged(true))
+        {
             drop(writer);
             if !allow_overwrite {
                 let _ = std::fs::remove_file(path);
@@ -685,11 +890,21 @@ impl PcapNgSpillWriter {
             data: Cow::Borrowed(data),
             options: vec![],
         };
-        self.writer
-            .write_block(&epb.into_block())
-            .map(|_| ())
-            .map_err(|e| ActionableCaptureError {
+        if let Err(e) = self.writer.write_block(&epb.into_block()) {
+            self.writer.get_mut().discard_staged();
+            return Err(ActionableCaptureError {
                 what_happened: "Failed to append packet to PCAPNG spill file.".into(),
+                why_it_happened: e.to_string(),
+                what_to_do_next: "Check available disk space.".into(),
+                can_fallback_to_offline: true,
+                requires_elevation: false,
+            });
+        }
+        self.writer
+            .get_mut()
+            .commit_staged(false)
+            .map_err(|e| ActionableCaptureError {
+                what_happened: "Failed to write packet block to PCAPNG spill file.".into(),
                 why_it_happened: e.to_string(),
                 what_to_do_next: "Check available disk space.".into(),
                 can_fallback_to_offline: true,
@@ -698,10 +913,9 @@ impl PcapNgSpillWriter {
     }
 
     pub fn flush(&mut self) -> Result<(), ActionableCaptureError> {
-        use std::io::Write;
         self.writer
             .get_mut()
-            .flush()
+            .commit_staged(true)
             .map_err(|e| ActionableCaptureError {
                 what_happened: "Failed to flush PCAPNG capture file.".into(),
                 why_it_happened: e.to_string(),
@@ -731,12 +945,14 @@ impl PcapNgRingWriter {
         max_bytes_per_file: u64,
         max_files: usize,
     ) -> Self {
+        let base = base_name.into();
+        let initial_seq = scan_max_ring_seq(&dir, &base);
         Self {
             dir,
-            base_name: base_name.into(),
+            base_name: base,
             max_bytes_per_file: max_bytes_per_file.max(1_024),
             max_files: max_files.max(1),
-            seq: 0,
+            seq: initial_seq,
             current_bytes: 0,
             active: None,
             created_files: std::collections::VecDeque::new(),
@@ -744,24 +960,35 @@ impl PcapNgRingWriter {
     }
 
     fn rotate(&mut self) -> Result<(), ActionableCaptureError> {
-        if let Some(ref mut w) = self.active {
-            w.flush()?;
+        if let Some(mut old_writer) = self.active.take() {
+            old_writer.flush()?;
         }
-        self.active = None;
-        self.seq = self.seq.saturating_add(1);
-        let path = self
-            .dir
-            .join(format!("{}_{:04}.pcapng", self.base_name, self.seq));
-        let writer = PcapNgSpillWriter::create(&path)?;
-        self.active = Some(writer);
-        self.current_bytes = 64;
-        self.created_files.push_back(path);
-        while self.created_files.len() > self.max_files {
+        while self.created_files.len() >= self.max_files {
             if let Some(old) = self.created_files.pop_front() {
                 let _ = std::fs::remove_file(old);
             }
         }
-        Ok(())
+        for _ in 0..10_000 {
+            self.seq = self.seq.saturating_add(1);
+            let path = self
+                .dir
+                .join(format!("{}_{:04}.pcapng", self.base_name, self.seq));
+            if path.exists() {
+                continue;
+            }
+            let writer = PcapNgSpillWriter::create(&path)?;
+            self.current_bytes = writer.bytes_written().max(64);
+            self.active = Some(writer);
+            self.created_files.push_back(path);
+            return Ok(());
+        }
+        Err(ActionableCaptureError {
+            what_happened: "Exhausted sequence slots when rotating PCAPNG ring buffer.".into(),
+            why_it_happened: "Too many existing ring buffer files in output directory.".into(),
+            what_to_do_next: "Clean old .pcapng files from the ring directory.".into(),
+            can_fallback_to_offline: true,
+            requires_elevation: false,
+        })
     }
 
     pub fn append_packet(&mut self, ts_us: u64, data: &[u8]) -> Result<(), ActionableCaptureError> {
@@ -788,6 +1015,27 @@ impl PcapNgRingWriter {
     pub fn retained_files(&self) -> Vec<std::path::PathBuf> {
         self.created_files.iter().cloned().collect()
     }
+}
+
+fn scan_max_ring_seq(dir: &Path, base_name: &str) -> u64 {
+    let prefix = format!("{base_name}_");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut max_seq = 0u64;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if let Some(rest) = name_str.strip_prefix(&prefix)
+            && let Some(num_str) = rest.strip_suffix(".pcapng")
+            && let Ok(n) = num_str.parse::<u64>()
+        {
+            max_seq = max_seq.max(n);
+        }
+    }
+    max_seq
 }
 
 /// Computes the `.dwell.csv` sidecar path paired with a `.pcap` or `.pcapng` trace file.
@@ -940,15 +1188,36 @@ pub fn run_headless_capture_to_file(
     out_path: &Path,
 ) -> Result<(u64, usize), ActionableCaptureError> {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let _sig_guard = crate::live::install_signal_stop_watcher(&stop_flag);
+    let res =
+        run_headless_capture_to_file_internal(iface, plan, duration, out_path, false, &stop_flag);
+    stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    res
+}
+
+pub(crate) fn run_headless_capture_to_file_internal(
+    iface: &str,
+    plan: crate::LiveChannelPlan,
+    duration: Duration,
+    out_path: &Path,
+    exclusive_0600: bool,
+    stop_flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<(u64, usize), ActionableCaptureError> {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
 
     let adapters = crate::enumerate_wireless_adapters();
     let (guid_owned, dev_owned) = resolve_headless_adapter_pair(iface, &adapters);
     let meta = build_write_metadata(Some(&guid_owned));
-    let mut writer = PcapNgSpillWriter::create_output_with_meta(out_path, &meta)?;
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let sig_guard = crate::live::install_signal_stop_watcher(&stop_flag);
-    let stop_worker = Arc::clone(&stop_flag);
+    let mut writer = if exclusive_0600 {
+        PcapNgSpillWriter::create_with_meta(out_path, &meta)?
+    } else {
+        PcapNgSpillWriter::create_output_with_meta(out_path, &meta)?
+    };
+    let stop_worker = Arc::clone(stop_flag);
     let (tx, rx) = crossbeam_channel::bounded::<CaptureEvent>(4_096);
 
     let worker = std::thread::spawn(move || {
@@ -995,8 +1264,12 @@ pub fn run_headless_capture_to_file(
                 capture_err = Some(e);
                 break;
             }
-            Ok(CaptureEvent::Progress(_)) => {}
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            Ok(CaptureEvent::Progress(_)) | Ok(CaptureEvent::FileMetadata(_)) => {}
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                if stop_flag.load(Ordering::Relaxed) && written == 0 {
+                    // Let worker finish shutdown cleanly via channel completion/disconnection.
+                }
+            }
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
         }
     }
@@ -1004,9 +1277,6 @@ pub fn run_headless_capture_to_file(
     stop_flag.store(true, Ordering::Relaxed);
     drop(rx);
     let _ = worker.join();
-    if let Some(h) = sig_guard {
-        let _ = h.join();
-    }
     if let Err(e) = writer.flush() {
         write_err.get_or_insert(e);
     }
@@ -1087,7 +1357,7 @@ pub fn run_headless_capture_to_analyzer(
                 capture_err = Some(e);
                 break;
             }
-            Ok(CaptureEvent::Progress(_)) => {}
+            Ok(CaptureEvent::Progress(_)) | Ok(CaptureEvent::FileMetadata(_)) => {}
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
         }
@@ -1110,6 +1380,159 @@ pub fn run_headless_capture_to_analyzer(
         return Err(err);
     }
     Ok(analyzer)
+}
+
+/// Continuously streams live 802.11 frames across rolling sensor intervals while holding
+/// Monitor Mode open once for the full session until stopped or `max_intervals` completes.
+pub fn run_headless_sensor_stream(
+    iface: &str,
+    plan: crate::LiveChannelPlan,
+    interval: Duration,
+    max_intervals: Option<u64>,
+    fcs_mode: wifi_core::FcsFilterMode,
+    mut on_interval: impl FnMut(u64, &CaptureAnalyzer, u64) -> Result<bool, String>,
+) -> Result<(), ActionableCaptureError> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    crate::live::reset_signal_stop();
+    let adapters = crate::enumerate_wireless_adapters();
+    let (guid_owned, dev_owned) = resolve_headless_adapter_pair(iface, &adapters);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let sig_guard = crate::live::install_signal_stop_watcher(&stop_flag);
+    let stop_worker = Arc::clone(&stop_flag);
+    let (tx, rx) = crossbeam_channel::bounded::<CaptureEvent>(4_096);
+
+    let worker = std::thread::spawn(move || {
+        crate::live::run_live_capture_loop_with_channel(
+            &guid_owned,
+            &dev_owned,
+            plan,
+            &stop_worker,
+            &tx,
+        );
+    });
+
+    let effective_interval = interval.max(Duration::from_millis(200));
+    let mut interval_idx = 0u64;
+    let mut last_switch: Option<(u32, u16, bool)> = None;
+    let mut capture_err: Option<ActionableCaptureError> = None;
+
+    loop {
+        if let Some(max) = max_intervals
+            && interval_idx >= max
+        {
+            break;
+        }
+        if stop_flag.load(Ordering::Relaxed) || crate::live::signal_stop_requested() {
+            break;
+        }
+
+        let started = Instant::now();
+        let deadline = started + effective_interval;
+        let mut analyzer = CaptureAnalyzer::new(fcs_mode);
+        let mut seeded_switch = false;
+        let mut interval_packets = 0u64;
+        let mut last_pkt_ts = 0u64;
+        let mut stream_ended = false;
+
+        loop {
+            if stop_flag.load(Ordering::Relaxed) || crate::live::signal_stop_requested() {
+                stop_flag.store(true, Ordering::Relaxed);
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let wait = (deadline - now).min(Duration::from_millis(50));
+            match rx.recv_timeout(wait) {
+                Ok(CaptureEvent::Packet { ts_us, data }) => {
+                    if !seeded_switch && let Some((ch, bw, ok)) = last_switch {
+                        analyzer.record_channel_switch(ts_us, ch, bw, ok);
+                        seeded_switch = true;
+                    }
+                    last_pkt_ts = last_pkt_ts.max(ts_us);
+                    let _ = analyzer.ingest_radiotap_packet(&data, ts_us);
+                    interval_packets += 1;
+                }
+                Ok(CaptureEvent::ChannelSwitch {
+                    ts_us,
+                    channel,
+                    width_mhz,
+                    ok,
+                }) => {
+                    last_switch = Some((channel, width_mhz, ok));
+                    seeded_switch = true;
+                    analyzer.record_channel_switch(ts_us, channel, width_mhz, ok);
+                }
+                Ok(CaptureEvent::Completed { .. }) => {
+                    stream_ended = true;
+                    break;
+                }
+                Ok(CaptureEvent::Error(e)) => {
+                    capture_err = Some(e);
+                    stream_ended = true;
+                    break;
+                }
+                Ok(CaptureEvent::Progress(_)) | Ok(CaptureEvent::FileMetadata(_)) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                    stream_ended = true;
+                    break;
+                }
+            }
+        }
+
+        if let Some(err) = capture_err.take()
+            && interval_packets == 0
+            && interval_idx == 0
+        {
+            stop_flag.store(true, Ordering::Relaxed);
+            drop(rx);
+            let _ = worker.join();
+            if let Some(h) = sig_guard {
+                let _ = h.join();
+            }
+            return Err(err);
+        }
+
+        let end_ts = system_now_us().max(last_pkt_ts);
+        if end_ts > 0 {
+            analyzer.finish_pending_dwell(end_ts);
+        }
+        let elapsed_s = started.elapsed().as_secs().max(1);
+        let should_continue = on_interval(interval_idx, &analyzer, elapsed_s).map_err(|msg| {
+            ActionableCaptureError {
+                what_happened: "Sensor interval handler failed.".into(),
+                why_it_happened: msg,
+                what_to_do_next: "Verify sensor output directory permissions and disk space."
+                    .into(),
+                can_fallback_to_offline: false,
+                requires_elevation: false,
+            }
+        })?;
+        interval_idx += 1;
+
+        if !should_continue
+            || stream_ended
+            || stop_flag.load(Ordering::Relaxed)
+            || crate::live::signal_stop_requested()
+        {
+            break;
+        }
+    }
+
+    stop_flag.store(true, Ordering::Relaxed);
+    drop(rx);
+    let _ = worker.join();
+    if let Some(h) = sig_guard {
+        let _ = h.join();
+    }
+    if let Some(err) = capture_err {
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1298,5 +1721,60 @@ mod tests {
             resolve_headless_adapter_pair("wlx90de80b6a540", &[]),
             ("wlx90de80b6a540".into(), "wlx90de80b6a540".into())
         );
+    }
+
+    #[test]
+    fn stream_capture_emits_inline_metadata_and_ring_skips_existing_seq_and_caps_idbs() {
+        let dir = std::env::temp_dir().join(format!("radair_offline_v020_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test dir");
+
+        // 1. stream_capture_file emits FileMetadata matching read_pcapng_capture_metadata
+        let sample_path = dir.join("sample.pcapng");
+        let bytes = wifi_core::synth_pcap::generate_sample_pcapng_bytes();
+        std::fs::write(&sample_path, &bytes).expect("write sample");
+        let expected_meta = read_pcapng_capture_metadata(&sample_path).expect("standalone meta");
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let _ = stream_capture_file(&sample_path, &tx).expect("stream sample");
+        let streamed_meta = rx
+            .try_iter()
+            .find_map(|ev| match ev {
+                CaptureEvent::FileMetadata(m) => Some(m),
+                _ => None,
+            })
+            .expect("CaptureEvent::FileMetadata emitted");
+        assert_eq!(streamed_meta, expected_meta);
+
+        // 2. PcapNgRingWriter picks non-colliding seq after restart
+        std::fs::write(dir.join("field_0001.pcapng"), b"old1").unwrap();
+        std::fs::write(dir.join("field_0002.pcapng"), b"old2").unwrap();
+        let mut ring = PcapNgRingWriter::new(dir.clone(), "field", 2_048, 2);
+        let rt_ack = vec![0u8, 0, 8, 0, 0, 0, 0, 0, 0xD4, 0, 0, 0, 1, 2, 3, 4, 5, 6];
+        ring.append_packet(1_000, &rt_ack)
+            .expect("append to new seq");
+        ring.flush().expect("flush ring");
+        let retained = ring.retained_files();
+        assert_eq!(retained.len(), 1);
+        assert!(retained[0].ends_with("field_0003.pcapng"));
+
+        // 3. Reject > MAX_PCAPNG_INTERFACES IDBs cleanly
+        let many_idbs_path = dir.join("too_many_idbs.pcapng");
+        {
+            let f = File::create(&many_idbs_path).unwrap();
+            let mut w = PcapNgWriter::new(f).unwrap();
+            for _ in 0..=MAX_PCAPNG_INTERFACES {
+                let idb = InterfaceDescriptionBlock {
+                    linktype: DataLink::IEEE802_11_RADIOTAP,
+                    snaplen: 65535,
+                    options: vec![],
+                };
+                w.write_block(&idb.into_block()).unwrap();
+            }
+        }
+        let idb_err = read_file_packets(&many_idbs_path, |_, _| true, |_| {}).unwrap_err();
+        assert!(idb_err.what_happened.contains("256"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

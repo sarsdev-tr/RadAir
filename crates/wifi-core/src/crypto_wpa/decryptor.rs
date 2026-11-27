@@ -17,6 +17,12 @@ struct ConfiguredPsk {
     pmk: [u8; 32],
 }
 
+impl Drop for ConfiguredPsk {
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.pmk);
+    }
+}
+
 impl std::fmt::Debug for ConfiguredPsk {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConfiguredPsk")
@@ -379,11 +385,15 @@ impl Wpa2Decryptor {
                 let Some(oldest) = self.pending_order.pop_front() else {
                     break;
                 };
-                self.pending_anonces.remove(&oldest);
+                if let Some((mut old_a, _)) = self.pending_anonces.remove(&oldest) {
+                    zeroize_slice(&mut old_a);
+                }
             }
             self.pending_order.push_back(key);
         }
-        self.pending_anonces.insert(key, (anonce, key_len));
+        if let Some((mut prev_a, _)) = self.pending_anonces.insert(key, (anonce, key_len)) {
+            zeroize_slice(&mut prev_a);
+        }
     }
 
     fn insert_active_tk(&mut self, key: (MacAddr, MacAddr), tk: SessionTk) {
@@ -392,11 +402,15 @@ impl Wpa2Decryptor {
                 let Some(oldest) = self.tk_order.pop_front() else {
                     break;
                 };
-                self.active_tks.remove(&oldest);
+                if let Some(mut old_tk) = self.active_tks.remove(&oldest) {
+                    old_tk.zeroize();
+                }
             }
             self.tk_order.push_back(key);
         }
-        self.active_tks.insert(key, tk);
+        if let Some(mut prev_tk) = self.active_tks.insert(key, tk) {
+            prev_tk.zeroize();
+        }
     }
 
     fn insert_active_ptk_keys(&mut self, key: (MacAddr, MacAddr), pt_keys: SessionPtKeys) {
@@ -405,11 +419,15 @@ impl Wpa2Decryptor {
                 let Some(oldest) = self.ptk_key_order.pop_front() else {
                     break;
                 };
-                self.active_ptk_keys.remove(&oldest);
+                if let Some(mut old_k) = self.active_ptk_keys.remove(&oldest) {
+                    old_k.zeroize();
+                }
             }
             self.ptk_key_order.push_back(key);
         }
-        self.active_ptk_keys.insert(key, pt_keys);
+        if let Some(mut prev_k) = self.active_ptk_keys.insert(key, pt_keys) {
+            prev_k.zeroize();
+        }
     }
 
     fn insert_active_gtk(&mut self, bssid: MacAddr, key_id: u8, gtk: SessionTk) {
@@ -419,11 +437,15 @@ impl Wpa2Decryptor {
                 let Some(oldest) = self.gtk_order.pop_front() else {
                     break;
                 };
-                self.active_gtks.remove(&oldest);
+                if let Some(mut old_gtk) = self.active_gtks.remove(&oldest) {
+                    old_gtk.zeroize();
+                }
             }
             self.gtk_order.push_back(key);
         }
-        self.active_gtks.insert(key, gtk);
+        if let Some(mut prev_gtk) = self.active_gtks.insert(key, gtk) {
+            prev_gtk.zeroize();
+        }
     }
 
     /// Replaces the keyring with a single WPA2-PSK `SSID:passphrase` entry.
@@ -438,6 +460,11 @@ impl Wpa2Decryptor {
             return false;
         }
         let pmk = pbkdf2_hmac_sha1(passphrase, ssid, 4_096);
+        for p in &mut self.psks {
+            if p.ssid == ssid {
+                zeroize_slice(&mut p.pmk);
+            }
+        }
         self.psks.retain(|p| p.ssid != ssid);
         self.psks.push(ConfiguredPsk {
             ssid: ssid.to_owned(),
@@ -508,11 +535,15 @@ impl Wpa2Decryptor {
                 let Some(oldest) = self.manual_tk_order.pop_front() else {
                     break;
                 };
-                self.manual_tks.remove(&oldest);
+                if let Some(mut old_tk) = self.manual_tks.remove(&oldest) {
+                    old_tk.zeroize();
+                }
             }
             self.manual_tk_order.push_back(key);
         }
-        self.manual_tks.insert(key, tk);
+        if let Some(mut prev_tk) = self.manual_tks.insert(key, tk) {
+            prev_tk.zeroize();
+        }
         self.insert_active_tk(key, tk);
     }
 
@@ -526,7 +557,7 @@ impl Wpa2Decryptor {
         self.insert_manual_and_active_tk((bssid, sta), SessionTk::Key256(tk));
     }
 
-    /// Observes an unencrypted Data/QoS-Data MPDU (without FCS) for EAPOL-Key M1, M2, and M3 (GTK).
+    /// Observes an unencrypted Data/QoS-Data MPDU (without FCS or `F_DATAPAD`) for EAPOL-Key handshakes.
     pub fn observe_mpdu(&mut self, mpdu: &[u8], bssid: Option<MacAddr>, sta: Option<MacAddr>) {
         if mpdu.len() < 32 {
             return;
@@ -542,7 +573,16 @@ impl Wpa2Decryptor {
         {
             return;
         }
-        let eapol = &payload[8..];
+        self.observe_eapol_bytes(&payload[8..], bssid, sta);
+    }
+
+    /// Processes an EAPOL-Key payload (post LLC/SNAP header) for M1, M2, M3, or Group Key M1.
+    pub fn observe_eapol_bytes(
+        &mut self,
+        eapol: &[u8],
+        bssid: Option<MacAddr>,
+        sta: Option<MacAddr>,
+    ) {
         if eapol.len() < 99 || eapol[1] != 3 {
             return; // Not EAPOL-Key (type 3)
         }
@@ -555,9 +595,10 @@ impl Wpa2Decryptor {
         let key_len = u16::from_be_bytes([eapol[7], eapol[8]]);
         let key_version = key_info & 0x0007;
         let key_pairwise = (key_info & 0x0008) != 0;
+        let key_install = (key_info & 0x0040) != 0;
         let key_ack = (key_info & 0x0080) != 0;
         let key_mic = (key_info & 0x0100) != 0;
-        let key_install = (key_info & 0x0040) != 0;
+        let key_secure = (key_info & 0x0200) != 0;
         let encr_key_data = (key_info & 0x1000) != 0;
 
         let Ok(nonce): Result<[u8; 32], _> = eapol[17..49].try_into() else {
@@ -573,6 +614,8 @@ impl Wpa2Decryptor {
         } else if key_pairwise
             && !key_ack
             && key_mic
+            && !key_secure
+            && nonce != [0u8; 32]
             && !self.psks.is_empty()
             && let Some((anonce, m1_key_len)) =
                 self.pending_anonces.get(&(ap_mac, sta_mac)).copied()
@@ -595,13 +638,21 @@ impl Wpa2Decryptor {
                 m1_key_len,
             };
 
+            let mut matched = None;
             for entry in &self.psks {
                 if let Some((pt_keys, tk)) = verify_eapol_m2_candidate(&entry.pmk, &m2_ctx) {
-                    self.insert_active_ptk_keys((ap_mac, sta_mac), pt_keys);
-                    self.insert_active_tk((ap_mac, sta_mac), tk);
-                    self.handshakes_captured = self.handshakes_captured.saturating_add(1);
+                    matched = Some((pt_keys, tk));
                     break;
                 }
+            }
+            if let Some((pt_keys, tk)) = matched {
+                if let Some((mut old_a, _)) = self.pending_anonces.remove(&(ap_mac, sta_mac)) {
+                    zeroize_slice(&mut old_a);
+                }
+                self.pending_order.retain(|k| k != &(ap_mac, sta_mac));
+                self.insert_active_ptk_keys((ap_mac, sta_mac), pt_keys);
+                self.insert_active_tk((ap_mac, sta_mac), tk);
+                self.handshakes_captured = self.handshakes_captured.saturating_add(1);
             }
         } else if key_pairwise
             && key_ack
@@ -610,18 +661,27 @@ impl Wpa2Decryptor {
             && encr_key_data
             && let Some(pt_keys) = self.active_ptk_keys.get(&(ap_mac, sta_mac)).copied()
         {
-            // EAPOL Message 3 (AP -> STA): unwrap Encrypted Key Data and extract GTK KDE
-            let allow_256_gtk = matches!(
-                self.active_tks.get(&(ap_mac, sta_mac)),
-                Some(SessionTk::Key256(_))
-            );
-            let key_data_len = usize::from(u16::from_be_bytes([eapol[97], eapol[98]]));
-            if 99 + key_data_len <= eapol_total
-                && let Some(unwrapped) = aes_key_unwrap(&pt_keys.kek, &eapol[99..99 + key_data_len])
-                && let Some((key_id, gtk)) =
-                    parse_gtk_with_id_from_key_data(&unwrapped, allow_256_gtk)
-            {
-                self.insert_active_gtk(ap_mac, key_id, gtk);
+            // EAPOL Message 3 (AP -> STA): verify MIC with KCK, then unwrap Encrypted Key Data and extract GTK KDE
+            let rx_mic = &eapol[81..97];
+            let mut zeroed_eapol = eapol[..eapol_total].to_vec();
+            zeroed_eapol[81..97].fill(0);
+            if verify_eapol_mic(&pt_keys.kck, key_version, &zeroed_eapol, rx_mic) {
+                let allow_256_gtk = matches!(
+                    self.active_tks.get(&(ap_mac, sta_mac)),
+                    Some(SessionTk::Key256(_))
+                );
+                let key_data_len = usize::from(u16::from_be_bytes([eapol[97], eapol[98]]));
+                if 99 + key_data_len <= eapol_total
+                    && let Some(mut unwrapped) =
+                        aes_key_unwrap(&pt_keys.kek, &eapol[99..99 + key_data_len])
+                {
+                    if let Some((key_id, gtk)) =
+                        parse_gtk_with_id_from_key_data(&unwrapped, allow_256_gtk)
+                    {
+                        self.insert_active_gtk(ap_mac, key_id, gtk);
+                    }
+                    zeroize_slice(&mut unwrapped);
+                }
             }
         } else if !key_pairwise
             && key_ack
@@ -641,15 +701,44 @@ impl Wpa2Decryptor {
                 );
                 let key_data_len = usize::from(u16::from_be_bytes([eapol[97], eapol[98]]));
                 if 99 + key_data_len <= eapol_total
-                    && let Some(unwrapped) =
+                    && let Some(mut unwrapped) =
                         aes_key_unwrap(&pt_keys.kek, &eapol[99..99 + key_data_len])
-                    && let Some((key_id, gtk)) =
-                        parse_gtk_with_id_from_key_data(&unwrapped, allow_256_gtk)
                 {
-                    self.insert_active_gtk(ap_mac, key_id, gtk);
+                    if let Some((key_id, gtk)) =
+                        parse_gtk_with_id_from_key_data(&unwrapped, allow_256_gtk)
+                    {
+                        self.insert_active_gtk(ap_mac, key_id, gtk);
+                    }
+                    zeroize_slice(&mut unwrapped);
                 }
             }
         }
+    }
+
+    /// Attempts to decrypt a protected Data MPDU (without FCS or `F_DATAPAD`) using an active PTK.
+    pub fn try_decrypt_mpdu(
+        &self,
+        mpdu: &[u8],
+        bssid: Option<MacAddr>,
+        sta: Option<MacAddr>,
+    ) -> Option<Vec<u8>> {
+        if self.active_tks.is_empty() || mpdu.len() < 32 {
+            return None;
+        }
+        if let (Some(bss), Some(s)) = (bssid, sta)
+            && let Some(tk) = self.active_tks.get(&(bss, s))
+            && let Some(pt) = tk.try_decrypt_mpdu(mpdu)
+        {
+            return Some(pt);
+        }
+        for ((bss, _), tk) in &self.active_tks {
+            if bssid.is_none_or(|fb| fb == *bss)
+                && let Some(pt) = tk.try_decrypt_mpdu(mpdu)
+            {
+                return Some(pt);
+            }
+        }
+        None
     }
 
     /// Attempts to decrypt a protected raw Radiotap frame using active PTK (CCMP/GCMP-128/GCMP-256) or BSSID GTK.
@@ -662,11 +751,13 @@ impl Wpa2Decryptor {
         if mpdu_with_fcs.len() < 32 {
             return None;
         }
-        let mpdu = if rt.has_fcs_at_end && mpdu_with_fcs.len() >= 14 {
+        let mpdu_raw = if rt.has_fcs_at_end && mpdu_with_fcs.len() >= 14 {
             &mpdu_with_fcs[..mpdu_with_fcs.len() - 4]
         } else {
             mpdu_with_fcs
         };
+        let mpdu_owned = crate::ieee80211::strip_mpdu_datapad(mpdu_raw, rt.has_datapad);
+        let mpdu: &[u8] = &mpdu_owned;
         let frame = crate::ieee80211::parse_80211_frame(raw_radiotap_frame, 0, None).ok()?;
         if !frame.protected || frame.kind != crate::model::FrameKind::Data {
             return None;

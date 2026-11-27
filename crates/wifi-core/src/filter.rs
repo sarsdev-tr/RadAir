@@ -126,7 +126,11 @@ enum DslToken {
     LParen,
     RParen,
     Bang,
-    Word { text: String, quoted: bool },
+    Word {
+        text: String,
+        quoted: bool,
+        fully_quoted: bool,
+    },
 }
 
 /// Quote-aware tokenizer emitting unquoted parentheses while keeping `ssid:"Guest (5G)"` intact.
@@ -134,6 +138,7 @@ fn tokenize_dsl(input: &str) -> Vec<DslToken> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut cur_quoted = false;
+    let mut cur_fully_quoted = false;
     let mut quote: Option<char> = None;
     let mut escaped = false;
 
@@ -168,6 +173,9 @@ fn tokenize_dsl(input: &str) -> Vec<DslToken> {
                     tokens.push(DslToken::Bang);
                 }
             }
+            if !cur_quoted && cur.is_empty() {
+                cur_fully_quoted = true;
+            }
             quote = Some(ch);
             cur_quoted = true;
             continue;
@@ -184,6 +192,7 @@ fn tokenize_dsl(input: &str) -> Vec<DslToken> {
                 tokens.push(DslToken::Word {
                     text: std::mem::take(&mut cur),
                     quoted: std::mem::take(&mut cur_quoted),
+                    fully_quoted: std::mem::take(&mut cur_fully_quoted),
                 });
             }
             tokens.push(DslToken::LParen);
@@ -194,6 +203,7 @@ fn tokenize_dsl(input: &str) -> Vec<DslToken> {
                 tokens.push(DslToken::Word {
                     text: std::mem::take(&mut cur),
                     quoted: std::mem::take(&mut cur_quoted),
+                    fully_quoted: std::mem::take(&mut cur_fully_quoted),
                 });
             }
             tokens.push(DslToken::RParen);
@@ -204,23 +214,29 @@ fn tokenize_dsl(input: &str) -> Vec<DslToken> {
                 tokens.push(DslToken::Word {
                     text: std::mem::take(&mut cur),
                     quoted: std::mem::take(&mut cur_quoted),
+                    fully_quoted: std::mem::take(&mut cur_fully_quoted),
                 });
             }
         } else {
             cur.push(ch);
+            cur_fully_quoted = false;
         }
     }
     if !cur.is_empty() || cur_quoted {
         tokens.push(DslToken::Word {
             text: cur,
             quoted: cur_quoted,
+            fully_quoted: cur_fully_quoted,
         });
     }
     tokens
 }
 
-fn parse_single_predicate(token: &str) -> Result<FilterPredicate, ()> {
+fn parse_single_predicate(token: &str, fully_quoted: bool) -> Result<FilterPredicate, ()> {
     let lower = token.to_ascii_lowercase();
+    if fully_quoted {
+        return Ok(FilterPredicate::FreeText(lower));
+    }
     if let Some(val) = lower.strip_prefix("ssid:") {
         if !val.is_empty() {
             return Ok(FilterPredicate::SsidContains(val.to_owned()));
@@ -383,11 +399,11 @@ impl<'a> AstParser<'a> {
     }
 
     fn is_or_word(tok: &DslToken) -> bool {
-        matches!(tok, DslToken::Word { text, quoted: false } if text == "||" || text.eq_ignore_ascii_case("OR"))
+        matches!(tok, DslToken::Word { text, quoted: false, .. } if text == "||" || text.eq_ignore_ascii_case("OR"))
     }
 
     fn is_and_word(tok: &DslToken) -> bool {
-        matches!(tok, DslToken::Word { text, quoted: false } if text == "&&" || text.eq_ignore_ascii_case("AND"))
+        matches!(tok, DslToken::Word { text, quoted: false, .. } if text == "&&" || text.eq_ignore_ascii_case("AND"))
     }
 
     fn word_text(tok: &DslToken) -> String {
@@ -525,6 +541,7 @@ impl<'a> AstParser<'a> {
             Some(DslToken::Word {
                 text: token,
                 quoted,
+                fully_quoted,
             }) => {
                 self.pos += 1;
                 if !quoted && (token == "!" || token == "-") {
@@ -563,7 +580,7 @@ impl<'a> AstParser<'a> {
                     self.invalid_tokens.push(String::from("\"\""));
                     return None;
                 }
-                match parse_single_predicate(body) {
+                match parse_single_predicate(body, fully_quoted) {
                     Ok(pred) => {
                         self.predicates.push(pred.clone());
                         let atom = FilterExpr::Atom(pred);
