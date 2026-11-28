@@ -9,3 +9,4 @@ Terminal=false
 Categories=Network;Monitor;Utility;
 MimeType=application/vnd.tcpdump.pcap;application/x-pcapng;
 Keywords=wifi;802.11;pcap;pcapng;radiotap;airtime;rf;
+StartupWMClass=radair

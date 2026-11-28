@@ -28,16 +28,15 @@ fn radair_logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     if let Some(cached) = ctx.data_mut(|d| d.get_temp::<Option<egui::TextureHandle>>(key)) {
         return cached;
     }
-    let loaded =
-        eframe::icon_data::from_png_bytes(include_bytes!("../../../../assets/radair_icon.png"))
-            .ok()
-            .map(|icon| {
-                let img = egui::ColorImage::from_rgba_unmultiplied(
-                    [icon.width as usize, icon.height as usize],
-                    &icon.rgba,
-                );
-                ctx.load_texture("radair_logo", img, egui::TextureOptions::LINEAR)
-            });
+    let loaded = eframe::icon_data::from_png_bytes(crate::APP_ICON_PNG)
+        .ok()
+        .map(|icon| {
+            let img = egui::ColorImage::from_rgba_unmultiplied(
+                [icon.width as usize, icon.height as usize],
+                &icon.rgba,
+            );
+            ctx.load_texture("radair_logo", img, egui::TextureOptions::LINEAR)
+        });
     ctx.data_mut(|d| d.insert_temp(key, loaded.clone()));
     loaded
 }
