@@ -2,7 +2,6 @@
 //! View Tab 3: `0xDD` Vendor-IE Detective Matrix showing OUI, Entropy, and Byte-Mutation state.
 
 use egui::{CornerRadius, Margin, RichText, Sense, Stroke, Ui};
-use wifi_core::VendorIeTimelineRecord;
 
 use crate::state::{RadAirState, SelectedEntity};
 use crate::theme::ThemeTokens;
@@ -16,33 +15,22 @@ const VENDOR_COL_WEIGHTS: [f32; 7] = [0.85, 1.50, 1.35, 1.45, 0.90, 0.70, 1.65];
 
 pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     explain_banner(ui, state.config.explain_mode, MetricHelpKey::ViewVendorIe);
-    let keys: Vec<wifi_core::VendorIeKey> = state
-        .matching_vendor_ie_records()
-        .into_iter()
-        .map(|rec| rec.key)
-        .collect();
-
-    let mutating_cnt = keys
-        .iter()
-        .filter(|k| {
-            state
-                .analyzer
-                .vendor_tracker
-                .get(k)
-                .is_some_and(VendorIeTimelineRecord::has_mutating_bytes)
-        })
-        .count();
+    state.ensure_vendor_ie_keys_cache();
+    let (keys_len, mutating_cnt) = state
+        .cached_vendor_ie_keys
+        .as_ref()
+        .map_or((0, 0), |c| (c.keys.len(), c.mutating_count));
 
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if !keys.is_empty()
+            if keys_len > 0
                 && industrial_button(ui, "Export JSONL", false)
                     .on_hover_text("Export tracked 0xDD Vendor-IE streams as JSON Lines")
                     .clicked()
             {
                 state.export_vendor_ie_dialog(true);
             }
-            if !keys.is_empty()
+            if keys_len > 0
                 && industrial_button(ui, "Export CSV", false)
                     .on_hover_text("Export tracked 0xDD Vendor-IE streams as RFC 4180 CSV")
                     .clicked()
@@ -54,8 +42,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                     egui::Label::new(
                         RichText::new(format!(
                             "{} unique (BSSID, OUI, Type) streams  ·  {} mutating payloads",
-                            keys.len(),
-                            mutating_cnt
+                            keys_len, mutating_cnt
                         ))
                         .monospace()
                         .size(12.0)
@@ -164,6 +151,12 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             });
         });
 
+    let keys: &[wifi_core::VendorIeKey] = state
+        .cached_vendor_ie_keys
+        .as_ref()
+        .map_or(&[], |c| c.keys.as_slice());
+    let vendor_tracker = &state.analyzer.vendor_tracker;
+    let selected_entity = &state.selected;
     let mut selected_vendor_click: Option<wifi_core::VendorIeKey> = None;
     let mut copy_action: Option<(&'static str, String)> = None;
     egui::ScrollArea::vertical()
@@ -174,7 +167,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                 let Some(&key) = keys.get(vis_idx) else {
                     continue;
                 };
-                let Some(rec) = state.analyzer.vendor_tracker.get(&key) else {
+                let Some(rec) = vendor_tracker.get(&key) else {
                     continue;
                 };
                 let bssid_str = rec.key.bssid.to_string();
@@ -182,7 +175,8 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                     "{:02X}:{:02X}:{:02X}",
                     rec.key.oui[0], rec.key.oui[1], rec.key.oui[2]
                 );
-                let is_selected = matches!(state.selected, SelectedEntity::VendorIe(k) if k == key);
+                let is_selected =
+                    matches!(*selected_entity, SelectedEntity::VendorIe(k) if k == key);
                 let row_rect = egui::Rect::from_min_size(
                     ui.cursor().min,
                     egui::vec2(ui.available_width(), 46.0),

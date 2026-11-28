@@ -465,9 +465,10 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     }
 
     ui.columns(2, |cols| {
-        let bottom_h = cols[0].available_height().max(160.0);
-        let overlap_h = (bottom_h * 0.46).clamp(90.0, 220.0);
-        let unexp_h = (bottom_h - overlap_h - 48.0).max(80.0);
+        let bottom_h = cols[0].available_height().max(140.0);
+        let scrollable_h = (bottom_h - 48.0).max(80.0);
+        let overlap_h = (scrollable_h * 0.5).clamp(40.0, 220.0);
+        let unexp_h = (scrollable_h - overlap_h).max(40.0);
 
         cols[0].label(
             RichText::new(format!(
@@ -726,12 +727,16 @@ fn show_rssi_sparkline(ui: &mut Ui, state: &RadAirState) {
     let pad = 8.0;
     let inner = rect.shrink(pad);
     let bar_denom = (bucket_dur_us as f32).max(max_airtime_us as f32).max(1.0);
-    let slot_w = (inner.width() / samples.len().max(1) as f32).max(2.0);
-    for (i, &(_, _, airtime_us)) in samples.iter().enumerate() {
+    let bin_count = (inner.width().floor() as usize).clamp(1, samples.len());
+    let slot_w = inner.width() / bin_count as f32;
+    for b in 0..bin_count {
+        let start = b * samples.len() / bin_count;
+        let end = ((b + 1) * samples.len() / bin_count).max(start + 1);
+        let airtime_us = samples[start..end].iter().map(|s| s.2).max().unwrap_or(0);
         let frac = (airtime_us as f32 / bar_denom).clamp(0.0, 1.0);
         let h = frac * inner.height();
-        let x0 = inner.min.x + i as f32 * slot_w;
-        let x1 = (x0 + (slot_w - 1.0).max(1.5)).min(inner.max.x);
+        let x0 = inner.min.x + b as f32 * slot_w;
+        let x1 = (x0 + (slot_w - 0.5).max(1.0)).min(inner.max.x);
         if h > 0.5 && x1 > x0 {
             let bar_rect =
                 Rect::from_min_max(Pos2::new(x0, inner.max.y - h), Pos2::new(x1, inner.max.y));

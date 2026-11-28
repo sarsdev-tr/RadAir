@@ -5,8 +5,7 @@ use egui::{CornerRadius, Margin, RichText, Sense, Stroke, Ui};
 use wifi_core::{BssidNode, ObservationEngine};
 
 use crate::state::{
-    NetworkRow, NetworkSortColumn, NetworksSubView, RadAirState, SelectedEntity,
-    build_network_rows_with_critical, resolve_bssid_row,
+    NetworkRow, NetworkSortColumn, NetworksSubView, RadAirState, SelectedEntity, resolve_bssid_row,
 };
 use crate::theme::ThemeTokens;
 use crate::ui::help_text::MetricHelpKey;
@@ -140,14 +139,13 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             });
         });
 
+    state.ensure_network_rows_cache();
     let critical_bssids = ObservationEngine::critical_bssids(&state.snapshot.observations);
-    let rows = build_network_rows_with_critical(
-        &state.snapshot.tree,
-        state.networks_subview == NetworksSubView::GroupedAp,
-        state.sort_column,
-        state.sort_descending,
-        &critical_bssids,
-    );
+    let rows: &[NetworkRow] = state
+        .cached_network_rows
+        .as_ref()
+        .map_or(&[], |c| c.rows.as_slice());
+    let tree = &state.snapshot.tree;
     let selected_bssid = match state.selected {
         SelectedEntity::Bssid(mac) => Some(mac),
         _ => None,
@@ -207,9 +205,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                         ap_idx,
                         bssid_idx,
                     } => {
-                        if let Some(node) =
-                            resolve_bssid_row(&state.snapshot.tree, ch_idx, ap_idx, bssid_idx)
-                        {
+                        if let Some(node) = resolve_bssid_row(tree, ch_idx, ap_idx, bssid_idx) {
                             let (row_clicked, row_copy) = draw_bssid_row(
                                 ui,
                                 node,
