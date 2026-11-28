@@ -157,7 +157,7 @@ pub(crate) const FILTER_DEBOUNCE_DURATION: Duration = Duration::from_millis(135)
 #[derive(Debug, Clone)]
 pub(crate) struct PacketDecryptCache {
     pub trace_epoch: u64,
-    pub pkt_idx: usize,
+    pub abs_pkt_idx: u64,
     pub key_revision: u64,
     pub fcs_mode: FcsFilterMode,
     pub result: Option<(Vec<u8>, String, &'static str)>,
@@ -251,6 +251,7 @@ pub struct RadAirState {
     pub filter_dirty_since: Option<Instant>,
     pub filter_invalid_tokens: Vec<String>,
     pub focus_filter_next_frame: bool,
+    pub(crate) esc_suppressed_by_focus: bool,
     pub wpa_key_revision: u64,
     pub(crate) cached_station_clusters: Option<StationClusterCache>,
     pub(crate) cached_alert_buckets: Option<AlertBucketCache>,
@@ -386,6 +387,7 @@ impl RadAirState {
             filter_dirty_since: None,
             filter_invalid_tokens: Vec::new(),
             focus_filter_next_frame: false,
+            esc_suppressed_by_focus: false,
             wpa_key_revision: 0,
             cached_station_clusters: None,
             cached_alert_buckets: None,
@@ -844,9 +846,10 @@ impl RadAirState {
         pkt_idx: usize,
         raw_bytes: &[u8],
     ) -> Option<&(Vec<u8>, String, &'static str)> {
+        let abs_pkt_idx = self.dropped_raw_packets.saturating_add(pkt_idx as u64);
         let cache_hit = self.cached_packet_decrypt.as_ref().is_some_and(|c| {
             c.trace_epoch == self.trace_epoch
-                && c.pkt_idx == pkt_idx
+                && c.abs_pkt_idx == abs_pkt_idx
                 && c.key_revision == self.wpa_key_revision
                 && c.fcs_mode == self.fcs_mode
         });
@@ -857,7 +860,7 @@ impl RadAirState {
                 .try_decrypt_frame_with_cipher(raw_bytes);
             self.cached_packet_decrypt = Some(PacketDecryptCache {
                 trace_epoch: self.trace_epoch,
-                pkt_idx,
+                abs_pkt_idx,
                 key_revision: self.wpa_key_revision,
                 fcs_mode: self.fcs_mode,
                 result,
@@ -873,6 +876,11 @@ impl RadAirState {
         if open_ie_tab {
             self.inspector_tab = InspectorTab::IeHex;
         }
+    }
+
+    pub fn record_focus_state(&mut self, ctx: &egui::Context) {
+        self.esc_suppressed_by_focus =
+            ctx.wants_keyboard_input() || ctx.memory(|m| m.any_popup_open());
     }
 
     pub fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
@@ -915,6 +923,8 @@ impl RadAirState {
         });
 
         if esc {
+            let suppress_esc =
+                self.esc_suppressed_by_focus || popup_open || ctx.wants_keyboard_input();
             if self.show_wpa_modal
                 || self.show_remote_modal
                 || self.show_filter_help
@@ -927,7 +937,7 @@ impl RadAirState {
                 self.show_about_modal = false;
                 self.show_diff_modal = false;
                 self.cancel_diff_worker();
-            } else {
+            } else if !suppress_esc {
                 self.selected = SelectedEntity::None;
             }
         }

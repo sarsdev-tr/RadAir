@@ -27,7 +27,7 @@ pub struct ReportExportOptions {
 }
 
 /// Builds an optional HMAC-SHA256 MAC pseudonymizer from export options.
-pub fn build_pseudonymizer(opts: &ReportExportOptions) -> Option<MacPseudonymizer> {
+fn build_pseudonymizer(opts: &ReportExportOptions) -> Option<MacPseudonymizer> {
     opts.anonymize_key
         .as_deref()
         .map(|k| MacPseudonymizer::new(k, opts.keep_oui))
@@ -43,7 +43,7 @@ struct AuditReportData<'a> {
     trace_conf: wifi_core::ConfidenceBadgeInfo,
     unexplained: wifi_core::UnexplainedOccupancyReport,
     prescriptions: wifi_core::PrescriptionReport,
-    filter_label: &'a str,
+    filter_label: String,
 }
 
 fn esc_html(s: &str) -> String {
@@ -64,7 +64,8 @@ impl RadAirState {
         );
         prov.cli_args = opts.cli_args.clone();
         if !self.filter_text.is_empty() {
-            prov.filter_dsl = Some(self.filter_text.clone());
+            let pseudo = build_pseudonymizer(opts);
+            prov.filter_dsl = Some(anonymize_macs_in_text(&self.filter_text, pseudo.as_ref()));
         }
         prov.anonymized_macs = opts.anonymize_key.is_some();
         prov.keep_oui = opts.keep_oui;
@@ -351,11 +352,7 @@ impl RadAirState {
             prov.clone(),
             pseudo.as_ref(),
         );
-        let filter_label = if self.filter_text.is_empty() {
-            "None"
-        } else {
-            &self.filter_text
-        };
+        let filter_label = prov.filter_dsl.clone().unwrap_or_else(|| "None".into());
         AuditReportData {
             pseudo,
             prov,
@@ -554,11 +551,7 @@ impl RadAirState {
             esc_html(&self.source_label),
             esc_html(&self.source_label),
             tree.total_packets,
-            esc_html(if self.filter_text.is_empty() {
-                "None"
-            } else {
-                &self.filter_text
-            }),
+            esc_html(&data.filter_label),
             vendor_anomalies.len(),
             clusters.len(),
             esc_html(&prov.radair_version),
@@ -625,7 +618,7 @@ impl RadAirState {
             "- **Source:** {}\n- **Frames:** {}\n- **Filter:** {}\n- **Channels:** {} | **BSSIDs:** {} | **Alerts:** {} | **0xDD Anomalies:** {}",
             sanitize_md_inline(&self.source_label),
             tree.total_packets,
-            md_code_span(data.filter_label),
+            md_code_span(&data.filter_label),
             tree.channels.len(),
             bssids.len(),
             self.snapshot.observations.len(),
@@ -846,7 +839,7 @@ impl RadAirState {
             prov.to_json_object(),
             escape_json_string(&self.source_label),
             tree.total_packets,
-            escape_json_string(data.filter_label),
+            escape_json_string(&data.filter_label),
             0u64,
             self.analyzer.wpa_decryptor.handshakes_captured,
             escape_json_string(trace_conf.label),

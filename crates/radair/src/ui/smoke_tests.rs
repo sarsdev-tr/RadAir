@@ -94,6 +94,7 @@ fn run_single_frame_with_size(
                 ViewMode::Spectrum => ui::spectrum_view::show(ui, state),
             },
         });
+        state.record_focus_state(ctx);
     });
     assert!(!output.shapes.is_empty(), "egui frame should emit shapes");
 }
@@ -369,4 +370,44 @@ fn headless_egui_renders_cleanly_at_narrow_1024x640_viewport() {
         egui::vec2(1024.0, 640.0),
     );
     assert_eq!(state.selected_packet_idx, None);
+}
+
+#[test]
+fn esc_preserves_selected_entity_when_text_input_has_focus() {
+    let ctx = egui::Context::default();
+    apply_industrial_theme(&ctx);
+
+    let mut state = RadAirState::new_headless(wifi_core::RfPolicyProfile::Default);
+    state.load_sample_capture();
+    let bssid_mac = state
+        .snapshot
+        .tree
+        .all_bssids()
+        .first()
+        .expect("sample BSSID")
+        .meta
+        .bssid;
+    state.selected = SelectedEntity::Bssid(bssid_mac);
+
+    let (ev, md) = press_key(Key::F, true);
+    run_single_frame_with_mods(&ctx, &mut state, ev, md);
+    run_single_frame(&ctx, &mut state, Vec::new());
+    run_single_frame(&ctx, &mut state, Vec::new());
+    assert!(
+        ctx.wants_keyboard_input(),
+        "filter TextEdit should hold keyboard focus after Ctrl+F"
+    );
+
+    let (ev, md) = press_key(Key::Escape, false);
+    run_single_frame_with_mods(&ctx, &mut state, ev, md);
+    assert_eq!(
+        state.selected,
+        SelectedEntity::Bssid(bssid_mac),
+        "Esc while filter TextEdit is focused must only drop focus, not clear selection"
+    );
+
+    // Second Esc after TextEdit lost focus clears selection.
+    let (ev, md) = press_key(Key::Escape, false);
+    run_single_frame_with_mods(&ctx, &mut state, ev, md);
+    assert_eq!(state.selected, SelectedEntity::None);
 }

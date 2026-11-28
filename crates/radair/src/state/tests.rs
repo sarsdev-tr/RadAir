@@ -514,6 +514,7 @@ fn offline_worker_enforces_byte_cap_and_matching_stations_respects_time_slice() 
         source_label: "test".into(),
         pending_recent_file: None,
         last_refresh: Instant::now(),
+        pending_refresh: false,
         received_packets: VecDeque::new(),
         received_meta: VecDeque::new(),
         received_bytes: 0,
@@ -660,6 +661,7 @@ fn ring_recorder_captures_live_stream_to_valid_pcapng() {
         source_label: "test-ring".into(),
         pending_recent_file: None,
         last_refresh: Instant::now(),
+        pending_refresh: false,
         received_packets: VecDeque::new(),
         received_meta: VecDeque::new(),
         received_bytes: 0,
@@ -1086,4 +1088,170 @@ fn filter_debounce_and_ui_derivation_caches_reuse_results() {
     assert!(state.wpa_key_revision > rev0);
     assert!(state.cached_station_clusters.is_none());
     assert!(state.cached_alert_buckets.is_none());
+}
+
+#[test]
+fn remote_label_strips_query_poll_respects_filter_debounce_and_pending_refresh() {
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    let ssh_label = super::worker::format_remote_source_label(
+        "ssh://pi@10.0.0.5/wlan0?key=/home/pi/.ssh/secret_ed25519&reconnect=1",
+        1,
+    );
+    assert_eq!(ssh_label, "Remote (ssh://pi@10.0.0.5/wlan0)");
+    assert!(!ssh_label.contains("secret_ed25519") && !ssh_label.contains("?key="));
+    assert_eq!(
+        super::worker::format_remote_source_label("tcp://a:1; tcp://b:2", 2),
+        "Multi-Sensor (2 streams)"
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = listener.local_addr().unwrap().port();
+    let sample_bytes = wifi_core::synth_pcap::generate_sample_pcapng_bytes();
+    let pcap_payload = sample_bytes.clone();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().expect("accept RadAir remote client");
+        let _ = sock.write_all(&pcap_payload);
+        let _ = sock.flush();
+    });
+
+    let mut state = RadAirState::new_headless(wifi_core::RfPolicyProfile::Default);
+    state.show_remote_modal = true;
+    state.remote_sensor_input = format!("tcp://127.0.0.1:{port}?reconnect=0");
+    state.start_remote_capture();
+    assert!(state.is_live_capturing);
+    assert!(!state.show_remote_modal);
+    assert!(!state.source_label.contains("?reconnect"));
+
+    let ctx = egui::Context::default();
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while state.is_live_capturing && Instant::now() < deadline {
+        state.poll_worker(&ctx);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    state.shutdown_worker();
+    let _ = server.join();
+
+    // poll_worker preserves filter_dirty while idle and flushes pending_refresh once 120ms elapse.
+    let (tx, rx) = crossbeam_channel::bounded(8);
+    let sample_pkts =
+        wifi_core::extract_raw_packets_from_bytes(&sample_bytes).expect("sample pkts");
+    let (pkt_ts, pkt_data) = sample_pkts.into_iter().next().expect("at least one pkt");
+    tx.send(CaptureEvent::Packet {
+        ts_us: pkt_ts,
+        data: pkt_data,
+    })
+    .unwrap();
+
+    state.reset_capture_buffers();
+    state.worker = Some(ActiveWorker {
+        rx,
+        stop_flag: None,
+        join_handle: None,
+        detach_join_on_drop: false,
+        is_live: true,
+        source_label: "test-debounce".into(),
+        pending_recent_file: None,
+        last_refresh: Instant::now(),
+        pending_refresh: false,
+        received_packets: VecDeque::new(),
+        received_meta: VecDeque::new(),
+        received_bytes: 0,
+    });
+    state.filter_text = "band:5".into();
+    state.mark_filter_edited();
+    let base_epoch = state.snapshot_epoch;
+
+    state.poll_worker(&ctx);
+    assert!(
+        state.filter_dirty,
+        "poll_worker must not bypass the 150ms filter debounce"
+    );
+    assert_eq!(state.snapshot_epoch, base_epoch);
+    assert!(
+        state
+            .worker
+            .as_ref()
+            .expect("worker active")
+            .pending_refresh,
+        "throttled refresh must mark pending_refresh"
+    );
+
+    state.worker.as_mut().unwrap().last_refresh =
+        Instant::now() - std::time::Duration::from_millis(200);
+    state.poll_worker(&ctx);
+    assert!(state.snapshot_epoch > base_epoch);
+    assert!(
+        !state
+            .worker
+            .as_ref()
+            .expect("worker active")
+            .pending_refresh
+    );
+    let _ = tx;
+    state.shutdown_worker();
+}
+
+#[test]
+fn decrypt_cache_tracks_absolute_index_and_clears_on_eviction() {
+    let mut state = RadAirState::new_headless(wifi_core::RfPolicyProfile::Default);
+    let bytes = wifi_core::synth_pcap::generate_sample_pcapng_bytes();
+    let pkts = wifi_core::extract_raw_packets_from_bytes(&bytes).expect("sample pkts");
+    assert!(pkts.len() >= 4);
+
+    for (ts, data) in pkts.iter().take(3) {
+        state.push_raw_packet_capped(*ts, data.clone(), None, 3);
+    }
+    let raw0 = state.raw_packets[0].1.clone();
+    let _ = state.cached_decrypted_packet(0, &raw0);
+    assert_eq!(
+        state
+            .cached_packet_decrypt
+            .as_ref()
+            .expect("decrypt cache populated")
+            .abs_pkt_idx,
+        0
+    );
+
+    // Triggering front eviction must clear stale decrypt cache and increment dropped_raw_packets.
+    let (ts3, data3) = &pkts[3];
+    state.push_raw_packet_capped(*ts3, data3.clone(), None, 3);
+    assert!(state.dropped_raw_packets >= 1);
+    assert!(state.cached_packet_decrypt.is_none());
+
+    let shifted_raw0 = state.raw_packets[0].1.clone();
+    let _ = state.cached_decrypted_packet(0, &shifted_raw0);
+    assert_eq!(
+        state
+            .cached_packet_decrypt
+            .as_ref()
+            .expect("decrypt cache repopulated")
+            .abs_pkt_idx,
+        state.dropped_raw_packets
+    );
+}
+
+#[test]
+fn audit_reports_anonymize_macs_in_filter_dsl_and_html() {
+    let mut state = RadAirState::new_headless(wifi_core::RfPolicyProfile::Default);
+    state.load_sample_capture();
+    state.filter_text = "bssid:AA:BB:CC:DD:EE:01".into();
+    state.rebuild_snapshot();
+
+    let opts = ReportExportOptions {
+        cli_args: "analyze --sample".into(),
+        anonymize_key: Some("testkey".into()),
+        keep_oui: false,
+        deterministic: true,
+        include_csv_comments: true,
+    };
+    let json = state.build_audit_report_json_with_opts(&opts);
+    let md = state.build_audit_report_markdown_with_opts(&opts);
+    let html = state.build_audit_report_html_with_opts(&opts);
+    for out in [&json, &md, &html] {
+        assert!(!out.contains("AA:BB:CC:DD:EE:01"));
+        assert!(!out.to_ascii_lowercase().contains("aa:bb:cc:dd:ee:01"));
+    }
+    assert!(json.contains("\"anonymized_macs\":true"));
 }

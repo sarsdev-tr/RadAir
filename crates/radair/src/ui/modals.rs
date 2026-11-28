@@ -265,7 +265,7 @@ fn show_remote_modal(ctx: &egui::Context, state: &mut RadAirState) {
                 }
             });
         });
-    state.show_remote_modal = open && !close_clicked;
+    state.show_remote_modal &= open && !close_clicked;
 }
 
 fn show_diff_modal(ctx: &egui::Context, state: &mut RadAirState) {
