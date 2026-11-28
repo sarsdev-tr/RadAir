@@ -754,9 +754,12 @@ fn verifies_independent_nist_gcm_ieee_prf384_and_openssl_ccmp_gcmp_vectors() {
         decrypt_ccmp_mpdu(&ccmp_mpdu, &tk),
         Some(expected_mpdu_pt.clone())
     );
-    assert_eq!(decrypt_gcmp_mpdu(&gcmp_mpdu, &tk), Some(expected_mpdu_pt));
+    assert_eq!(
+        decrypt_gcmp_mpdu(&gcmp_mpdu, &tk),
+        Some(expected_mpdu_pt.clone())
+    );
 
-    // Confirm broadcast try_decrypt_mpdu fails fast without scanning pairwise TKs
+    // Confirm broadcast try_decrypt_mpdu & try_decrypt_frame_with_cipher skip pairwise TKs
     let mut dec = Wpa2Decryptor::default();
     dec.register_tk(MacAddr(aa), MacAddr(spa), tk);
     let mut bcast_mpdu = ccmp_mpdu.clone();
@@ -764,5 +767,26 @@ fn verifies_independent_nist_gcm_ieee_prf384_and_openssl_ccmp_gcmp_vectors() {
     assert!(
         dec.try_decrypt_mpdu(&bcast_mpdu, Some(MacAddr(aa)), None)
             .is_none()
+    );
+
+    // Even if a multicast data MPDU were valid under a pairwise TK, frame decryption must never
+    // fall back to pairwise TKs when no matching GTK exists.
+    let mut mcast_hdr = vec![0x08, 0x42, 0x00, 0x00]; // ToDS=0, FromDS=1 (Addr1=RA/DA, Addr2=BSSID, Addr3=SA)
+    mcast_hdr.extend_from_slice(&[0x01, 0x00, 0x5E, 0x00, 0x00, 0x01]);
+    mcast_hdr.extend_from_slice(&aa);
+    mcast_hdr.extend_from_slice(&aa);
+    mcast_hdr.extend_from_slice(&[0x20, 0x00]);
+    let enc_mcast = encrypt_ccmp_mpdu(
+        &mcast_hdr,
+        [1, 0, 0, 0x20, 0, 0, 0, 0],
+        &expected_mpdu_pt,
+        &tk,
+    )
+    .unwrap();
+    let mut rt_mcast = vec![0u8, 0, 8, 0, 0, 0, 0, 0];
+    rt_mcast.extend_from_slice(&enc_mcast);
+    assert!(
+        dec.try_decrypt_frame_with_cipher(&rt_mcast).is_none(),
+        "multicast frame without GTK must not fall back to pairwise TKs"
     );
 }
