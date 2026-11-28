@@ -452,18 +452,6 @@ impl eframe::App for RadAirApp {
     }
 }
 
-fn write_stdout_graceful(text: &str) {
-    use std::io::Write;
-    let stdout = std::io::stdout();
-    let mut lock = stdout.lock();
-    if let Err(e) = lock.write_all(text.as_bytes()).and_then(|()| lock.flush())
-        && e.kind() != std::io::ErrorKind::BrokenPipe
-    {
-        eprintln!("RadAir stdout write error: {e}");
-        std::process::exit(1);
-    }
-}
-
 fn run_text_cli<T>(
     label: &str,
     parsed: Result<T, String>,
@@ -472,7 +460,7 @@ fn run_text_cli<T>(
     match parsed.and_then(exec) {
         Ok((text, has_out)) => {
             if !has_out {
-                write_stdout_graceful(&text);
+                sensor::write_stdout_graceful("RadAir", &text);
             }
             std::process::exit(0);
         }
@@ -528,11 +516,11 @@ fn main() -> eframe::Result<()> {
                 headless::usage_lines(),
                 sensor::usage_lines("radair"),
             );
-            write_stdout_graceful(&help_text);
+            sensor::write_stdout_graceful("RadAir", &help_text);
             return Ok(());
         }
         CliCommand::SubcommandHelp(text) => {
-            write_stdout_graceful(&text);
+            sensor::write_stdout_graceful("RadAir", &text);
             return Ok(());
         }
         CliCommand::Version => {
@@ -540,7 +528,7 @@ fn main() -> eframe::Result<()> {
                 "RadAir {}\nCopyright (C) 2026 Mustafa Semih Arslan\nLicense GPL-3.0-or-later: GNU GPL version 3 or later.\nThis program comes with ABSOLUTELY NO WARRANTY.\n",
                 env!("CARGO_PKG_VERSION")
             );
-            write_stdout_graceful(&ver);
+            sensor::write_stdout_graceful("RadAir", &ver);
             return Ok(());
         }
         CliCommand::Analyze(res) => match res.and_then(|a| {
@@ -549,7 +537,7 @@ fn main() -> eframe::Result<()> {
         }) {
             Ok((code, report, has_out)) => {
                 if !has_out {
-                    write_stdout_graceful(&report);
+                    sensor::write_stdout_graceful("RadAir", &report);
                 }
                 std::process::exit(code);
             }
@@ -564,7 +552,7 @@ fn main() -> eframe::Result<()> {
         }) {
             Ok((code, report, has_out)) => {
                 if !has_out {
-                    write_stdout_graceful(&report);
+                    sensor::write_stdout_graceful("RadAir", &report);
                 }
                 std::process::exit(code);
             }
