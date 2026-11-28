@@ -13,6 +13,8 @@ mod ui;
 use std::path::PathBuf;
 
 use eframe::egui;
+
+pub(crate) const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/radair_icon.png");
 use state::{ProductState, RadAirState, ViewMode};
 use theme::{ThemeTokens, apply_industrial_theme};
 use ui::widgets::ErrorBannerAction;
@@ -495,6 +497,19 @@ fn attach_parent_console_for_cli() {
     }
 }
 
+fn build_viewport_builder() -> egui::ViewportBuilder {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_app_id("radair")
+        .with_inner_size([1440.0, 860.0])
+        .with_min_inner_size([1024.0, 640.0])
+        .with_drag_and_drop(true)
+        .with_title("RadAir — 802.11 Airtime, Treemap & Vendor-IE Studio");
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(APP_ICON_PNG) {
+        viewport = viewport.with_icon(icon);
+    }
+    viewport
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let parsed_cmd = parse_cli_args(&args);
@@ -624,16 +639,7 @@ fn main() -> eframe::Result<()> {
         CliCommand::Gui(cfg) => cfg,
     };
 
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1440.0, 860.0])
-        .with_min_inner_size([1024.0, 640.0])
-        .with_drag_and_drop(true)
-        .with_title("RadAir — 802.11 Airtime, Treemap & Vendor-IE Studio");
-    if let Ok(icon) =
-        eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/radair_icon.png"))
-    {
-        viewport = viewport.with_icon(icon);
-    }
+    let viewport = build_viewport_builder();
 
     let native_options = eframe::NativeOptions {
         viewport,
@@ -919,5 +925,12 @@ mod tests {
             parse_cli_args(&args(&["radair", "--unknown-flag"])),
             CliCommand::UnknownFlag("--unknown-flag".into())
         );
+    }
+
+    #[test]
+    fn viewport_builder_sets_wayland_app_id_and_icon() {
+        let viewport = build_viewport_builder();
+        assert_eq!(viewport.app_id.as_deref(), Some("radair"));
+        assert!(viewport.icon.is_some());
     }
 }
