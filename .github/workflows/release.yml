@@ -182,11 +182,11 @@ jobs:
             target/release/deb_repack/usr/bin \
             target/release/deb_repack/lib/systemd/system \
             target/release/deb_repack/usr/share/applications \
-            target/release/deb_repack/usr/share/icons/hicolor/256x256/apps
+            target/release/deb_repack/usr/share/icons/hicolor/512x512/apps
           install -m 0755 target/release/radair-sensor target/release/deb_repack/usr/bin/radair-sensor
           install -m 0644 packaging/radair-sensor.service target/release/deb_repack/lib/systemd/system/radair-sensor.service
           install -m 0644 packaging/radair.desktop target/release/deb_repack/usr/share/applications/radair.desktop
-          install -m 0644 assets/radair_icon.png target/release/deb_repack/usr/share/icons/hicolor/256x256/apps/radair.png
+          install -m 0644 assets/radair_icon.png target/release/deb_repack/usr/share/icons/hicolor/512x512/apps/radair.png
           if [ -d target/release/deb_repack/DEBIAN ]; then
             chmod 0755 target/release/deb_repack/DEBIAN
             (cd target/release/deb_repack && find usr lib -type f -print0 | xargs -0 md5sum > DEBIAN/md5sums)

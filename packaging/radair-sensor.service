@@ -5,8 +5,13 @@ After=network.target
 [Service]
 Type=simple
 DynamicUser=yes
+Environment="RADAIR_SENSOR_IFACE=wlan1"
+Environment="RADAIR_SENSOR_HOP=5g"
+Environment="RADAIR_SENSOR_INTERVAL=60"
+Environment="RADAIR_SENSOR_OUT=/var/lib/radair-sensor"
+Environment="RADAIR_SENSOR_EXTRA_ARGS="
 EnvironmentFile=-/etc/default/radair-sensor
-ExecStart=/usr/local/bin/radair-sensor sensor --iface wlan1 --hop 5g --interval 60 --out /var/lib/radair-sensor
+ExecStart=/usr/bin/radair-sensor sensor --iface ${RADAIR_SENSOR_IFACE} --hop ${RADAIR_SENSOR_HOP} --interval ${RADAIR_SENSOR_INTERVAL} --out ${RADAIR_SENSOR_OUT} $RADAIR_SENSOR_EXTRA_ARGS
 Restart=on-failure
 RestartSec=5
 AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
