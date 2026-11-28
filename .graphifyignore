@@ -1,0 +1,9 @@
+# Exclude binary assets, screenshots, golden fixtures, agent files, and build outputs
+assets/
+docs/screenshots/
+crates/radair/tests/golden/
+.agents/
+target/
+fuzz/target/
+Cargo.lock
+LICENSE

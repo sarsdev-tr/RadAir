@@ -12,6 +12,7 @@ When code, CLI commands, packaging, or dependencies change, inspect and update t
 - `packaging/radair-sensor.service`, `packaging/radair.desktop`, `.github/workflows/release.yml`, `start_radair.sh`, and `start_radair.cmd`: confirm binary paths (`/usr/bin/radair-sensor`), `Environment=` defaults, icon dimensions (`hicolor/512x512/apps`), and desktop launcher names match the docs.
 - `THIRD_PARTY_NOTICES.md`: update package counts and registry scopes whenever `Cargo.lock` or `assets/oui_*` changes (`python3 scripts/license_audit.py`).
 - `assets/oui_core.tsv`: confirm vendor entries use current `RadAir` naming and re-run `cargo test --locked --workspace` after edits.
+- Local knowledge graph (`graphify-out/`): run `graphify update .` (or `graphify update . --force` after deletions) whenever code files change so the local graph stays current alongside the git hooks.
 
 ## 2. Extra sync checklist for version bumps and releases
 

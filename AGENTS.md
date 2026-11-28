@@ -52,3 +52,11 @@ These rules apply to all coding agents and contributors working in this reposito
 ## 5. Non-code synchronization before every push
 
 - Follow [`.agents/rules/non-code-sync.md`](.agents/rules/non-code-sync.md) before every `git push` and release bump so documentation, packaging units, workflow asset paths, issue templates, golden baselines, and OUI/license notices stay aligned with the codebase.
+
+## 6. Knowledge graph queries and updates (graphify)
+
+- When `graphify-out/graph.json` exists, query it first for architecture, call-flow, impact, or dependency questions before grepping or reading broad source files (`graphify query "<question>"`, `graphify path "<A>" "<B>"`, `graphify explain "<concept>"`, `graphify affected "<symbol>"`, `graphify god-nodes`). Include this rule in code-exploration subagent prompts as well.
+- Read raw source files only for the specific files and line ranges located by the graph or needed for editing. Read `graphify-out/GRAPH_REPORT.md` only for broad architecture overviews.
+- If `graphify-out/graph.json` does not exist on a fresh clone, initialize it locally with `graphify extract . --code-only --cargo`.
+- After modifying, adding, or deleting source files in any session, run `graphify update .` (AST-only, no LLM calls). Use `graphify update . --force` after refactors that delete symbols and lower the node count.
+- Keep `graphify-out/` local (ignored via `.gitignore`); never commit generated graph files.

@@ -31,3 +31,8 @@ Thumbs.db
 *.key
 *.pem
 *.asc
+
+# Local Graphify knowledge graph outputs
+/graphify-out/
+/.graphify_labels.json
+/.graphify_labels.json.sig
