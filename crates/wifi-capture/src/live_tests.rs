@@ -456,4 +456,98 @@ User alice may run the following commands on pop-os:
 
     let all_nopass = "    (ALL) NOPASSWD: ALL\n";
     assert!(sudo_list_grants_nopass_for_exe(all_nopass, radair_exe));
+
+    // PASSWD: resets NOPASSWD: for subsequent rules on the same line, and arg-restricted rules must match
+    let reset_line = "    (ALL) NOPASSWD: /usr/bin/ip, PASSWD: /usr/local/bin/radair\n";
+    assert!(!sudo_list_grants_nopass_for_exe(reset_line, radair_exe));
+
+    let wrong_arg = "    (root) NOPASSWD: /usr/local/bin/radair --version\n";
+    assert!(!sudo_list_grants_nopass_for_exe(wrong_arg, radair_exe));
+
+    let negated = "    (root) NOPASSWD: !/usr/local/bin/radair\n";
+    assert!(!sudo_list_grants_nopass_for_exe(negated, radair_exe));
+}
+
+#[test]
+fn channel_plan_user_arg_strictly_validates_fixed_prefixes() {
+    assert_eq!(
+        LiveChannelPlan::parse_user_arg("FIXED:36"),
+        Ok(LiveChannelPlan::Fixed(36))
+    );
+    assert_eq!(
+        LiveChannelPlan::parse_user_arg("fixed:36:80MHz"),
+        Ok(LiveChannelPlan::FixedWithWidth(36, ChannelWidth::Width80))
+    );
+    assert!(LiveChannelPlan::parse_user_arg("fixed:0").is_err());
+    assert!(LiveChannelPlan::parse_user_arg("fixed:abc").is_err());
+    assert!(LiveChannelPlan::parse_user_arg("fixed:36:999MHz").is_err());
+}
+
+#[test]
+fn extract_pcap_packet_validates_bounds_and_timestamps() {
+    let payload = [0xD4u8, 0x00, 0x00, 0x00, 1, 2, 3, 4, 5, 6];
+    let valid_hdr = PcapPkthdr {
+        ts: libc_timeval(10, 250),
+        caplen: payload.len() as u32,
+        len: payload.len() as u32,
+    };
+    let parsed = unsafe { extract_pcap_packet(&valid_hdr, payload.as_ptr()) };
+    assert_eq!(parsed, Some((10_000_250, payload.to_vec())));
+
+    let bad_zero = PcapPkthdr {
+        ts: libc_timeval(10, 250),
+        caplen: 0,
+        len: payload.len() as u32,
+    };
+    assert_eq!(
+        unsafe { extract_pcap_packet(&bad_zero, payload.as_ptr()) },
+        None
+    );
+
+    let bad_trunc = PcapPkthdr {
+        ts: libc_timeval(10, 250),
+        caplen: 20,
+        len: 10,
+    };
+    assert_eq!(
+        unsafe { extract_pcap_packet(&bad_trunc, payload.as_ptr()) },
+        None
+    );
+
+    let bad_oversize = PcapPkthdr {
+        ts: libc_timeval(10, 250),
+        caplen: 65_536,
+        len: 65_536,
+    };
+    assert_eq!(
+        unsafe { extract_pcap_packet(&bad_oversize, payload.as_ptr()) },
+        None
+    );
+
+    let bad_neg_sec = PcapPkthdr {
+        ts: libc_timeval(-1, 0),
+        caplen: payload.len() as u32,
+        len: payload.len() as u32,
+    };
+    assert_eq!(
+        unsafe { extract_pcap_packet(&bad_neg_sec, payload.as_ptr()) },
+        None
+    );
+
+    let bad_usec = PcapPkthdr {
+        ts: libc_timeval(1, 1_000_000),
+        caplen: payload.len() as u32,
+        len: payload.len() as u32,
+    };
+    assert_eq!(
+        unsafe { extract_pcap_packet(&bad_usec, payload.as_ptr()) },
+        None
+    );
+}
+
+fn libc_timeval(sec: i64, usec: i64) -> PcapTimeval {
+    PcapTimeval {
+        tv_sec: sec as _,
+        tv_usec: usec as _,
+    }
 }

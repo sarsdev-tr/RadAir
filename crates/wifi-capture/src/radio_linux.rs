@@ -254,7 +254,7 @@ pub fn enumerate_adapters() -> Vec<WirelessAdapter> {
     if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
         for entry in entries.flatten() {
             let iface = entry.file_name().to_string_lossy().into_owned();
-            if !entry.path().join("wireless").exists() {
+            if !entry.path().join("phy80211").exists() && !entry.path().join("wireless").exists() {
                 continue;
             }
 
@@ -512,7 +512,7 @@ fn find_bound_iface_for_usb(vid: &str, pid: &str, target_port: Option<&str>) -> 
     let entries = std::fs::read_dir("/sys/class/net").ok()?;
     for entry in entries.flatten() {
         let iface = entry.file_name().to_string_lossy().into_owned();
-        if !entry.path().join("wireless").exists() {
+        if !entry.path().join("phy80211").exists() && !entry.path().join("wireless").exists() {
             continue;
         }
         if let Some(usb_root) = find_usb_device_root(&entry.path().join("device")) {
@@ -752,10 +752,6 @@ pub fn filter_hopper_channels(plan_channels: &[u32], supported: &[u32]) -> Vec<u
         .copied()
         .filter(|ch| supported.contains(ch))
         .collect()
-}
-
-pub fn set_channel(iface: &str, channel: u32) -> Result<(), ActionableCaptureError> {
-    set_channel_with_width(iface, channel, None)
 }
 
 /// Tunes a Linux monitor-mode interface to `channel` (or MHz >= 5955 for 6 GHz) with an

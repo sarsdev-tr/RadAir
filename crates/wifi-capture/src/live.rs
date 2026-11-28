@@ -156,8 +156,30 @@ impl LiveChannelPlan {
             "6g" | "6ghz" | "hopper:6" => return Ok(LiveChannelPlan::Hopper6Ghz),
             _ => {}
         }
-        if lower.starts_with("fixed:") {
-            return Ok(Self::from_cli_arg(trimmed));
+        let fixed_pair = lower.strip_prefix("fixed:");
+        if let Some(rest) = fixed_pair {
+            let (ch_s, bw_opt) = match rest.split_once(':') {
+                Some((c, b)) => (c, Some(b)),
+                None => (rest, None),
+            };
+            let ch = ch_s
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| format!("Invalid channel number in '{raw}'."))?;
+            if ch == 0 {
+                return Err(format!("Channel must be > 0 in '{raw}'."));
+            }
+            if let Some(bw_s) = bw_opt {
+                let bw = ChannelWidth::from_token(bw_s)
+                    .or_else(|| (bw_s.trim() == "40").then_some(ChannelWidth::Ht40Plus))
+                    .ok_or_else(|| {
+                        format!(
+                            "Unsupported width '{bw_s}' in '{raw}'. Expected 20, 40+, 40-, 80, or 160."
+                        )
+                    })?;
+                return Ok(LiveChannelPlan::FixedWithWidth(ch, bw));
+            }
+            return Ok(LiveChannelPlan::Fixed(ch));
         }
         let ch_spec = lower.strip_prefix("ch").unwrap_or(&lower);
         if let Some((ch_s, bw_s)) = ch_spec.split_once('/') {
@@ -1300,7 +1322,7 @@ pub fn run_live_capture_loop_direct(
     let capture_started = Instant::now();
     let mut hopper_guard = HopperGuard {
         stop_flag: Arc::clone(stop_flag),
-        handle: channel_plan.is_hopper().then(|| {
+        handle: (channel_plan.is_hopper() && effective_hop_channels.len() > 1).then(|| {
             spawn_channel_hopper(
                 adapter_guid,
                 effective_hop_channels,
@@ -1700,20 +1722,62 @@ fn wait_or_kill_elevated_child(
 
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn sudo_list_grants_nopass_for_exe(list_stdout: &str, exe: &std::path::Path) -> bool {
+    const SUDO_TAGS: &[&str] = &[
+        "NOPASSWD:",
+        "PASSWD:",
+        "SETENV:",
+        "NOSETENV:",
+        "EXEC:",
+        "NOEXEC:",
+        "LOG_INPUT:",
+        "NOLOG_INPUT:",
+        "LOG_OUTPUT:",
+        "NOLOG_OUTPUT:",
+        "MAIL:",
+        "NOMAIL:",
+        "FOLLOW:",
+        "NOFOLLOW:",
+    ];
     let exe_str = exe.to_string_lossy();
     for raw_line in list_stdout.lines() {
         let trimmed = raw_line.trim();
         let runas_ok = trimmed.starts_with("(ALL") || trimmed.starts_with("(root");
-        let Some((_, after_nopass)) = trimmed.split_once("NOPASSWD:") else {
+        let Some((_, after_runas)) = trimmed.split_once(')') else {
             continue;
         };
         if !runas_ok {
             continue;
         }
-        for spec in after_nopass.split(',') {
-            let cmd_tok = spec.split_whitespace().next().unwrap_or("");
-            if cmd_tok == "ALL" || cmd_tok == exe_str.as_ref() {
+        let mut nopass_active = false;
+        for mut spec in after_runas.split(',') {
+            spec = spec.trim();
+            loop {
+                let Some(tag) = SUDO_TAGS.iter().copied().find(|t| spec.starts_with(t)) else {
+                    break;
+                };
+                if tag == "NOPASSWD:" {
+                    nopass_active = true;
+                } else if tag == "PASSWD:" {
+                    nopass_active = false;
+                }
+                spec = spec[tag.len()..].trim_start();
+            }
+            if !nopass_active || spec.starts_with('!') {
+                continue;
+            }
+            let mut toks = spec.split_whitespace();
+            let cmd_tok = toks.next().unwrap_or("");
+            if cmd_tok == "ALL" {
                 return true;
+            }
+            if cmd_tok == exe_str.as_ref() {
+                let trailing: Vec<&str> = toks.collect();
+                if trailing.is_empty()
+                    || trailing == ["*"]
+                    || trailing.first().copied() == Some("--capture-worker")
+                {
+                    return true;
+                }
             }
         }
     }
