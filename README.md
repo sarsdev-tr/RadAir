@@ -63,7 +63,7 @@ cargo build --release -p radair
 ./target/release/radair diff before.pcapng after.pcapng --format md
 ```
 
-You can also open `RadAir.exe`, `RadAir.app`, or `radair` directly and drop any Radiotap (`DLT_IEEE802_11_RADIO = 127`) `.pcap` or `.pcapng` file onto the window, press `Ctrl+O`, or open `assets/sample_capture.pcapng`.
+You can also open `RadAir.exe`, `RadAir.app`, or `radair` directly and drop any Radiotap (`DLT 127`), raw 802.11 (`DLT 105`), or PPI (`DLT 192`) `.pcap` or `.pcapng` file onto the window, press `Ctrl+O`, or open `assets/sample_capture.pcapng`.
 
 Tagged releases include `SHA256SUMS.txt` and GitHub SLSA build provenance attestations (`gh attestation verify`). See [Release Signing & Verification](docs/RELEASE_SIGNING.md) for verification commands. When Authenticode or Apple Developer ID secrets are not set in GitHub Actions, Windows triggers a SmartScreen prompt on first launch (choose More info, then Run anyway), and macOS builds use ad-hoc signing (`xattr -cr /Applications/RadAir.app` clears Gatekeeper quarantine).
 
@@ -89,8 +89,8 @@ RadAir is split into four Rust crates with no external cryptography crates:
 
 | Crate | Responsibility |
 | :--- | :--- |
-| [`crates/wifi-oui`](crates/wifi-oui) | Embedded IEEE MA-L OUI database (`assets/oui_compact.bin`, 32,500+ OUIs with TSV runtime overrides) and `0xDD` Vendor-IE signature definitions (`assets/vendor_ies.toml`). |
-| [`crates/wifi-core`](crates/wifi-core) | Radiotap and 802.11 frame parser (`11k/11v/11r/11w` actions, TSF, 6 GHz Multiple BSSID `0x47`, hidden SSID de-cloaking), microsecond PHY airtime math (`11b/a/g/n/ac/ax/be`), pure-Rust CCMP-128/GCMP-128/GCMP-256 and SHA-1/SHA-256 KDF decryption, 1-second time buckets, 10-nibble Physical AP grouping, station forensics, What-If simulator, 16 RF/WIDS rules, Filter DSL v2, trace diffing, and synthetic `.pcapng` generation. |
+| [`crates/wifi-oui`](crates/wifi-oui) | Embedded IEEE MA-L, MA-M, and MA-S OUI database (`assets/oui_compact.bin`, 32,500+ OUIs with TSV runtime overrides) and `0xDD` Vendor-IE signature definitions (`assets/vendor_ies.toml`). |
+| [`crates/wifi-core`](crates/wifi-core) | Radiotap and 802.11 frame parser (`11k/11v/11r/11w` actions, TSF, 6 GHz Multiple BSSID `0x47`, hidden SSID de-cloaking, Wi-Fi 7 MLO/EHT), microsecond PHY airtime math (`11b/a/g/n/ac/ax/be` up to `40 MHz` VHT and `16` EHT streams), pure-Rust CCMP-128/CCMP-256/GCMP-128/GCMP-256 (with 802.11w MFP) and SHA-1/SHA-256 KDF decryption, 1-second time buckets, 10-nibble Physical AP grouping, station forensics, What-If simulator, 16 RF/WIDS rules, Filter DSL v2, trace diffing, and synthetic `.pcapng` generation. |
 | [`crates/wifi-capture`](crates/wifi-capture) | Streaming `.pcap`/`.pcapng` reader and exporter, `>250k` packet disk spill (`PcapNgSpillWriter`), rotating ring-buffer writer (`PcapNgRingWriter`), Linux `iw`/`libpcap`/`pkexec` capture manager, Windows `wlanapi.dll`/`wpcap.dll` bridge, macOS `networksetup`/BPF backend, and remote sensor streaming (`ssh://`, `tcp://`, `fifo://`). |
 | [`crates/radair`](crates/radair) | `eframe`/`egui` desktop UI (five views, timeline scrubber, right context inspector, `config.toml` persistence, WPA keyring modal, remote sensor modal, report exports) and the headless CLI commands (`analyze`, `diff`, `frames`, `qbss`, `timeline`, `unexplained`, `whatif`, `validate`, `vendor-ie`, `capture`, `capture-multi`, `merge`, `bench-gen`, `sensor`, `trend`). |
 
@@ -99,10 +99,10 @@ RadAir is split into four Rust crates with no external cryptography crates:
 1. `[1] Airtime Treemap`: Microsecond-weighted squarified treemap with drill-down (`All Channels -> Channel -> Physical AP -> BSSID -> Station`), health/band/frame-type color modes, a dwell-normalized What-If simulator with bootstrap 95% confidence intervals, and confidence indicators based on dwell coverage, sequence-gap loss, and rate-missing frames.
 2. `[2] BSSIDs & Channels`: Sortable table grouped by 10-nibble Physical AP MAC prefix, with per-channel airtime share, retry rates, probe SSID histories, `11k/11v/11r` roaming logs, and band-scoped LAA IE fingerprinting.
 3. `[3] 0xDD Vendor-IE`: Matrix of `0xDD` and proprietary tags (`0x80..0xFF`) showing per-byte mutation masks (`MUTATING`, `STATIC`, zero padding), Shannon entropy (`0.0-8.0` bits/byte), ASCII extraction, and TLV decoding.
-4. `[4] Raw Frames`: Virtualized frame list with a colorized Radiotap, 802.11 MAC header, payload, and FCS hex dissector plus inline decrypted WPA2/WPA3 payload previews.
+4. `[4] Raw Frames`: Three-pane workflow pairing a virtualized frame table with an interactive protocol tree, synchronized Radiotap, 802.11 MAC header, payload, and FCS hex dissector, and inline decrypted WPA2/WPA3 payload previews.
 5. `[5] RF Spectrum`: 2.4, 5, and 6 GHz channel-overlap graph (20-320 MHz), Co-Channel (CCI) and Adjacent-Channel (ACI) interference matrix, Unexplained Occupancy (`QBSS Load` minus computed PHY airtime), and per-second RSSI trend sparklines.
 
-RadAir also runs 16 deterministic WIDS and RF health checks (deauth/beacon/auth floods, evil twins, TSF clock skew, sticky clients, missing PMF, and `config.toml` SSID allowlists) and supports pure-Rust CCMP-128, GCMP-128, and GCMP-256 decryption using `PSK`, `PMK`, or direct `TK` keys.
+RadAir also runs 16 deterministic WIDS and RF health checks (deauth, management advertisement, and auth floods, evil twins, TSF clock skew, sticky clients, missing PMF, and `config.toml` SSID allowlists) and supports pure-Rust CCMP-128, CCMP-256, GCMP-128, and GCMP-256 decryption (data frames and 802.11w protected management frames) using `PSK`, `PMK`, or direct `TK` keys.
 
 ## Non-goals
 

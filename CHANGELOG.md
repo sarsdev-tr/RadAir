@@ -4,6 +4,34 @@ All notable changes to RadAir are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Semantic Versioning](https://semver.org/spec/v2.0.0.html), and the RadAir release notes guide (`docs/RELEASE_NOTES_STYLE.md`).
 
+## [0.4.1] - 2026-11-29
+
+### Highlights
+- Fixed frame decryption caching, remote SSH and TCP sensor teardown, filter debounce behavior, and `Esc` focus handling in the desktop interface so closing dialogs or editing search queries preserves active selections and tracks live traffic smoothly.
+- Fixed `frames` CLI `sec:weak` filtering, strict invalid-token error reporting, FIFO pipe streaming provenance, and `radair sensor` live interval start timestamps for unattended CLI automation.
+- Resolved `1024x640` panel height collisions in the three-pane packet dissector and spectrum view, separated alert chips by frequency band, binned sparkline airtime bars across long captures, and cached UI network and Vendor-IE rows between snapshot updates.
+- Fixed `radair-sensor.service` execution path and `/etc/default/radair-sensor` environment variable overrides, and moved the Debian package desktop icon to the matching `512x512` hicolor directory.
+
+### Changed
+- Bumped workspace crates (`wifi-oui`, `wifi-core`, `wifi-capture`, `radair`) to `0.4.1` and refreshed golden CLI baselines (`crates/radair/tests/golden/`).
+- Removed verified unreferenced helpers (`MeasurementQualitySummary::build`, `PacketTimeBucket::alert_severity`, `Wpa2Decryptor::active_igtk_count`, `SessionPtKeys::key_version`, `stream_live_pcap_reader`, `radio_linux::set_channel`, `CaptureMode::label`) and shared stdout pipe writing (`sensor::write_stdout_graceful`) plus industrial button styling (`widgets::styled_industrial_button`).
+- Added `NetworkRowsCache`, `VendorIeKeysCache`, and lazy `BssidEvalCtx` lookup caching (`crates/radair/src/state/mod.rs`, `state/filtering.rs`) alongside indexed dwell occupancy lookup (`crates/wifi-core/src/unexplained.rs`) to cut per-frame UI and analysis overhead.
+- Added independent NIST SP 800-38D AES-GCM, IEEE 802.11i PRF-384, OpenSSL AES-CCM, QoS/`+HTC` header span, remote query sanitization, and focus-aware `Esc` regression tests.
+- Updated `README.md`, `SECURITY.md`, and `docs/TEST_REPORT.md` to reflect current supported releases and `197` passing tests.
+
+### Fixed
+- Added `40 MHz` VHT rate entries and removed the `8`-stream cap on `16`-stream EHT airtime lookups in `crates/wifi-core/src/mcs_table.rs`, ignored `SecurityLevel::Unknown` in WIDS security mismatch detection, kept channel `0` APs in `NodeTree`, and preserved confirmed security status on truncated IEs.
+- Fixed `anonymize_macs_in_text` octet boundaries so 8-octet EUI-64 strings remain intact, anonymized `filter_dsl` provenance and report exports under `--anonymize-macs`, and stripped query parameters from single-stream remote capture labels.
+- Restricted passive EAPOL decryption checks in `wifi-core::crypto_wpa` to unicast data MPDUs (`<= 1024` bytes) and avoided redundant multicast key brute-force retries.
+- Added a stdin-EOF watchdog and down-before-managed teardown to SSH remote sessions (`remote.rs`), initialized `Notice` timers on capture startup, checked `phy80211 || wireless` in `radio_linux.rs`, tightened `sudoers` `NOPASSWD`/`PASSWD` negation rules, preserved ring pruning state across restarts, and validated `fixed:` channel arguments.
+- Fixed `radair frames` `sec:weak` filter evaluation, enforced strict filter validation in `load_state_sync` and `execute_frames_to_writer`, guarded metadata pre-reads on regular files, and subtracted `recorded_s` for live sensor window start timestamps.
+- Fixed `show_remote_modal` reopening after submit, added `pending_refresh` flushing without bypassing filter debounces in `worker.rs`, switched `PacketDecryptCache` to `abs_pkt_idx`, tracked prior-frame text focus before `Esc` clearing, separated alert pills by band, binned RSSI sparklines across pixels, and fixed `1024x640` panel heights and QoS/`+HTC` header span offsets in `packets_view.rs` and `spectrum_view.rs`.
+- Updated `packaging/radair-sensor.service` (`ExecStart=/usr/bin/radair-sensor` with `${RADAIR_SENSOR_*}` defaults) and `.github/workflows/release.yml` (`hicolor/512x512/apps`).
+
+### Hardware scope
+- Verified across `197` workspace and golden CLI tests (`0` failed, `0` ignored) and `383` audited dependency packages (`LICENSE AUDIT PASSED`).
+- Physical `6 GHz` live capture (`MT7921AU`) and on-device Raspberry Pi ARM64 field testing remain pending physical hardware availability.
+
 ## [0.4.0] - 2026-11-28
 
 ### Highlights
@@ -199,6 +227,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Se
 - Verified `127 / 127` workspace and golden tests, `383`-package `LICENSE AUDIT PASSED`, Linux `MT7612U` live monitor (`2.4 GHz` / `5 GHz` +DFS), `Kismet 2026.10.R1` process-tree benchmark, `86,591`-frame anonymized residential field traces with `tshark 4.2.2` calibration, macOS Apple M2 `11/11 PASS`, and Windows 11 `9/9 PASS` + passive fallback (`4,420` frames).
 - Physical `6 GHz` / `802.11ax` live capture (`MT7921AU`), multi-NIC concurrent arrays (`capture-multi`), physical OpenWrt `iw survey` correlation, and Raspberry Pi field deployment remain pending physical hardware availability.
 
+[0.4.1]: https://github.com/sarsdev-tr/RadAir/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/sarsdev-tr/RadAir/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/sarsdev-tr/RadAir/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/sarsdev-tr/RadAir/compare/v0.2.1...v0.2.2
