@@ -1,124 +1,138 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! 24px Status Footer showing packet totals, Bad FCS count (Partial state), active slice and export trigger.
+//! 26px Status Footer showing trace source, frame counters, confidence, warnings, and active filter.
 
-use egui::{RichText, Ui};
-use wifi_core::confidence_for_trace;
+use egui::RichText;
+use wifi_core::{RfPolicyProfile, confidence_for_trace};
 
 use crate::state::RadAirState;
 use crate::theme::ThemeTokens;
-use crate::ui::widgets::{confidence_badge, industrial_button};
+use crate::ui::widgets::{confidence_color, status_dot_label, truncate_label};
 
-pub fn show(ui: &mut Ui, state: &mut RadAirState) {
+pub fn show(ui: &mut egui::Ui, state: &mut RadAirState) {
     ui.horizontal_centered(|ui| {
-        ui.label(
-            RichText::new(&state.source_label)
-                .monospace()
-                .size(11.5)
-                .color(ThemeTokens::TEXT_PRIMARY),
-        );
-        ui.separator();
+        ui.spacing_mut().item_spacing.x = 6.0;
 
-        ui.label(
-            RichText::new(format!("Frames: {}", state.snapshot.tree.total_packets))
-                .monospace()
-                .size(11.5)
-                .color(ThemeTokens::TEXT_SECONDARY),
-        );
-
-        if state.snapshot.tree.total_packets > 0 {
-            ui.separator();
-            let conf = confidence_for_trace(&state.snapshot.quality);
-            confidence_badge(ui, &conf);
-        }
-
-        if state.analyzer.store.filtered_bad_fcs_packets > 0 {
-            ui.separator();
-            ui.label(
-                RichText::new(format!(
-                    "Filtered Bad FCS: {}",
-                    state.analyzer.store.filtered_bad_fcs_packets
-                ))
-                .monospace()
-                .size(11.5)
-                .color(ThemeTokens::STATUS_WARNING),
-            );
-        }
-
-        if state.analyzer.parse_errors > 0 {
-            ui.separator();
-            ui.label(
-                RichText::new(format!("Parse Errors: {}", state.analyzer.parse_errors))
-                    .monospace()
-                    .size(11.5)
-                    .color(ThemeTokens::STATUS_WARNING),
-            );
-        }
-
-        if state.dropped_raw_packets > 0 {
-            ui.separator();
-            let cap_label = format!(
-                "Buffer Cap: {} oldest evicted (>250k; enable Ring Rec to save full trace)",
-                state.dropped_raw_packets
-            );
-            ui.label(
-                RichText::new(cap_label)
-                    .monospace()
-                    .size(11.0)
-                    .color(ThemeTokens::STATUS_WARNING),
-            );
-        }
-
-        if state.ring_writer.is_some() || state.ring_recorded_packets > 0 {
-            ui.separator();
-            let file_count = state
-                .ring_writer
-                .as_ref()
-                .map_or(0, |r| r.retained_files().len());
-            ui.label(
-                RichText::new(format!(
-                    "Ring: {} pkts ({file_count} files)",
-                    state.ring_recorded_packets
-                ))
-                .monospace()
-                .size(11.0)
-                .color(ThemeTokens::ACCENT_PRIMARY),
-            )
-            .on_hover_text(format!(
-                "Rotating .pcapng ring directory: {}",
-                state.ring_record_dir.display()
-            ));
-        }
-
-        if let Some(ref notice) = state.status_notice {
-            ui.separator();
-            ui.label(
-                RichText::new(notice)
-                    .size(11.5)
-                    .color(ThemeTokens::STATUS_HEALTHY),
-            );
-        }
-
+        // Right-aligned status items first so left summary truncates without colliding.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if !state.raw_packets.is_empty()
-                && industrial_button(ui, "Export (.pcapng)", false).clicked()
-            {
-                state.export_filtered_pcapng();
+            if state.analyzer.policy.profile != RfPolicyProfile::Default {
+                ui.label(
+                    RichText::new(format!("Policy: {}", state.analyzer.policy.profile.label()))
+                        .monospace()
+                        .size(11.0)
+                        .color(ThemeTokens::TEXT_SECONDARY),
+                );
             }
-            if state.snapshot.tree.total_packets > 0
-                && industrial_button(ui, "Report (.html/.md/.json/.csv)", false)
-                    .on_hover_text("Export RF Health Audit Report as HTML, Markdown, JSON, or CSV")
-                    .clicked()
-            {
-                state.export_audit_report();
+            if state.is_live_capturing {
+                status_dot_label(ui, "Live capture", ThemeTokens::STATUS_HEALTHY);
             }
             if !state.filter_text.is_empty() {
+                let short = truncate_label(&state.filter_text, 28);
                 ui.label(
-                    RichText::new(format!("Filter: '{}'", state.filter_text))
+                    RichText::new(format!("Filter: {short}"))
                         .monospace()
                         .size(11.0)
                         .color(ThemeTokens::ACCENT_PRIMARY),
-                );
+                )
+                .on_hover_text(format!("Active filter: {}", state.filter_text));
             }
+
+            // Left telemetry fills remaining width cleanly with truncation guards.
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_clip_rect(ui.max_rect());
+                let src = truncate_label(&state.source_label, 36);
+                ui.label(
+                    RichText::new(src)
+                        .monospace()
+                        .size(11.0)
+                        .color(ThemeTokens::TEXT_PRIMARY),
+                )
+                .on_hover_text(&state.source_label);
+
+                ui.separator();
+                ui.label(
+                    RichText::new(format!("{} frames", state.snapshot.tree.total_packets))
+                        .monospace()
+                        .size(11.0)
+                        .color(ThemeTokens::TEXT_SECONDARY),
+                );
+
+                if state.snapshot.tree.total_packets > 0 {
+                    ui.separator();
+                    let conf = confidence_for_trace(&state.snapshot.quality);
+                    let col = confidence_color(conf.level);
+                    status_dot_label(ui, conf.level.tag(), col).on_hover_text(&conf.detail_tooltip);
+                }
+
+                if state.analyzer.store.filtered_bad_fcs_packets > 0 {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!(
+                            "{} bad FCS filtered",
+                            state.analyzer.store.filtered_bad_fcs_packets
+                        ))
+                        .monospace()
+                        .size(11.0)
+                        .color(ThemeTokens::STATUS_WARNING),
+                    );
+                }
+
+                if state.analyzer.parse_errors > 0 {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("{} parse err", state.analyzer.parse_errors))
+                            .monospace()
+                            .size(11.0)
+                            .color(ThemeTokens::STATUS_WARNING),
+                    );
+                }
+
+                if state.dropped_raw_packets > 0 {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("Buffer cap: -{} oldest", state.dropped_raw_packets))
+                            .monospace()
+                            .size(11.0)
+                            .color(ThemeTokens::STATUS_WARNING),
+                    )
+                    .on_hover_text(format!(
+                        "{} oldest raw packets evicted (>250k cap); enable Ring Recording in Capture menu to retain full traces.",
+                        state.dropped_raw_packets
+                    ));
+                }
+
+                if state.ring_writer.is_some() || state.ring_recorded_packets > 0 {
+                    ui.separator();
+                    let file_count = state
+                        .ring_writer
+                        .as_ref()
+                        .map_or(0, |r| r.retained_files().len());
+                    ui.label(
+                        RichText::new(format!(
+                            "Ring: {} pkts ({file_count} files)",
+                            state.ring_recorded_packets
+                        ))
+                        .monospace()
+                        .size(11.0)
+                        .color(ThemeTokens::ACCENT_PRIMARY),
+                    )
+                    .on_hover_text(format!(
+                        "Rotating .pcapng ring directory: {}",
+                        state.ring_record_dir.display()
+                    ));
+                }
+
+                if let Some(ref notice) = state.status_notice {
+                    ui.separator();
+                    let max_chars = ((ui.available_width() / 7.0).floor() as usize).max(16);
+                    let short = truncate_label(notice, max_chars);
+                    ui.label(
+                        RichText::new(short)
+                            .size(11.0)
+                            .color(ThemeTokens::STATUS_HEALTHY),
+                    )
+                    .on_hover_text(notice);
+                }
+            });
         });
     });
 }

@@ -24,6 +24,20 @@ pub fn primary_button(ui: &mut Ui, label: &str, height: f32) -> egui::Response {
 
 /// Secondary crisp-bordered industrial button (`1px` constant border across all states).
 pub fn industrial_button(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
+    industrial_button_sized(ui, label, active, 26.0)
+}
+
+/// Compact secondary button (`22px` height) for dense toolbars and inline action strips.
+pub fn compact_button(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
+    industrial_button_sized(ui, label, active, 22.0)
+}
+
+fn industrial_button_sized(
+    ui: &mut Ui,
+    label: &str,
+    active: bool,
+    min_height: f32,
+) -> egui::Response {
     let (fill, border, text_col) = if active {
         (
             ThemeTokens::ACCENT_PRIMARY.gamma_multiply(0.18),
@@ -41,8 +55,36 @@ pub fn industrial_button(ui: &mut Ui, label: &str, active: bool) -> egui::Respon
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, border))
         .corner_radius(CornerRadius::same(2))
-        .min_size(egui::vec2(0.0, 28.0));
+        .min_size(egui::vec2(0.0, min_height));
     ui.add(btn)
+}
+
+/// Top command-bar menu trigger styled to match [`industrial_button`].
+pub fn menu_trigger_button(
+    ui: &mut Ui,
+    label: &str,
+    active: bool,
+    add_contents: impl FnOnce(&mut Ui),
+) -> egui::Response {
+    let (fill, border, text_col) = if active {
+        (
+            ThemeTokens::ACCENT_PRIMARY.gamma_multiply(0.18),
+            ThemeTokens::ACCENT_PRIMARY,
+            ThemeTokens::TEXT_PRIMARY,
+        )
+    } else {
+        (
+            ThemeTokens::BG_ELEVATED,
+            ThemeTokens::BORDER_STRONG,
+            ThemeTokens::TEXT_PRIMARY,
+        )
+    };
+    let btn = Button::new(RichText::new(label).color(text_col))
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(2))
+        .min_size(egui::vec2(0.0, 26.0));
+    egui::menu::menu_custom_button(ui, btn, add_contents).response
 }
 
 /// Danger/Stop industrial toggle button.
@@ -55,11 +97,11 @@ pub fn stop_button(ui: &mut Ui, label: &str) -> egui::Response {
     .fill(ThemeTokens::STATUS_CRITICAL.gamma_multiply(0.25))
     .stroke(Stroke::new(1.0_f32, ThemeTokens::STATUS_CRITICAL))
     .corner_radius(CornerRadius::same(2))
-    .min_size(egui::vec2(0.0, 28.0));
+    .min_size(egui::vec2(0.0, 26.0));
     ui.add(btn)
 }
 
-/// Primary top-level view tab with bottom Signal Cyan active bar.
+/// Primary top-level view tab with crisp active border highlight.
 pub fn mode_tab(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
     let (fill, text_col, border) = if selected {
         (
@@ -78,8 +120,24 @@ pub fn mode_tab(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, border))
         .corner_radius(CornerRadius::same(2))
-        .min_size(egui::vec2(0.0, 28.0));
+        .min_size(egui::vec2(0.0, 26.0));
     ui.add(btn)
+}
+
+/// Renders a subtle semantic dot indicator plus text without an enclosing border box.
+pub fn status_dot_label(ui: &mut Ui, text: &str, color: Color32) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 14.0), egui::Sense::hover());
+        ui.painter().circle_filled(rect.center(), 3.0, color);
+        ui.label(
+            RichText::new(text)
+                .monospace()
+                .size(11.0)
+                .color(ThemeTokens::TEXT_SECONDARY),
+        )
+    })
+    .inner
 }
 
 /// Non-color-only semantic badge (`[CRIT]`, `[WARN]`, `[OK]`).
@@ -159,7 +217,7 @@ pub fn loading_progress_panel(ui: &mut Ui, prog: &CaptureProgress, label: &str) 
             .show(ui, |ui| {
                 ui.set_max_width(480.0);
                 ui.label(
-                    RichText::new(format!("LOADING — {label}"))
+                    RichText::new(format!("Loading {label}"))
                         .strong()
                         .size(14.0)
                         .color(ThemeTokens::TEXT_PRIMARY),
@@ -205,32 +263,13 @@ pub fn actionable_error_banner(ui: &mut Ui, err: &ActionableCaptureError) -> Err
         .corner_radius(CornerRadius::ZERO)
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                status_badge(ui, "ERROR", ThemeTokens::STATUS_CRITICAL);
+            ui.horizontal_wrapped(|ui| {
+                status_badge(ui, "Error", ThemeTokens::STATUS_CRITICAL);
                 ui.label(
                     RichText::new(&err.what_happened)
                         .strong()
                         .color(ThemeTokens::TEXT_PRIMARY),
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if industrial_button(ui, "Dismiss", false).clicked() {
-                        action = ErrorBannerAction::Dismiss;
-                    }
-                    #[cfg(windows)]
-                    if err.requires_elevation
-                        && primary_button(ui, "Relaunch as Admin (UAC)", 28.0).clicked()
-                    {
-                        action = ErrorBannerAction::RelaunchAdmin;
-                    }
-                    if err.can_fallback_to_offline {
-                        if industrial_button(ui, "Load Sample Trace", false).clicked() {
-                            action = ErrorBannerAction::LoadSample;
-                        }
-                        if primary_button(ui, "Open .pcapng File", 28.0).clicked() {
-                            action = ErrorBannerAction::OpenOfflineFile;
-                        }
-                    }
-                });
             });
             ui.add_space(4.0);
             ui.label(
@@ -243,6 +282,26 @@ pub fn actionable_error_banner(ui: &mut Ui, err: &ActionableCaptureError) -> Err
                     .size(12.0)
                     .color(ThemeTokens::TEXT_PRIMARY),
             );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if err.can_fallback_to_offline {
+                    if primary_button(ui, "Open .pcapng File", 26.0).clicked() {
+                        action = ErrorBannerAction::OpenOfflineFile;
+                    }
+                    if industrial_button(ui, "Load Sample Trace", false).clicked() {
+                        action = ErrorBannerAction::LoadSample;
+                    }
+                }
+                #[cfg(windows)]
+                if err.requires_elevation
+                    && primary_button(ui, "Relaunch as Admin (UAC)", 26.0).clicked()
+                {
+                    action = ErrorBannerAction::RelaunchAdmin;
+                }
+                if industrial_button(ui, "Dismiss", false).clicked() {
+                    action = ErrorBannerAction::Dismiss;
+                }
+            });
         });
     action
 }
