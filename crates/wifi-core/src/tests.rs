@@ -595,6 +595,12 @@ fn verifies_mcs32_eht_rates_22bit_tail_tlv_radiotap_and_control_frame_catalog_is
     assert_eq!(mcs_table::eht_kbps(20, 13, 1, 800), (143_400 * 6) / 5);
     assert_eq!(mcs_table::eht_kbps(80, 14, 1, 800), 9_000);
     assert_eq!(mcs_table::eht_kbps(80, 15, 1, 800), 18_000);
+    assert_eq!(mcs_table::vht_kbps(40, 8, 1, false), 162_000);
+    assert_eq!(mcs_table::vht_kbps(40, 9, 1, true), 200_000);
+    assert_eq!(
+        mcs_table::eht_kbps(320, 13, 16, 800),
+        mcs_table::eht_kbps(320, 13, 8, 800) * 2
+    );
 
     // 2. SERVICE+tail (22 bits), 3SS HT-LTF count (4), and is_cck_channel OFDM rate guard
     let rt_3ss_ht = RadiotapInfo {
