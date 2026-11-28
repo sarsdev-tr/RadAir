@@ -1,6 +1,6 @@
 # RadAir Performance Benchmark & Competitor Comparison
 
-Measured across **Linux (`x86_64`)**, **Windows 11 (`AMD64`)**, and **macOS (`arm64` Apple Silicon)** using [`scripts/bench_competitors.py`](../scripts/bench_competitors.py), [`scripts/bench_kismet.py`](../scripts/bench_kismet.py), [`scripts/bench_1m.sh`](../scripts/bench_1m.sh), and native platform benchmark runs.
+Measured across **Linux (`x86_64`)**, **Windows 11 (`AMD64`)**, and **macOS (`arm64` Apple Silicon)** using [`scripts/bench_competitors.py`](../scripts/bench_competitors.py) and native platform benchmark runs.
 
 ## Test Environments & Binary Footprint (Measured 2026-11-24 / 2026-11-25)
 
@@ -71,15 +71,9 @@ Measured via `scripts/bench_competitors.py --mode live --iface wlx90de80b6a540 -
 | **5 GHz CH 36** | `tcpdump` (monitor iface) | 15.02 | 9.1 | 0.00 | 3,458 | 507.2 | Raw dump baseline (no RF/WIDS analytics) |
 | **5 GHz CH 36** | `airodump-ng` | 16.17 | 8.2 | 15.28 | 2,272 | 117.1 | Busy terminal redraw loop (~102x more CPU than `radair`) |
 
-To benchmark **RadAir vs Kismet** directly on Linux:
-
-```bash
-sudo python3 scripts/bench_kismet.py --iface wlx90de80b6a540 --channel 6 --duration 20 --include-others
-```
-
 ### 3B. Live Process-Tree Benchmark: RadAir vs Kismet `2026.10.R1` (`wlx90de80b6a540`, `20 s` per tool)
 
-Measured via `scripts/bench_kismet.py` sampling the full descendant process tree (`/proc` every `0.25 s`: `Private_Dirty`, `Pss`, `VmRSS`, process count, cumulative CPU seconds) and reading packet/device counts from Kismet's SQLite `.kismet` database. Installed disk footprint: `radair-sensor` **`3.09 MiB`** vs `kismet*` packages **`43.60 MiB`** (`44,651 KB`).
+Measured by sampling the full descendant process tree (`/proc` every `0.25 s`: `Private_Dirty`, `Pss`, `VmRSS`, process count, cumulative CPU seconds) and reading packet/device counts from Kismet's SQLite `.kismet` database. Installed disk footprint: `radair-sensor` **`3.09 MiB`** vs `kismet*` packages **`43.60 MiB`** (`44,651 KB`).
 
 | Scenario | Tool | Wall (s) | Tree Peak RSS (MiB) | Tree Peak PSS (MiB) | Tree Peak Priv (MiB) | Tree CPU (s) | Procs | Frames / Pkts | Output Size |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
