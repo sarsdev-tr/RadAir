@@ -466,6 +466,39 @@ User alice may run the following commands on pop-os:
 
     let negated = "    (root) NOPASSWD: !/usr/local/bin/radair\n";
     assert!(!sudo_list_grants_nopass_for_exe(negated, radair_exe));
+
+    let all_with_trailing_negation = "    (ALL) NOPASSWD: ALL, !/usr/local/bin/radair\n";
+    assert!(!sudo_list_grants_nopass_for_exe(
+        all_with_trailing_negation,
+        radair_exe
+    ));
+
+    let all_then_passwd_override = "\
+    (ALL) NOPASSWD: ALL
+    (ALL) PASSWD: /usr/local/bin/radair
+";
+    assert!(!sudo_list_grants_nopass_for_exe(
+        all_then_passwd_override,
+        radair_exe
+    ));
+
+    let all_then_unrelated_passwd = "\
+    (ALL) NOPASSWD: ALL
+    (ALL) PASSWD: /usr/bin/other
+";
+    assert!(sudo_list_grants_nopass_for_exe(
+        all_then_unrelated_passwd,
+        radair_exe
+    ));
+
+    let passwd_all_then_radair_nopass = "\
+    (ALL) PASSWD: ALL
+    (root) NOPASSWD: /usr/local/bin/radair --capture-worker *
+";
+    assert!(sudo_list_grants_nopass_for_exe(
+        passwd_all_then_radair_nopass,
+        radair_exe
+    ));
 }
 
 #[test]

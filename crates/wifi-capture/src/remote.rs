@@ -648,13 +648,13 @@ pub(crate) fn build_ssh_remote_cmd(
                 }
             };
             format!(
-                "(while kill -0 \"$PID\" 2>/dev/null; do for ch in {list}; do iw dev {iface} set channel \"$ch\" 2>/dev/null || iw dev {iface} set freq \"$ch\" 2>/dev/null || true; sleep 0.25; done; done) & HOP_PID=$!; "
+                "(while kill -0 \"$PID\" 2>/dev/null; do for ch in {list}; do iw dev {iface} set channel \"$ch\" 2>/dev/null || iw dev {iface} set freq \"$ch\" 2>/dev/null || true; sleep 0.25; done; done) 3<&- & HOP_PID=$!; "
             )
         }
         None => String::new(),
     };
     format!(
-        "cleanup() {{ if [ -n \"${{WATCHDOG_PID:-}}\" ]; then kill \"$WATCHDOG_PID\" 2>/dev/null || true; fi; if [ -n \"${{HOP_PID:-}}\" ]; then kill \"$HOP_PID\" 2>/dev/null || true; fi; if [ -n \"${{PID:-}}\" ]; then kill \"$PID\" 2>/dev/null || true; wait \"$PID\" 2>/dev/null || true; fi; ip link set {iface} down 2>/dev/null || true; iw dev {iface} set type managed 2>/dev/null || true; ip link set {iface} up 2>/dev/null || true; }}; trap cleanup EXIT INT TERM HUP; ip link set {iface} down 2>/dev/null || true; iw dev {iface} set type monitor 2>/dev/null || true; ip link set {iface} up 2>/dev/null || true; {tune_cmd}tcpdump -i {iface} -U -s 65535 -y IEEE802_11_RADIO -w - & PID=$!; (cat >/dev/null 2>&1; kill -TERM \"$$\" 2>/dev/null || true) & WATCHDOG_PID=$!; {hop_setup}wait \"$PID\""
+        "cleanup() {{ trap - EXIT INT TERM HUP; if [ -n \"${{WATCHDOG_PID:-}}\" ]; then kill \"$WATCHDOG_PID\" 2>/dev/null || true; fi; if [ -n \"${{HOP_PID:-}}\" ]; then kill \"$HOP_PID\" 2>/dev/null || true; fi; if [ -n \"${{PID:-}}\" ]; then kill \"$PID\" 2>/dev/null || true; wait \"$PID\" 2>/dev/null || true; fi; ip link set {iface} down 2>/dev/null || true; iw dev {iface} set type managed 2>/dev/null || true; ip link set {iface} up 2>/dev/null || true; }}; trap cleanup EXIT INT TERM HUP; exec 3<&0; ip link set {iface} down 2>/dev/null || true; iw dev {iface} set type monitor 2>/dev/null || true; ip link set {iface} up 2>/dev/null || true; {tune_cmd}tcpdump -i {iface} -U -s 65535 -y IEEE802_11_RADIO -w - 3<&- & PID=$!; (cat <&3 >/dev/null 2>&1; kill -TERM \"$$\" 2>/dev/null || true) & WATCHDOG_PID=$!; {hop_setup}wait \"$PID\""
     )
 }
 
@@ -786,7 +786,7 @@ fn run_single_remote_session(
         } => {
             let remote_cmd = build_ssh_remote_cmd(iface, *channel, *width_mhz, *hop_band);
             let mut cmd = Command::new("ssh");
-            cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]);
+            cmd.args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]);
             if let Some(p) = port {
                 cmd.args(["-p", &p.to_string()]);
             }
@@ -831,7 +831,7 @@ fn run_single_remote_session(
                                 .unwrap_or_else(|e| e.into_inner())
                                 .take(),
                         );
-                        let deadline = Instant::now() + Duration::from_millis(250);
+                        let deadline = Instant::now() + Duration::from_millis(1200);
                         let mut exited = false;
                         while Instant::now() < deadline {
                             if let Some(ref mut c) =
@@ -1204,12 +1204,53 @@ mod tests {
             "cleanup must bring interface down before restoring managed mode"
         );
         assert!(cmd_bw.contains("WATCHDOG_PID=$!"));
+        assert!(cmd_bw.contains("exec 3<&0;"));
+        assert!(cmd_bw.contains("(cat <&3 >/dev/null 2>&1;"));
+        assert!(cmd_bw.contains("-w - 3<&- & PID=$!"));
+        assert!(cmd_bw.contains("trap - EXIT INT TERM HUP;"));
         let cmd_6g = build_ssh_remote_cmd("wlan0", Some(6115), Some(80), None);
         assert!(cmd_6g.contains("iw dev wlan0 set freq 6115 80MHz"));
         let cmd_hop = build_ssh_remote_cmd("wlan1", None, None, Some(RemoteHopBand::All));
         assert!(cmd_hop.contains("HOP_PID=$!"));
+        assert!(cmd_hop.contains(") 3<&- & HOP_PID=$!;"));
         assert!(cmd_hop.contains("kill \"$HOP_PID\""));
         assert!(cmd_hop.contains("trap cleanup EXIT INT TERM HUP"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_stdin_eof_watchdog_survives_open_pipe_and_cleans_up_once() {
+        let script = concat!(
+            "cleanup() { trap - EXIT INT TERM HUP; ",
+            "if [ -n \"${WATCHDOG_PID:-}\" ]; then kill \"$WATCHDOG_PID\" 2>/dev/null || true; fi; ",
+            "if [ -n \"${PID:-}\" ]; then kill \"$PID\" 2>/dev/null || true; wait \"$PID\" 2>/dev/null || true; fi; ",
+            "echo CLEANUP_RUN; }; ",
+            "trap cleanup EXIT INT TERM HUP; exec 3<&0; ",
+            "sleep 5 3<&- & PID=$!; ",
+            "(cat <&3 >/dev/null 2>&1; kill -TERM \"$$\" 2>/dev/null || true) & WATCHDOG_PID=$!; ",
+            "wait \"$PID\""
+        );
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sh watchdog test");
+        let stdin = child.stdin.take().expect("piped stdin");
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            child.try_wait().expect("try_wait open").is_none(),
+            "watchdog must keep process alive while stdin pipe stays open"
+        );
+        drop(stdin);
+        let output = child.wait_with_output().expect("wait after stdin EOF");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            stdout.matches("CLEANUP_RUN").count(),
+            1,
+            "cleanup must execute exactly once on EOF teardown, stdout={stdout:?}"
+        );
     }
 
     #[test]

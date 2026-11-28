@@ -1739,6 +1739,7 @@ pub(crate) fn sudo_list_grants_nopass_for_exe(list_stdout: &str, exe: &std::path
         "NOFOLLOW:",
     ];
     let exe_str = exe.to_string_lossy();
+    let mut granted = false;
     for raw_line in list_stdout.lines() {
         let trimmed = raw_line.trim();
         let runas_ok = trimmed.starts_with("(ALL") || trimmed.starts_with("(root");
@@ -1759,26 +1760,26 @@ pub(crate) fn sudo_list_grants_nopass_for_exe(list_stdout: &str, exe: &std::path
                 }
                 spec = spec[tag.len()..].trim_start();
             }
-            if !nopass_active || spec.starts_with('!') {
-                continue;
-            }
-            let mut toks = spec.split_whitespace();
+            let (negated, cmd_spec) = match spec.strip_prefix('!') {
+                Some(rest) => (true, rest.trim_start()),
+                None => (false, spec),
+            };
+            let mut toks = cmd_spec.split_whitespace();
             let cmd_tok = toks.next().unwrap_or("");
-            if cmd_tok == "ALL" {
-                return true;
-            }
-            if cmd_tok == exe_str.as_ref() {
-                let trailing: Vec<&str> = toks.collect();
-                if trailing.is_empty()
-                    || trailing == ["*"]
-                    || trailing.first().copied() == Some("--capture-worker")
-                {
-                    return true;
-                }
+            let matches_exe = cmd_tok == "ALL"
+                || (cmd_tok == exe_str.as_ref() && {
+                    let trailing: Vec<&str> = toks.collect();
+                    trailing.is_empty()
+                        || trailing == ["*"]
+                        || trailing.first().copied() == Some("--capture-worker")
+                });
+            if matches_exe {
+                // sudoers evaluates matching rules in order (last match wins).
+                granted = nopass_active && !negated;
             }
         }
     }
-    false
+    granted
 }
 
 #[cfg(target_os = "linux")]
