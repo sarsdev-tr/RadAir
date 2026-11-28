@@ -5,7 +5,7 @@ use egui::{
     Align2, Color32, CornerRadius, FontId, Margin, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
 };
 use wifi_core::{
-    Band, FrameKind, MacAddr, MeasurementQualitySummary, NodeTree, Observation,
+    Band, FrameKind, MacAddr, MeasurementQualitySummary, NodeTree, Observation, ObservationKind,
     ObservationSeverity, PhysicalApKey, TreemapItem, TreemapRect, confidence_for_channel,
     confidence_for_trace, layout_squarified,
 };
@@ -14,7 +14,7 @@ use crate::state::{RadAirState, SelectedEntity, TreemapColorMode, TreemapDrillLe
 use crate::theme::ThemeTokens;
 use crate::ui::help_text::{MetricHelpKey, help_text};
 use crate::ui::widgets::{
-    confidence_badge, explain_banner, industrial_button, status_badge, truncate_label,
+    confidence_color, explain_banner, industrial_button, status_dot_label, truncate_label,
 };
 
 #[derive(Clone)]
@@ -69,7 +69,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         &state.selected,
     );
     let has_obs_chips = !active_observations.is_empty();
-    let obs_chips_reserve = if has_obs_chips { 42.0 } else { 0.0 };
+    let obs_chips_reserve = if has_obs_chips { 38.0 } else { 0.0 };
     let sim_summary_readout = state
         .what_if_enabled
         .then_some(state.what_if_cache.as_ref())
@@ -112,6 +112,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                 "Color: Frame",
                 state.treemap_color == TreemapColorMode::FrameType,
             )
+            .on_hover_text("Color cells by dominant frame category (Data, Mgmt, Ctrl, Retry)")
             .clicked()
             {
                 state.treemap_color = TreemapColorMode::FrameType;
@@ -121,6 +122,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                 "Color: Band",
                 state.treemap_color == TreemapColorMode::Band,
             )
+            .on_hover_text("Color cells by 2.4 / 5 / 6 GHz frequency band")
             .clicked()
             {
                 state.treemap_color = TreemapColorMode::Band;
@@ -130,6 +132,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                 "Color: Health",
                 state.treemap_color == TreemapColorMode::HealthStatus,
             )
+            .on_hover_text("Color cells by RF health severity (utilization, retries, alerts)")
             .clicked()
             {
                 state.treemap_color = TreemapColorMode::HealthStatus;
@@ -145,7 +148,9 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             if state.drill_level != TreemapDrillLevel::AllChannels
-                                && industrial_button(ui, "↑ Up (Backspace)", false).clicked()
+                                && industrial_button(ui, "↑ Up", false)
+                                    .on_hover_text("Step up one treemap level (Backspace)")
+                                    .clicked()
                             {
                                 state.drill_up_treemap();
                             }
@@ -154,6 +159,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                                 "All Channels",
                                 state.drill_level == TreemapDrillLevel::AllChannels,
                             )
+                            .on_hover_text("Show top-level airtime distribution across all channels")
                             .clicked()
                             {
                                 state.drill_level = TreemapDrillLevel::AllChannels;
@@ -250,19 +256,22 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().interact_size.y = 22.0;
                     ui.label(
-                        RichText::new("WHAT-IF SIM:")
-                            .size(10.5)
+                        RichText::new("What-If Sim")
+                            .size(11.0)
                             .strong()
                             .color(ThemeTokens::ACCENT_PRIMARY),
                     );
                     ui.checkbox(
                         &mut state.what_if_config.disable_11b_rates,
                         "Disable 802.11b (1-11M)",
-                    );
+                    )
+                    .on_hover_text("Recalculate airtime assuming legacy 1-11 Mbps DSSS/CCK frames use OFDM 24 Mbps");
                     let mut cap_retries = state.what_if_config.retry_cap_pct.is_some();
                     if ui
                         .checkbox(&mut cap_retries, "Cap Retries <= 10%")
+                        .on_hover_text("Cap each station/BSSID retry share at 10% to isolate interference impact")
                         .changed()
                     {
                         state.what_if_config.retry_cap_pct =
@@ -280,6 +289,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                             lbl,
                             state.what_if_config.beacon_interval_multiplier == mult,
                         )
+                        .on_hover_text("Simulate scaling AP beacon interval multiplier")
                         .clicked()
                         {
                             state.what_if_config.beacon_interval_multiplier = mult;
@@ -290,15 +300,27 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                         ui.separator();
                         if state.what_if_config.is_active() {
                             let conf = confidence_for_trace(&state.snapshot.quality);
-                            confidence_badge(ui, &conf);
-                            status_badge(
+                            status_dot_label(
                                 ui,
-                                &format!(
-                                    "-{pct:.1}% [{ci_lo:.1}..{ci_hi:.1}%] (-{:.1} ms){top_delta}",
-                                    saved_us as f64 / 1000.0
-                                ),
-                                ThemeTokens::STATUS_HEALTHY,
+                                &format!("Conf: {}", conf.label),
+                                confidence_color(conf.level),
+                            )
+                            .on_hover_text(&conf.detail_tooltip);
+                            let savings_text = format!(
+                                "-{pct:.1}% [{ci_lo:.1}..{ci_hi:.1}%] (-{:.1} ms){top_delta}",
+                                saved_us as f64 / 1000.0
                             );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&savings_text)
+                                        .monospace()
+                                        .strong()
+                                        .size(11.5)
+                                        .color(ThemeTokens::STATUS_HEALTHY),
+                                )
+                                .wrap(),
+                            )
+                            .on_hover_text(&savings_text);
                             if state.config.explain_mode {
                                 ui.label(
                                     RichText::new("What-If?")
@@ -510,7 +532,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         }
     }
 
-    // 4. Compact Interactive Observation Alert Strip (below Treemap)
+    // 4. Compact Grouped Observation Alert Strip (below Treemap, never overflows right edge)
     if has_obs_chips {
         ui.add_space(4.0);
         let mut clicked_chip: Option<SelectedEntity> = None;
@@ -522,37 +544,203 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                 .filter(|_| state.what_if_config.is_active())
                 .and_then(|entry| entry.observations.as_deref())
                 .unwrap_or(&state.snapshot.observations);
-            egui::ScrollArea::horizontal()
-                .id_salt("obs_strip")
+
+            let mut crit_count = 0usize;
+            let mut warn_count = 0usize;
+            for obs in active_obs {
+                match obs.severity {
+                    ObservationSeverity::Critical => crit_count += 1,
+                    ObservationSeverity::Warning => warn_count += 1,
+                    ObservationSeverity::Info => {}
+                }
+            }
+
+            struct ObsGroup<'a> {
+                kind: ObservationKind,
+                channel: u8,
+                severity: ObservationSeverity,
+                target: SelectedEntity,
+                items: Vec<&'a Observation>,
+            }
+            let mut groups: Vec<ObsGroup<'_>> = Vec::new();
+            let mut obs_sorted: Vec<&Observation> = active_obs.iter().collect();
+            obs_sorted.sort_by_key(|o| (o.severity, o.channel, o.kind));
+            for obs in obs_sorted {
+                if let Some(existing) = groups
+                    .iter_mut()
+                    .find(|g| g.kind == obs.kind && g.channel == obs.channel)
+                {
+                    if obs.severity < existing.severity {
+                        existing.severity = obs.severity;
+                        existing.target = observation_target(obs);
+                    }
+                    existing.items.push(obs);
+                } else {
+                    groups.push(ObsGroup {
+                        kind: obs.kind,
+                        channel: obs.channel,
+                        severity: obs.severity,
+                        target: observation_target(obs),
+                        items: vec![obs],
+                    });
+                }
+            }
+
+            egui::Frame::new()
+                .fill(ThemeTokens::BG_ELEVATED)
+                .stroke(Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE))
+                .corner_radius(CornerRadius::ZERO)
+                .inner_margin(Margin::symmetric(8, 3))
                 .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("OBSERVATIONS:")
-                                .size(11.0)
-                                .strong()
-                                .color(ThemeTokens::TEXT_SECONDARY),
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.spacing_mut().interact_size.y = 22.0;
+
+                        let summary_col = if crit_count > 0 {
+                            ThemeTokens::STATUS_CRITICAL
+                        } else if warn_count > 0 {
+                            ThemeTokens::STATUS_WARNING
+                        } else {
+                            ThemeTokens::ACCENT_PRIMARY
+                        };
+                        status_dot_label(
+                            ui,
+                            &format!(
+                                "Alerts ({}): {} Crit · {} Warn",
+                                active_obs.len(),
+                                crit_count,
+                                warn_count
+                            ),
+                            summary_col,
+                        )
+                        .on_hover_text(
+                            "Grouped RF & WIDS alerts sorted by severity. Click a group to inspect its AP or channel.",
                         );
-                        for obs in active_obs {
-                            let col = ThemeTokens::severity_color(obs.severity);
-                            let lbl = format!("[{}] CH {}", obs.kind.code(), obs.channel);
+                        ui.separator();
+
+                        let overflow_reserve = 96.0_f32;
+                        let mut rendered_groups = 0usize;
+                        for (idx, grp) in groups.iter().enumerate() {
+                            let label = if grp.items.len() > 1 {
+                                format!(
+                                    "{} (x{}) · CH {}",
+                                    friendly_observation_name(grp.kind),
+                                    grp.items.len(),
+                                    grp.channel
+                                )
+                            } else {
+                                format!(
+                                    "{} · CH {}",
+                                    friendly_observation_name(grp.kind),
+                                    grp.channel
+                                )
+                            };
+                            let col = ThemeTokens::severity_color(grp.severity);
+                            let font = FontId::monospace(11.0);
+                            let chip_w = ui.fonts(|f| {
+                                f.layout_no_wrap(label.clone(), font.clone(), col)
+                                    .rect
+                                    .width()
+                            }) + 18.0;
+                            let remaining_after = groups.len().saturating_sub(idx + 1);
+                            let reserve = if remaining_after > 0 {
+                                overflow_reserve
+                            } else {
+                                4.0
+                            };
+                            if ui.available_width() - chip_w < reserve {
+                                break;
+                            }
+
+                            let mut tip = String::new();
+                            for (i, o) in grp.items.iter().take(4).enumerate() {
+                                if i > 0 {
+                                    tip.push_str("\n—\n");
+                                }
+                                tip.push_str(&format!("{}\n{}", o.title, o.recommendation));
+                            }
+                            if grp.items.len() > 4 {
+                                tip.push_str(&format!("\n(+{} more)", grp.items.len() - 4));
+                            }
+
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new(lbl).monospace().size(11.0).color(col),
+                                        RichText::new(label).monospace().size(11.0).color(col),
                                     )
                                     .fill(col.gamma_multiply(0.14))
                                     .stroke(Stroke::new(1.0_f32, col))
-                                    .corner_radius(CornerRadius::same(2)),
+                                    .corner_radius(CornerRadius::same(2))
+                                    .min_size(egui::vec2(0.0, 22.0)),
                                 )
-                                .on_hover_text(format!("{}\n{}", obs.title, obs.recommendation))
+                                .on_hover_text(tip)
                                 .clicked()
                             {
-                                clicked_chip = Some(if let Some(bssid) = obs.bssid {
-                                    SelectedEntity::Bssid(bssid)
-                                } else {
-                                    SelectedEntity::Channel(obs.band, obs.channel)
-                                });
+                                clicked_chip = Some(grp.target.clone());
                             }
+                            rendered_groups += 1;
+                        }
+
+                        if rendered_groups < groups.len() {
+                            let hidden_obs: usize = groups[rendered_groups..]
+                                .iter()
+                                .map(|g| g.items.len())
+                                .sum();
+                            let more_label = format!("+{hidden_obs} more ▾");
+                            let more_btn = egui::Button::new(
+                                RichText::new(&more_label)
+                                    .size(11.0)
+                                    .color(ThemeTokens::TEXT_PRIMARY),
+                            )
+                            .fill(ThemeTokens::BG_ELEVATED)
+                            .stroke(Stroke::new(1.0_f32, ThemeTokens::BORDER_STRONG))
+                            .corner_radius(CornerRadius::same(2))
+                            .min_size(egui::vec2(0.0, 22.0));
+                            egui::menu::menu_custom_button(ui, more_btn, |ui| {
+                                ui.set_min_width(340.0);
+                                ui.label(
+                                    RichText::new(format!("All {} observations", active_obs.len()))
+                                        .size(11.0)
+                                        .strong()
+                                        .color(ThemeTokens::TEXT_SECONDARY),
+                                );
+                                ui.separator();
+                                egui::ScrollArea::vertical()
+                                    .id_salt("obs_overflow_menu_scroll")
+                                    .max_height(320.0)
+                                    .show(ui, |ui| {
+                                        for grp in &groups {
+                                            for obs in &grp.items {
+                                                let col = ThemeTokens::severity_color(obs.severity);
+                                                let item_label = format!(
+                                                    "[CH {}] {} — {}",
+                                                    obs.channel,
+                                                    friendly_observation_name(obs.kind),
+                                                    truncate_label(&obs.title, 44)
+                                                );
+                                                if ui
+                                                    .selectable_label(
+                                                        false,
+                                                        RichText::new(item_label)
+                                                            .size(11.0)
+                                                            .color(col),
+                                                    )
+                                                    .on_hover_text(format!(
+                                                        "{}\n{}",
+                                                        obs.title, obs.recommendation
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    clicked_chip = Some(observation_target(obs));
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                        }
+                                    });
+                            })
+                            .response
+                            .on_hover_text("Browse all RF & WIDS observations");
                         }
                     });
                 });
@@ -560,6 +748,35 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         if let Some(sel) = clicked_chip {
             state.select_entity(sel, false);
         }
+    }
+}
+
+fn observation_target(obs: &Observation) -> SelectedEntity {
+    if let Some(bssid) = obs.bssid {
+        SelectedEntity::Bssid(bssid)
+    } else {
+        SelectedEntity::Channel(obs.band, obs.channel)
+    }
+}
+
+fn friendly_observation_name(kind: ObservationKind) -> &'static str {
+    match kind {
+        ObservationKind::BusyBssid => "Busy AP",
+        ObservationKind::TopTalker => "Top Talker",
+        ObservationKind::HighRetryRate => "High Retry",
+        ObservationKind::HighMgmtOverhead => "High Mgmt",
+        ObservationKind::NonStandard24Ghz => "Non-Std 2.4G",
+        ObservationKind::Wide24GhzChannel => "Wide 2.4G 40M",
+        ObservationKind::WeakSecurity => "Weak Security",
+        ObservationKind::SecurityMismatch => "Security Mismatch",
+        ObservationKind::HpPrinterDirectRisk => "HP Wi-Fi Direct",
+        ObservationKind::DeauthFlood => "Deauth Flood",
+        ObservationKind::BeaconFlood => "Beacon Flood",
+        ObservationKind::AuthFlood => "Auth Flood",
+        ObservationKind::EvilTwinSuspect => "Evil Twin",
+        ObservationKind::TsfEvilTwin => "TSF Evil Twin",
+        ObservationKind::StickyClient => "Sticky Client",
+        ObservationKind::MissingPmf => "Missing PMF",
     }
 }
 
@@ -631,7 +848,7 @@ fn show_kpi_strip(
         } else {
             ("—".into(), ThemeTokens::TEXT_MUTED, String::new())
         };
-        kpi_box(&mut cols[0], "BUSIEST CHANNEL", &ch_val, ch_col, &ch_tip);
+        kpi_box(&mut cols[0], "Busiest Channel", &ch_val, ch_col, &ch_tip);
 
         let mgmt_col = if tree.overall_mgmt_pct > 25.0 {
             ThemeTokens::STATUS_WARNING
@@ -640,7 +857,7 @@ fn show_kpi_strip(
         };
         kpi_box(
             &mut cols[1],
-            "MGMT OVERHEAD",
+            "Mgmt Overhead",
             &format!("{:.1}%", tree.overall_mgmt_pct),
             mgmt_col,
             if explain_mode {
@@ -659,7 +876,7 @@ fn show_kpi_strip(
         };
         kpi_box(
             &mut cols[2],
-            "RETRY RATE",
+            "Retry Rate",
             &format!("{:.1}%", tree.overall_retry_pct),
             ret_col,
             if explain_mode {
@@ -671,7 +888,7 @@ fn show_kpi_strip(
 
         kpi_box(
             &mut cols[3],
-            "RADIOS / BSSID",
+            "Radios / BSSID",
             &format!("{ap_count} AP / {bssid_count} BSS"),
             ThemeTokens::TEXT_PRIMARY,
             &trace_conf.detail_tooltip,
@@ -684,12 +901,19 @@ fn show_kpi_strip(
         } else {
             ThemeTokens::STATUS_HEALTHY
         };
+        let obs_tip = if crit_count == 0 && warn_count == 0 {
+            "No critical or warning RF/WIDS observations detected in this slice".to_owned()
+        } else {
+            format!(
+                "{crit_count} critical and {warn_count} warning observations detected across active channels"
+            )
+        };
         kpi_box(
             &mut cols[4],
-            "RF & WIDS ALERTS",
+            "RF & WIDS Alerts",
             &format!("{crit_count} Crit · {warn_count} Warn"),
             obs_col,
-            "",
+            &obs_tip,
         );
     });
 }

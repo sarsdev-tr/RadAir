@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! 56px Time-Bucket Scrubber displaying stacked Data / Mgmt / Ctrl / Retry airtime buckets.
+//! 60px Time-Bucket Scrubber displaying stacked Data / Mgmt / Ctrl / Retry airtime buckets.
 
 use egui::{Button, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui};
 use wifi_core::ObservationSeverity;
 
 use crate::state::RadAirState;
 use crate::theme::ThemeTokens;
-use crate::ui::widgets::status_badge;
+use crate::ui::widgets::status_dot_label;
 
 pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     let bucket_count = state.analyzer.store.bucket_count();
@@ -17,14 +17,15 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
 
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            ui.set_width(176.0);
+            ui.set_width(188.0);
             ui.spacing_mut().item_spacing.y = 4.0;
+            ui.spacing_mut().interact_size.y = 18.0;
             let has_range =
                 state.time_range_start_us.is_some() && state.time_range_end_us.is_some();
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("TIME BUCKETS (1s)")
-                        .size(10.5)
+                    RichText::new("Time buckets (1s)")
+                        .size(11.0)
                         .strong()
                         .color(ThemeTokens::TEXT_SECONDARY),
                 );
@@ -48,8 +49,8 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                 }
             });
             ui.horizontal(|ui| {
-                if let (Some(s), Some(e)) = (state.time_range_start_us, state.time_range_end_us) {
-                    ui.label(
+                let range_text =
+                    if let (Some(s), Some(e)) = (state.time_range_start_us, state.time_range_end_us) {
                         RichText::new(format!(
                             "{:.1}s - {:.1}s",
                             s as f64 / 1e6,
@@ -57,16 +58,14 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                         ))
                         .monospace()
                         .size(11.0)
-                        .color(ThemeTokens::ACCENT_PRIMARY),
-                    );
-                } else {
-                    ui.label(
+                        .color(ThemeTokens::ACCENT_PRIMARY)
+                    } else {
                         RichText::new(format!("Full ({bucket_count}s)"))
                             .monospace()
                             .size(11.0)
-                            .color(ThemeTokens::TEXT_MUTED),
-                    );
-                }
+                            .color(ThemeTokens::TEXT_MUTED)
+                    };
+                ui.add(egui::Label::new(range_text).truncate());
                 if !alert_buckets.is_empty() {
                     let has_crit = alert_buckets
                         .values()
@@ -76,13 +75,21 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                     } else {
                         ThemeTokens::STATUS_WARNING
                     };
-                    status_badge(ui, &format!("{} alert", alert_buckets.len()), col);
+                    let n = alert_buckets.len();
+                    let alert_text = if n == 1 {
+                        "1 alert".to_owned()
+                    } else {
+                        format!("{n} alerts")
+                    };
+                    status_dot_label(ui, &alert_text, col).on_hover_text(
+                        "Time intervals with RF health or WIDS anomalies (highlighted on bar top)",
+                    );
                 }
             });
         });
 
         let avail = ui.available_rect_before_wrap();
-        let bar_rect = Rect::from_min_size(avail.min, egui::vec2(avail.width().max(60.0), 46.0));
+        let bar_rect = Rect::from_min_size(avail.min, egui::vec2(avail.width().max(60.0), 48.0));
         let response = ui.allocate_rect(bar_rect, Sense::click_and_drag());
 
         let painter = ui.painter_at(bar_rect);
