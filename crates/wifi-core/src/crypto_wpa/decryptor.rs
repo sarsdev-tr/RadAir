@@ -36,7 +36,6 @@ impl std::fmt::Debug for ConfiguredPsk {
 struct SessionPtKeys {
     kck: [u8; 16],
     kek: [u8; 16],
-    key_version: u16,
 }
 
 impl SessionPtKeys {
@@ -49,7 +48,6 @@ impl SessionPtKeys {
 impl std::fmt::Debug for SessionPtKeys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionPtKeys")
-            .field("key_version", &self.key_version)
             .field("kck", &"<redacted>")
             .field("kek", &"<redacted>")
             .finish()
@@ -203,14 +201,7 @@ fn verify_eapol_m2_candidate(
         kek.copy_from_slice(&ptk[16..32]);
         let mut tk = [0u8; 16];
         tk.copy_from_slice(&ptk[32..48]);
-        (
-            SessionPtKeys {
-                kck,
-                kek,
-                key_version: ctx.key_version,
-            },
-            SessionTk::Key128(tk),
-        )
+        (SessionPtKeys { kck, kek }, SessionTk::Key128(tk))
     };
     let split_tk256 = |ptk: &[u8; 64]| -> (SessionPtKeys, SessionTk) {
         let mut kck = [0u8; 16];
@@ -219,14 +210,7 @@ fn verify_eapol_m2_candidate(
         kek.copy_from_slice(&ptk[16..32]);
         let mut tk = [0u8; 32];
         tk.copy_from_slice(&ptk[32..64]);
-        (
-            SessionPtKeys {
-                kck,
-                kek,
-                key_version: ctx.key_version,
-            },
-            SessionTk::Key256(tk),
-        )
+        (SessionPtKeys { kck, kek }, SessionTk::Key256(tk))
     };
 
     let use_512 = ctx.m2_key_len == 32 || ctx.m1_key_len == 32;
@@ -540,10 +524,6 @@ impl Wpa2Decryptor {
         self.active_gtks.len()
     }
 
-    pub fn active_igtk_count(&self) -> usize {
-        self.active_igtks.len()
-    }
-
     pub fn configured_summary(&self) -> Option<String> {
         if self.psks.is_empty() && self.active_tks.is_empty() && self.active_gtks.is_empty() {
             return None;
@@ -721,6 +701,21 @@ impl Wpa2Decryptor {
         }
     }
 
+    /// Attempts to decrypt a protected Data MPDU using only the exact `(bssid, sta)` TK pair.
+    pub fn try_decrypt_mpdu_exact(
+        &self,
+        mpdu: &[u8],
+        bssid: MacAddr,
+        sta: MacAddr,
+    ) -> Option<Vec<u8>> {
+        if self.active_tks.is_empty() || mpdu.len() < 32 {
+            return None;
+        }
+        self.active_tks
+            .get(&(bssid, sta))
+            .and_then(|tk| tk.try_decrypt_mpdu(mpdu))
+    }
+
     /// Attempts to decrypt a protected Data MPDU (without FCS or `F_DATAPAD`) using an active PTK.
     pub fn try_decrypt_mpdu(
         &self,
@@ -731,16 +726,23 @@ impl Wpa2Decryptor {
         if self.active_tks.is_empty() || mpdu.len() < 32 {
             return None;
         }
+        if sta.is_none() && (mpdu[4] & 0x01) != 0 {
+            return None;
+        }
         if let (Some(bss), Some(s)) = (bssid, sta)
             && let Some(tk) = self.active_tks.get(&(bss, s))
             && let Some(pt) = tk.try_decrypt_mpdu(mpdu)
         {
             return Some(pt);
         }
-        for ((bss, _), tk) in &self.active_tks {
-            if bssid.is_none_or(|fb| fb == *bss)
-                && let Some(pt) = tk.try_decrypt_mpdu(mpdu)
-            {
+        for (&(bss, s), tk) in &self.active_tks {
+            if bssid.is_some_and(|fb| fb != bss) {
+                continue;
+            }
+            if bssid == Some(bss) && sta == Some(s) {
+                continue;
+            }
+            if let Some(pt) = tk.try_decrypt_mpdu(mpdu) {
                 return Some(pt);
             }
         }

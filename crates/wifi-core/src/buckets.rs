@@ -250,12 +250,6 @@ impl PacketTimeBucket {
             None
         }
     }
-
-    /// Returns the highest WIDS or RF-anomaly severity observed in this 1-second bucket
-    /// using [`ObservationPolicy::default`].
-    pub fn alert_severity(&self) -> Option<ObservationSeverity> {
-        self.alert_severity_with_policy(&ObservationPolicy::default())
-    }
 }
 
 /// Output produced by slicing [`TimeSeriesStore`] over `[start_us, end_us]`.
