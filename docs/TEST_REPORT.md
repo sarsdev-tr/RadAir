@@ -95,16 +95,12 @@ Anonymized over-the-air residential captures on Linux `MT7612U` (`86,591` frames
 
 ---
 
-## 7. Pre-release fixes and unverified hardware scope
+## 7. Release fixes and unverified hardware scope
 
-### Seven Concrete Pre-Release Fixes Verified Before Release Freeze
-1. **`--anonymize-macs` Observation & Diff Text Leakage:** Fixed via `anonymize_macs_in_text` (`provenance.rs`, `reports.rs`, `diff.rs`).
-2. **`radair validate --anonymize-macs` Entity Matching:** Fixed scenario pseudonymization alignment in `what_if.rs`.
-3. **Hopper Adjacent-Channel Beacon Bleed:** Fixed via `beacon_advertised_channel()` (`ieee80211.rs`, `node_tree.rs`, `buckets.rs`, `qbss.rs`), eliminating `12 -> 0` false Evil-Twin alerts.
-4. **Graceful `BrokenPipe` (`rc=0`) on Piped Commands:** Fixed in `main.rs`, `sensor_bin.rs`, and `headless.rs`.
-5. **Disk-Full Monitor Cleanup Safety:** Fixed channel drop before `worker.join()` in `offline.rs`.
-6. **Windows `Error 50` & PowerShell 5.1 `.Handle`:** Clean passive capture continuation & exit-code recording in `live.rs` and the Windows test harness.
-7. **Provenance Markdown SHB Hardware & Interface:** Rendered `pcapng_shb_hardware` and `pcapng_if_name` in `provenance.rs`.
+### Fixes verified for `v0.4.1` (`197 / 197` workspace tests)
+1. Core PHY, WIDS, and decryption (`wifi-core`): Added `40 MHz` VHT and `16`-stream EHT airtime lookups, excluded `SecurityLevel::Unknown` from security mismatch alerts, retained channel `0` BSSIDs, preserved confirmed security flags across truncated IEs, restricted raw EAPOL decryption checks to unicast MPDUs (`<= 1024` bytes), bounded `anonymize_macs_in_text` octet boundaries, indexed dwell occupancy lookup, and added NIST SP 800-38D AES-GCM, IEEE 802.11i PRF-384, and OpenSSL AES-CCM test vectors.
+2. Live, remote, and headless capture (`wifi-capture`, `radair` CLI): Added SSH stdin-EOF watchdog teardown and `ip link set ... down` before managed restoration, tightened `sudoers` `NOPASSWD`/`PASSWD` negation rules, initialized `Notice` timers, checked `phy80211 || wireless`, fixed `radair frames` `sec:weak` and strict filter token errors, guarded regular-file metadata pre-reads for FIFO streaming, and subtracted `recorded_s` for live sensor interval start timestamps.
+3. Desktop UI and packaging (`radair`, `packaging/`): Fixed `show_remote_modal` close handling, preserved pending filter debounces during live polling, tracked `abs_pkt_idx` in `PacketDecryptCache`, tracked prior-frame focus for `Esc`, separated alert chips by band, pixel-binned sparkline airtime bars, fixed `1024x640` panel heights and QoS/`+HTC` dissector spans, cached network and Vendor-IE rows, and fixed `radair-sensor.service` (`/usr/bin/radair-sensor` + `${RADAIR_SENSOR_*}` defaults) and `.deb` `512x512` icon installation.
 
 ### Unverified Hardware Items Remaining Out of Scope (Physical Hardware Unavailable)
 - **`6 GHz` / `802.11ax` (`MT7921AU`):** Implemented (`airtime.rs` unit-tested, `nl80211` 6 GHz PSC hopper); no physical `6 GHz` NIC owned.

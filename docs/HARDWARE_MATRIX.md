@@ -36,11 +36,13 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
 Install `packaging/radair-sensor.service` (`systemd` creates and owns `/var/lib/radair-sensor` automatically via `StateDirectory=radair-sensor` under `DynamicUser=yes`):
 
 ```bash
-sudo install -m 0755 target/release/radair-sensor /usr/local/bin/radair-sensor
+sudo install -m 0755 target/release/radair-sensor /usr/bin/radair-sensor
 sudo install -m 0644 packaging/radair-sensor.service /etc/systemd/system/radair-sensor.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now radair-sensor.service
 ```
+
+Override defaults (`RADAIR_SENSOR_IFACE=wlan1`, `RADAIR_SENSOR_HOP=5g`, `RADAIR_SENSOR_INTERVAL=60`, `RADAIR_SENSOR_OUT=/var/lib/radair-sensor`, `RADAIR_SENSOR_EXTRA_ARGS=`) in `/etc/default/radair-sensor`.
 
 Aggregate daily or weekly long-term trends from accumulated JSONL logs:
 
