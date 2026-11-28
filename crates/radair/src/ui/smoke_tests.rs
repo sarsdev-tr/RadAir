@@ -341,8 +341,32 @@ fn headless_egui_renders_cleanly_at_narrow_1024x640_viewport() {
     let ctx = egui::Context::default();
     apply_industrial_theme(&ctx);
 
-    let (mut state, _) = exercise_full_ui_at_viewport(&ctx, egui::vec2(1024.0, 640.0));
+    let (mut state, bssid_mac) = exercise_full_ui_at_viewport(&ctx, egui::vec2(1024.0, 640.0));
     let (ev, md) = press_key(Key::Escape, false);
     run_single_frame_with_size(&ctx, &mut state, ev, md, egui::vec2(1024.0, 640.0));
     assert!(!state.show_about_modal && !state.show_diff_modal);
+
+    // Narrow 1024x640 viewport with Inspector AND selected packet dissector open together.
+    state.view_mode = ViewMode::Packets;
+    state.selected = SelectedEntity::Bssid(bssid_mac);
+    state.selected_packet_idx = Some(0);
+    run_single_frame_with_size(
+        &ctx,
+        &mut state,
+        Vec::new(),
+        Modifiers::NONE,
+        egui::vec2(1024.0, 640.0),
+    );
+    assert_eq!(state.selected_packet_idx, Some(0));
+
+    // Stale out-of-bounds packet index must auto-clear instead of leaving an empty pane gap.
+    state.selected_packet_idx = Some(usize::MAX);
+    run_single_frame_with_size(
+        &ctx,
+        &mut state,
+        Vec::new(),
+        Modifiers::NONE,
+        egui::vec2(1024.0, 640.0),
+    );
+    assert_eq!(state.selected_packet_idx, None);
 }
