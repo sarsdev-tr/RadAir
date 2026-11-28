@@ -9,9 +9,9 @@ use wifi_core::filter::FilterPredicate;
 use wifi_core::{
     CaptureAnalyzer, FRAME_EXPORT_CSV_HEADER, FcsFilterMode, FilterQuery, FrameExportRow,
     MacPseudonymizer, ObservationSeverity, ProvenanceMetadata, RfPolicyProfile,
-    UnexplainedOccupancyReport, WhatIfConfig, WhatIfScenarioReport, compute_unexplained_occupancy,
-    diff_snapshots, synth_pcap, validate_what_if_before_after, write_frame_csv_row,
-    write_frame_jsonl_row,
+    UnexplainedOccupancyReport, WhatIfConfig, WhatIfScenarioReport, anonymize_macs_in_text,
+    compute_unexplained_occupancy, diff_snapshots, synth_pcap, validate_what_if_before_after,
+    write_frame_csv_row, write_frame_jsonl_row,
 };
 
 use crate::state::{RadAirState, ReportExportOptions};
@@ -705,12 +705,27 @@ pub fn parse_vendor_ie_args(args: &[String]) -> Result<VendorIeCliArgs, String> 
     })
 }
 
+fn parse_valid_filter(filter: Option<&str>) -> Result<FilterQuery, String> {
+    let Some(f) = filter else {
+        return Ok(FilterQuery::default());
+    };
+    let query = FilterQuery::parse(f);
+    if !query.invalid_tokens.is_empty() {
+        return Err(format!(
+            "Invalid filter token(s): {}",
+            query.invalid_tokens.join(", ")
+        ));
+    }
+    Ok(query)
+}
+
 fn load_state_sync(
     source: &str,
     policy: RfPolicyProfile,
     psk: Option<&str>,
     filter: Option<&str>,
 ) -> Result<RadAirState, String> {
+    let query = parse_valid_filter(filter)?;
     let mut state = RadAirState::new_headless(policy);
 
     if source == "--sample" {
@@ -737,7 +752,6 @@ fn load_state_sync(
     {
         return Err("Invalid or empty --psk specification".into());
     }
-    let query = filter.map(FilterQuery::parse).unwrap_or_default();
     let keep_raw = query
         .predicates
         .iter()
@@ -862,18 +876,25 @@ pub fn execute_diff(args: &DiffCliArgs) -> Result<(i32, String), String> {
     Ok((0, report))
 }
 
-fn build_streaming_provenance(args: &FramesCliArgs) -> ProvenanceMetadata {
+fn build_streaming_provenance(
+    args: &FramesCliArgs,
+    pseudo: Option<&MacPseudonymizer>,
+) -> ProvenanceMetadata {
     let mut prov = ProvenanceMetadata::new(&args.input, "frames-stream", args.deterministic);
     prov.cli_args = format!("frames {}", args.input);
-    prov.filter_dsl = args.filter.clone();
+    prov.filter_dsl = args
+        .filter
+        .as_deref()
+        .map(|f| anonymize_macs_in_text(f, pseudo));
     prov.anonymized_macs = args.anonymize_key.is_some();
     prov.keep_oui = args.keep_oui;
+    let input_path = Path::new(&args.input);
     if args.input == "--sample" {
         let b = synth_pcap::generate_sample_pcapng_bytes();
         prov.input_bytes = Some(b.len() as u64);
         prov.input_sha256 = Some(wifi_core::sha256_hex_bytes(&b));
-    } else if let Ok(meta) =
-        wifi_capture::offline::read_pcapng_capture_metadata(Path::new(&args.input))
+    } else if input_path.metadata().is_ok_and(|m| m.is_file())
+        && let Ok(meta) = wifi_capture::offline::read_pcapng_capture_metadata(input_path)
     {
         prov.input_bytes = Some(meta.file_bytes);
         prov.input_sha256 = Some(meta.file_sha256);
@@ -929,9 +950,13 @@ fn frame_matches_filter(
             FilterPredicate::VendorContains(q) => {
                 Some(meta_opt.is_some_and(|m| m.vendor_short.to_ascii_lowercase().contains(q)))
             }
-            FilterPredicate::SecurityContains(q) => {
-                Some(meta_opt.is_some_and(|m| m.security.label().to_ascii_lowercase().contains(q)))
-            }
+            FilterPredicate::SecurityContains(q) => Some(meta_opt.is_some_and(|m| {
+                if q == "weak" {
+                    m.security.is_weak()
+                } else {
+                    m.security.label().to_ascii_lowercase().contains(q)
+                }
+            })),
             FilterPredicate::MinRssiDbm(min) => Some(frame.rssi_dbm.is_some_and(|r| r >= *min)),
             FilterPredicate::MaxRssiDbm(max) => Some(frame.rssi_dbm.is_some_and(|r| r <= *max)),
             FilterPredicate::HasIeTag(tag) => Some(
@@ -976,11 +1001,7 @@ pub fn execute_frames_to_writer<W: Write>(
     } else {
         CaptureAnalyzer::new(FcsFilterMode::AcceptValidOnly)
     };
-    let query = args
-        .filter
-        .as_deref()
-        .map(FilterQuery::parse)
-        .unwrap_or_default();
+    let query = parse_valid_filter(args.filter.as_deref())?;
     let unsupported: Vec<&'static str> = query
         .predicates
         .iter()
@@ -1005,7 +1026,7 @@ pub fn execute_frames_to_writer<W: Write>(
 
     if !args.jsonl {
         if !args.no_header_comments {
-            let prov = build_streaming_provenance(args);
+            let prov = build_streaming_provenance(args, pseudo.as_ref());
             if let Err(e) = writer.write_all(prov.to_csv_comment_header().as_bytes()) {
                 if e.kind() == std::io::ErrorKind::BrokenPipe {
                     return Ok(0);
@@ -1754,5 +1775,67 @@ mod tests {
         let mut ok_buf = Vec::new();
         let count = execute_frames_to_writer(&ok_args, &mut ok_buf).expect("frame filter succeeds");
         assert!(count > 0);
+    }
+
+    #[test]
+    fn execute_frames_supports_sec_weak_strict_filter_validation_and_anonymized_filter_provenance()
+    {
+        let weak_args = FramesCliArgs {
+            input: "--sample".into(),
+            jsonl: false,
+            out_path: None,
+            filter: Some("sec:weak".into()),
+            psk: None,
+            anonymize_key: None,
+            keep_oui: false,
+            deterministic: true,
+            no_header_comments: true,
+        };
+        let mut weak_buf = Vec::new();
+        let weak_count =
+            execute_frames_to_writer(&weak_args, &mut weak_buf).expect("sec:weak filter");
+        assert!(weak_count > 0, "sample trace should emit sec:weak frames");
+
+        let bad_frames = FramesCliArgs {
+            input: "--sample".into(),
+            jsonl: false,
+            out_path: None,
+            filter: Some("ch:bad".into()),
+            psk: None,
+            anonymize_key: None,
+            keep_oui: false,
+            deterministic: true,
+            no_header_comments: true,
+        };
+        let mut bad_buf = Vec::new();
+        let frames_err =
+            execute_frames_to_writer(&bad_frames, &mut bad_buf).expect_err("invalid frames token");
+        assert!(frames_err.contains("Invalid filter token(s): ch:bad"));
+
+        let analyze_bad =
+            parse_analyze_args(&["--sample".into(), "--filter".into(), "ch:bad".into()])
+                .expect("parse analyze");
+        let analyze_err = execute_analyze(&analyze_bad).expect_err("invalid analyze token");
+        assert!(analyze_err.contains("Invalid filter token(s): ch:bad"));
+
+        let anon_args = FramesCliArgs {
+            input: "--sample".into(),
+            jsonl: false,
+            out_path: None,
+            filter: Some("bssid:AA:BB:CC:DD:EE:01".into()),
+            psk: None,
+            anonymize_key: Some("testkey".into()),
+            keep_oui: false,
+            deterministic: true,
+            no_header_comments: false,
+        };
+        let mut anon_buf = Vec::new();
+        let _ = execute_frames_to_writer(&anon_args, &mut anon_buf).expect("anonymized frames");
+        let csv_out = String::from_utf8(anon_buf).expect("utf8 csv");
+        assert!(
+            !csv_out.contains("AA:BB:CC:DD:EE:01")
+                && !csv_out.to_ascii_lowercase().contains("aa:bb:cc:dd:ee:01"),
+            "filter_dsl header comment should anonymize MACs"
+        );
     }
 }

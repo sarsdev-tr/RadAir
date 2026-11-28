@@ -3,18 +3,6 @@
 
 mod sensor;
 
-fn write_stdout_graceful(text: &str) {
-    use std::io::Write;
-    let stdout = std::io::stdout();
-    let mut lock = stdout.lock();
-    if let Err(e) = lock.write_all(text.as_bytes()).and_then(|()| lock.flush())
-        && e.kind() != std::io::ErrorKind::BrokenPipe
-    {
-        eprintln!("radair-sensor stdout write error: {e}");
-        std::process::exit(1);
-    }
-}
-
 fn print_help() {
     let help = format!(
         "RadAir Sensor {} -- Unattended GUI-free 802.11 RF Telemetry Sensor\n\n\
@@ -23,7 +11,7 @@ fn print_help() {
         env!("CARGO_PKG_VERSION"),
         sensor::usage_lines("radair-sensor"),
     );
-    write_stdout_graceful(&help);
+    sensor::write_stdout_graceful("radair-sensor", &help);
 }
 
 fn main() {
@@ -32,7 +20,7 @@ fn main() {
         && args[2..].iter().any(|a| a == "-h" || a == "--help")
         && let Some(help) = sensor::subcommand_help("radair-sensor", sub)
     {
-        write_stdout_graceful(&help);
+        sensor::write_stdout_graceful("radair-sensor", &help);
         return;
     }
     match args.get(1).map(String::as_str) {
@@ -44,11 +32,11 @@ fn main() {
                 "radair-sensor {}\nCopyright (C) 2026 Mustafa Semih Arslan\nLicense GPL-3.0-or-later: GNU GPL version 3 or later.\nThis program comes with ABSOLUTELY NO WARRANTY.\n",
                 env!("CARGO_PKG_VERSION")
             );
-            write_stdout_graceful(&ver);
+            sensor::write_stdout_graceful("radair-sensor", &ver);
         }
         Some("sensor") => {
             match sensor::parse_sensor_args(&args[2..]).and_then(|a| sensor::execute_sensor(&a)) {
-                Ok(out) => write_stdout_graceful(&out),
+                Ok(out) => sensor::write_stdout_graceful("radair-sensor", &out),
                 Err(e) => {
                     eprintln!("radair-sensor error: {e}");
                     std::process::exit(1);
@@ -62,7 +50,7 @@ fn main() {
             }) {
                 Ok((out, has_out)) => {
                     if !has_out {
-                        write_stdout_graceful(&out);
+                        sensor::write_stdout_graceful("radair-sensor", &out);
                     }
                 }
                 Err(e) => {
@@ -73,7 +61,7 @@ fn main() {
         }
         Some("capture") => {
             match sensor::parse_capture_args(&args[2..]).and_then(|a| sensor::execute_capture(&a)) {
-                Ok(out) => write_stdout_graceful(&out),
+                Ok(out) => sensor::write_stdout_graceful("radair-sensor", &out),
                 Err(e) => {
                     eprintln!("radair-sensor capture error: {e}");
                     std::process::exit(1);
@@ -83,7 +71,7 @@ fn main() {
         Some("capture-multi") => match sensor::parse_capture_multi_args(&args[2..])
             .and_then(|a| sensor::execute_capture_multi(&a))
         {
-            Ok(out) => write_stdout_graceful(&out),
+            Ok(out) => sensor::write_stdout_graceful("radair-sensor", &out),
             Err(e) => {
                 eprintln!("radair-sensor capture-multi error: {e}");
                 std::process::exit(1);
@@ -91,7 +79,7 @@ fn main() {
         },
         Some("merge") => {
             match sensor::parse_merge_args(&args[2..]).and_then(|a| sensor::execute_merge(&a)) {
-                Ok(out) => write_stdout_graceful(&out),
+                Ok(out) => sensor::write_stdout_graceful("radair-sensor", &out),
                 Err(e) => {
                     eprintln!("radair-sensor merge error: {e}");
                     std::process::exit(1);
@@ -101,7 +89,7 @@ fn main() {
         Some("bench-gen") => match sensor::parse_bench_gen_args(&args[2..])
             .and_then(|a| sensor::execute_bench_gen(&a))
         {
-            Ok(out) => write_stdout_graceful(&out),
+            Ok(out) => sensor::write_stdout_graceful("radair-sensor", &out),
             Err(e) => {
                 eprintln!("radair-sensor bench-gen error: {e}");
                 std::process::exit(1);

@@ -565,15 +565,15 @@ pub fn execute_sensor(args: &SensorCliArgs) -> Result<String, String> {
         FcsFilterMode::AcceptValidOnly,
         |idx, analyzer, elapsed_s| {
             analyzer.policy = ObservationPolicy::from_profile(args.policy);
-            let win_start = if args.deterministic {
-                live_base_ts.saturating_add(idx.saturating_mul(args.interval_s))
-            } else {
-                current_unix_s(false)
-            };
             let recorded_s = if wifi_capture::live::signal_stop_requested() {
                 elapsed_s.min(args.interval_s.max(1))
             } else {
                 args.interval_s.max(1)
+            };
+            let win_start = if args.deterministic {
+                live_base_ts.saturating_add(idx.saturating_mul(args.interval_s))
+            } else {
+                current_unix_s(false).saturating_sub(recorded_s)
             };
             let _ =
                 append_sensor_summary_jsonl(&args.out_dir, win_start, recorded_s, analyzer, None)?;
@@ -1188,6 +1188,19 @@ pub fn execute_bench_gen(args: &BenchGenCliArgs) -> Result<String, String> {
         );
     }
     Ok(summary)
+}
+
+/// Writes CLI output to stdout, ignoring `BrokenPipe` when piped into `head` or similar tools.
+pub(crate) fn write_stdout_graceful(bin_name: &str, text: &str) {
+    use std::io::Write;
+    let stdout = std::io::stdout();
+    let mut lock = stdout.lock();
+    if let Err(e) = lock.write_all(text.as_bytes()).and_then(|()| lock.flush())
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        eprintln!("{bin_name} stdout write error: {e}");
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]
