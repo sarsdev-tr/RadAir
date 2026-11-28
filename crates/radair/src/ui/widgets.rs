@@ -140,6 +140,41 @@ pub fn status_dot_label(ui: &mut Ui, text: &str, color: Color32) -> egui::Respon
     .inner
 }
 
+/// Draws a proportionally weighted multi-column table row with per-cell horizontal clipping.
+pub fn weighted_row(
+    ui: &mut Ui,
+    row_height: f32,
+    weights: &[f32],
+    mut render_col: impl FnMut(usize, &mut Ui),
+) {
+    if weights.is_empty() {
+        return;
+    }
+    let gap = 6.0_f32;
+    let total_gaps = gap * (weights.len().saturating_sub(1)) as f32;
+    let avail_w = (ui.available_width() - total_gaps).max(weights.len() as f32 * 16.0);
+    let sum_w: f32 = weights.iter().copied().sum::<f32>().max(0.001);
+    let parent_clip = ui.clip_rect();
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.spacing_mut().interact_size.y = row_height.min(22.0);
+        for (idx, &w) in weights.iter().enumerate() {
+            let col_w = (avail_w * (w / sum_w)).max(16.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(col_w, row_height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |cell_ui| {
+                    let clip = cell_ui.max_rect().intersect(parent_clip);
+                    cell_ui.set_clip_rect(clip);
+                    cell_ui.set_max_width(col_w);
+                    render_col(idx, cell_ui);
+                },
+            );
+        }
+    });
+}
+
 /// Non-color-only semantic badge (`[CRIT]`, `[WARN]`, `[OK]`).
 pub fn status_badge(ui: &mut Ui, text: &str, color: Color32) {
     egui::Frame::new()
@@ -161,23 +196,10 @@ pub fn confidence_color(level: ConfidenceLevel) -> Color32 {
     }
 }
 
-/// Renders a color+text confidence badge (`[CONF: HIGH|MED|LOW]`) with coverage/loss tooltip.
+/// Renders a calm semantic dot + confidence indicator (`Conf: High|Medium|Low`) with coverage/loss tooltip.
 pub fn confidence_badge(ui: &mut Ui, info: &ConfidenceBadgeInfo) {
     let col = confidence_color(info.level);
-    egui::Frame::new()
-        .fill(col.gamma_multiply(0.16))
-        .stroke(Stroke::new(1.0_f32, col))
-        .corner_radius(CornerRadius::same(2))
-        .inner_margin(Margin::symmetric(6, 2))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(info.level.tag())
-                    .monospace()
-                    .size(11.0)
-                    .color(col),
-            )
-            .on_hover_text(&info.detail_tooltip);
-        });
+    status_dot_label(ui, &format!("Conf: {}", info.label), col).on_hover_text(&info.detail_tooltip);
 }
 
 /// Renders a compact framed English guidance strip when "Explain" mode is enabled.

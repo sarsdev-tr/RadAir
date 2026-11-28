@@ -8,8 +8,8 @@ use crate::state::{InspectorTab, RadAirState, SelectedEntity};
 use crate::theme::ThemeTokens;
 use crate::ui::help_text::{MetricHelpKey, help_text};
 use crate::ui::widgets::{
-    compact_copy_button, confidence_badge, copy_text_with_notice, explain_banner,
-    industrial_button, status_badge,
+    compact_button, compact_copy_button, confidence_badge, copy_text_with_notice, explain_banner,
+    industrial_button, status_dot_label, truncate_label,
 };
 
 fn active_tree(state: &RadAirState) -> &wifi_core::NodeTree {
@@ -44,11 +44,11 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         let _ = state.ensure_what_if_cache();
     }
 
-    // Top Header + Close Button (Esc)
+    // Top Header + Close Button
     ui.horizontal(|ui| {
         let heading = match &selected {
             SelectedEntity::None => String::new(),
-            SelectedEntity::Channel(band, ch) => format!("CHANNEL {ch} ({})", band.label()),
+            SelectedEntity::Channel(band, ch) => format!("Channel {ch} ({})", band.label()),
             SelectedEntity::Bssid(bssid) => state
                 .analyzer
                 .catalog
@@ -56,7 +56,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                 .map(|m| format!("AP: {}", m.ssid))
                 .unwrap_or_else(|| bssid.to_string()),
             SelectedEntity::Client { client, .. } | SelectedEntity::ProbeStation(client) => {
-                format!("STATION: {client}")
+                format!("Station: {client}")
             }
             SelectedEntity::VendorIe(k) => {
                 format!(
@@ -69,7 +69,10 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             }
         };
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if industrial_button(ui, "× (Esc)", false).clicked() {
+            if compact_button(ui, "×", false)
+                .on_hover_text("Close inspector (Esc)")
+                .clicked()
+            {
                 state.selected = SelectedEntity::None;
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -88,15 +91,16 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     });
 
     ui.add_space(6.0);
-    // 3 entity-aware sub-tabs inside the Inspector Drawer
+    // 3 compact entity-aware sub-tabs fitting cleanly on a single row at 320-360 px
     let (tab1, tab2, tab3) = match &selected {
-        SelectedEntity::Client { .. } => ("Overview & Health", "Airtime & PHY", "Forensics & IE"),
-        SelectedEntity::ProbeStation(_) => ("Overview & Probes", "Radio & APs", "IE Fingerprint"),
-        SelectedEntity::VendorIe(_) => ("Overview & Stats", "Fields & TLV", "Hex & Mutations"),
-        _ => ("Overview & Health", "Airtime & PHY", "IE & 0xDD Hex"),
+        SelectedEntity::Client { .. } => ("Overview", "PHY & Airtime", "Forensics"),
+        SelectedEntity::ProbeStation(_) => ("Overview", "Radio & APs", "IE Profile"),
+        SelectedEntity::VendorIe(_) => ("Overview", "Fields & TLV", "Hex & Diff"),
+        _ => ("Overview", "PHY & Airtime", "IE & Hex"),
     };
     ui.horizontal_wrapped(|ui| {
-        if industrial_button(
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if compact_button(
             ui,
             tab1,
             state.inspector_tab == InspectorTab::OverviewHealth,
@@ -105,10 +109,10 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         {
             state.inspector_tab = InspectorTab::OverviewHealth;
         }
-        if industrial_button(ui, tab2, state.inspector_tab == InspectorTab::AirtimePhy).clicked() {
+        if compact_button(ui, tab2, state.inspector_tab == InspectorTab::AirtimePhy).clicked() {
             state.inspector_tab = InspectorTab::AirtimePhy;
         }
-        if industrial_button(ui, tab3, state.inspector_tab == InspectorTab::IeHex).clicked() {
+        if compact_button(ui, tab3, state.inspector_tab == InspectorTab::IeHex).clicked() {
             state.inspector_tab = InspectorTab::IeHex;
         }
     });
@@ -116,7 +120,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     ui.separator();
 
     if state.what_if_enabled && state.what_if_config.is_active() {
-        status_badge(ui, "WHAT-IF SIMULATED", ThemeTokens::ACCENT_PRIMARY);
+        status_dot_label(ui, "What-If simulated", ThemeTokens::ACCENT_PRIMARY);
         ui.add_space(4.0);
     }
 
@@ -253,7 +257,9 @@ fn show_channel_inspector(ui: &mut Ui, state: &mut RadAirState, band: wifi_core:
             ui.add_space(6.0);
             for ap in &ch.physical_aps {
                 for b in &ap.bssids {
-                    if industrial_button(ui, &format!("{} ({})", b.meta.ssid, b.meta.bssid), false)
+                    let full = format!("{} ({})", b.meta.ssid, b.meta.bssid);
+                    if industrial_button(ui, &truncate_label(&full, 36), false)
+                        .on_hover_text(&full)
                         .clicked()
                     {
                         state.select_entity(SelectedEntity::Bssid(b.meta.bssid), true);
@@ -319,15 +325,15 @@ fn show_bssid_inspector(ui: &mut Ui, state: &mut RadAirState, bssid: MacAddr) {
                 );
             }
             if node.meta.decloaked_from_hidden {
-                status_badge(ui, "HIDDEN SSID DE-CLOAKED", ThemeTokens::ACCENT_PRIMARY);
+                status_dot_label(ui, "Hidden SSID de-cloaked", ThemeTokens::ACCENT_PRIMARY);
             }
             if node.meta.is_nontransmitted_mbssid {
-                status_badge(ui, "6GHz MULTI-BSSID (0x47)", ThemeTokens::BAND_6GHZ);
+                status_dot_label(ui, "6 GHz Multi-BSSID (0x47)", ThemeTokens::BAND_6GHZ);
             }
             if node.meta.tsf_skew_detected {
-                status_badge(
+                status_dot_label(
                     ui,
-                    &format!("TSF CLOCK SKEW ({}x)", node.meta.tsf_rollback_count),
+                    &format!("TSF clock skew ({}x)", node.meta.tsf_rollback_count),
                     ThemeTokens::STATUS_CRITICAL,
                 );
             }
@@ -354,7 +360,7 @@ fn show_bssid_inspector(ui: &mut Ui, state: &mut RadAirState, bssid: MacAddr) {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| match state.is_bssid_authorized(&ssid, bssid) {
                     Some(true) => {
-                        status_badge(ui, "AUTHORIZED AP", ThemeTokens::STATUS_HEALTHY);
+                        status_dot_label(ui, "Authorized AP", ThemeTokens::STATUS_HEALTHY);
                         if industrial_button(ui, "Revoke Allowlist", false)
                             .on_hover_text(
                                 "Remove this BSSID from the persistent SSID allowlist in config.toml",
@@ -365,7 +371,7 @@ fn show_bssid_inspector(ui: &mut Ui, state: &mut RadAirState, bssid: MacAddr) {
                         }
                     }
                     Some(false) => {
-                        status_badge(ui, "UNAUTHORIZED ROGUE", ThemeTokens::STATUS_CRITICAL);
+                        status_dot_label(ui, "Unauthorized rogue", ThemeTokens::STATUS_CRITICAL);
                         if industrial_button(ui, "Authorize BSSID", false)
                             .on_hover_text(
                                 "Add this BSSID to the trusted SSID allowlist in config.toml",
@@ -376,7 +382,7 @@ fn show_bssid_inspector(ui: &mut Ui, state: &mut RadAirState, bssid: MacAddr) {
                         }
                     }
                     None => {
-                        status_badge(ui, "ALLOWLIST: UNCONFIGURED", ThemeTokens::TEXT_MUTED);
+                        status_dot_label(ui, "Allowlist: unconfigured", ThemeTokens::TEXT_MUTED);
                         if industrial_button(ui, "Authorize BSSID", false)
                             .on_hover_text(
                                 "Create an SSID allowlist in config.toml and trust this BSSID",
@@ -406,7 +412,7 @@ fn show_bssid_inspector(ui: &mut Ui, state: &mut RadAirState, bssid: MacAddr) {
             if !siblings.is_empty() {
                 ui.add_space(10.0);
                 ui.label(
-                    RichText::new(format!("CO-LOCATED RADIO VAPs ({})", node.meta.physical_ap))
+                    RichText::new(format!("Co-located Radio VAPs ({})", node.meta.physical_ap))
                         .size(11.0)
                         .strong()
                         .color(ThemeTokens::TEXT_SECONDARY),
@@ -415,7 +421,11 @@ fn show_bssid_inspector(ui: &mut Ui, state: &mut RadAirState, bssid: MacAddr) {
                     "BSSIDs sharing the first 10 MAC hex nibbles on the same band are grouped as virtual APs on the same physical radio.",
                 );
                 for (sib, sib_ssid) in siblings {
-                    if industrial_button(ui, &format!("{sib_ssid} ({sib})"), false).clicked() {
+                    let full = format!("{sib_ssid} ({sib})");
+                    if industrial_button(ui, &truncate_label(&full, 36), false)
+                        .on_hover_text(&full)
+                        .clicked()
+                    {
                         state.select_entity(SelectedEntity::Bssid(sib), false);
                     }
                 }
@@ -442,7 +452,7 @@ fn show_bssid_inspector(ui: &mut Ui, state: &mut RadAirState, bssid: MacAddr) {
             if !node.clients.is_empty() {
                 ui.add_space(10.0);
                 ui.label(
-                    RichText::new(format!("ASSOCIATED STATIONS ({})", node.clients.len()))
+                    RichText::new(format!("Associated Stations ({})", node.clients.len()))
                         .size(11.0)
                         .strong()
                         .color(ThemeTokens::TEXT_SECONDARY),
@@ -455,7 +465,10 @@ fn show_bssid_inspector(ui: &mut Ui, state: &mut RadAirState, bssid: MacAddr) {
                         cl.airtime_pct_of_channel,
                         cl.counters.retry_pct()
                     );
-                    if industrial_button(ui, &lbl, false).clicked() {
+                    if industrial_button(ui, &truncate_label(&lbl, 36), false)
+                        .on_hover_text(&lbl)
+                        .clicked()
+                    {
                         state.select_entity(
                             SelectedEntity::Client {
                                 bssid,
@@ -469,12 +482,12 @@ fn show_bssid_inspector(ui: &mut Ui, state: &mut RadAirState, bssid: MacAddr) {
         }
         InspectorTab::IeHex => {
             if node.meta.has_truncated_ie {
-                status_badge(ui, "PARTIAL: TRUNCATED IE", ThemeTokens::STATUS_WARNING);
+                status_dot_label(ui, "Partial: truncated IE", ThemeTokens::STATUS_WARNING);
                 ui.add_space(4.0);
             }
             ui.label(
                 RichText::new(format!(
-                    "INFORMATION ELEMENTS ({})",
+                    "Information Elements ({})",
                     node.meta.latest_ies.len()
                 ))
                 .size(11.0)
@@ -497,7 +510,7 @@ fn show_bssid_inspector(ui: &mut Ui, state: &mut RadAirState, bssid: MacAddr) {
             if !mut_records.is_empty() {
                 ui.add_space(10.0);
                 ui.label(
-                    RichText::new("0xDD PAYLOAD MUTATION FORENSICS")
+                    RichText::new("0xDD Payload Mutation Forensics")
                         .size(11.0)
                         .strong()
                         .color(ThemeTokens::ACCENT_PRIMARY),
@@ -524,7 +537,11 @@ fn show_client_inspector(
         None => (None, None),
     };
     if let Some(ref ssid) = ap_ssid {
-        if industrial_button(ui, &format!("← Back to AP ({ssid})"), false).clicked() {
+        let back_full = format!("← Back to AP ({ssid})");
+        if industrial_button(ui, &truncate_label(&back_full, 32), false)
+            .on_hover_text(format!("Back to AP {ssid} ({bssid})"))
+            .clicked()
+        {
             state.select_entity(SelectedEntity::Bssid(bssid), false);
         }
         ui.add_space(6.0);
@@ -569,8 +586,6 @@ fn show_client_inspector(
             );
             ui.add_space(8.0);
             show_matching_observations(ui, state, None, None, Some(client_mac));
-            ui.add_space(8.0);
-            show_station_forensics_block(ui, state, client_mac);
         }
         InspectorTab::AirtimePhy => {
             kv_row(
@@ -589,9 +604,11 @@ fn show_client_inspector(
 
 fn render_station_mac_badge(ui: &mut Ui, is_randomized_mac: bool) {
     if is_randomized_mac {
-        status_badge(ui, "RANDOMIZED (LAA)", ThemeTokens::STATUS_WARNING);
+        status_dot_label(ui, "Randomized (LAA)", ThemeTokens::STATUS_WARNING)
+            .on_hover_text("Locally administered (randomized) client MAC address");
     } else {
-        status_badge(ui, "BURNED-IN OUI", ThemeTokens::STATUS_HEALTHY);
+        status_dot_label(ui, "Burned-in OUI", ThemeTokens::STATUS_HEALTHY)
+            .on_hover_text("Hardware IEEE OUI burned-in MAC address");
     }
 }
 
@@ -719,7 +736,7 @@ fn show_station_forensics_block(ui: &mut Ui, state: &mut RadAirState, client_mac
     ui.separator();
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new("STATION FORENSICS")
+            RichText::new("Station Forensics")
                 .size(11.0)
                 .strong()
                 .color(ThemeTokens::TEXT_SECONDARY),
@@ -747,7 +764,7 @@ fn render_roaming_log(ui: &mut Ui, state: &RadAirState, client_mac: MacAddr) {
     ui.add_space(6.0);
     ui.label(
         RichText::new(format!(
-            "ROAMING & DISCONNECT LOG ({} / {} trace total)",
+            "Roaming & Disconnect Log ({} / {} trace total)",
             roam_events.len(),
             state.analyzer.roaming_tracker.event_count()
         ))
@@ -774,7 +791,7 @@ fn render_roaming_log(ui: &mut Ui, state: &RadAirState, client_mac: MacAddr) {
             wifi_core::RoamMechanism::StandardAssoc => ThemeTokens::ACCENT_PRIMARY,
         };
         ui.horizontal_wrapped(|ui| {
-            status_badge(ui, ev.mechanism.label(), col);
+            status_dot_label(ui, ev.mechanism.label(), col);
             ui.label(
                 RichText::new(&ev.detail)
                     .monospace()
@@ -796,9 +813,9 @@ fn render_station_ie_peers(ui: &mut Ui, state: &mut RadAirState, peers: &[MacAdd
         .inner_margin(Margin::same(8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            status_badge(
+            status_dot_label(
                 ui,
-                &format!("CLUSTER PEERS ({})", peers.len()),
+                &format!("Cluster peers ({})", peers.len()),
                 ThemeTokens::STATUS_WARNING,
             );
             ui.add_space(3.0);
@@ -824,7 +841,7 @@ fn render_station_probed_ssids(ui: &mut Ui, profile: &wifi_core::StationProfile)
     }
     ui.add_space(6.0);
     ui.label(
-        RichText::new(format!("PROBED SSIDs ({})", profile.probed_ssids.len()))
+        RichText::new(format!("Probed SSIDs ({})", profile.probed_ssids.len()))
             .size(11.0)
             .strong()
             .color(ThemeTokens::TEXT_SECONDARY),
@@ -865,7 +882,7 @@ fn render_station_associated_bssids(
     ui.add_space(6.0);
     ui.label(
         RichText::new(format!(
-            "ASSOCIATED BSSIDs ({})",
+            "Associated BSSIDs ({})",
             profile.associated_bssids.len()
         ))
         .size(11.0)
@@ -879,7 +896,11 @@ fn render_station_associated_bssids(
             .get(bss)
             .map(|m| m.ssid.as_str())
             .unwrap_or("Unknown AP");
-        if industrial_button(ui, &format!("{ssid_lbl} ({bss})"), false).clicked() {
+        let full = format!("{ssid_lbl} ({bss})");
+        if industrial_button(ui, &truncate_label(&full, 36), false)
+            .on_hover_text(&full)
+            .clicked()
+        {
             state.select_entity(SelectedEntity::Bssid(*bss), false);
         }
     }
@@ -998,12 +1019,7 @@ fn render_ie_entry(
     ie: &DecodedIe,
     idx: usize,
 ) {
-    let summary_trunc = if ie.summary.chars().count() > 36 {
-        let prefix: String = ie.summary.chars().take(35).collect();
-        format!("{prefix}…")
-    } else {
-        ie.summary.clone()
-    };
+    let summary_trunc = truncate_label(&ie.summary, 36);
     let header = match ie.ext_id {
         Some(ext) => format!("[0xFF/0x{ext:02X}] {} — {summary_trunc}", ie.name),
         None => format!("[0x{:02X}] {} — {summary_trunc}", ie.tag_id, ie.name),
@@ -1071,9 +1087,9 @@ fn render_vendor_mutation_card(ui: &mut Ui, rec: &wifi_core::VendorIeTimelineRec
                     .color(ThemeTokens::TEXT_PRIMARY),
                 );
                 if rec.has_mutating_bytes() {
-                    status_badge(ui, "MUTATING", ThemeTokens::STATUS_WARNING);
+                    status_dot_label(ui, "Mutating", ThemeTokens::STATUS_WARNING);
                 } else {
-                    status_badge(ui, "STATIC", ThemeTokens::TEXT_MUTED);
+                    status_dot_label(ui, "Static", ThemeTokens::TEXT_MUTED);
                 }
             });
 
@@ -1093,8 +1109,8 @@ fn render_vendor_mutation_card(ui: &mut Ui, rec: &wifi_core::VendorIeTimelineRec
 
             ui.add_space(6.0);
             ui.label(
-                RichText::new("HEX DUMP (Amber = Mutating Byte, Muted = 0x00)")
-                    .size(10.0)
+                RichText::new("Hex Dump (Amber = Mutating Byte, Muted = 0x00)")
+                    .size(10.5)
                     .color(ThemeTokens::TEXT_SECONDARY),
             );
             // Render hex bytes 8 per row with explicit byte role coloring
@@ -1180,12 +1196,12 @@ fn show_matching_observations(
         .collect();
 
     if matches.is_empty() {
-        status_badge(ui, "HEALTHY — NO ALERTS", ThemeTokens::STATUS_HEALTHY);
+        status_dot_label(ui, "Healthy — no alerts", ThemeTokens::STATUS_HEALTHY);
         return;
     }
 
     ui.label(
-        RichText::new(format!("RF OBSERVATIONS ({})", matches.len()))
+        RichText::new(format!("RF Observations ({})", matches.len()))
             .size(11.0)
             .strong()
             .color(ThemeTokens::TEXT_SECONDARY),
@@ -1199,7 +1215,7 @@ fn show_matching_observations(
             .inner_margin(Margin::same(8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                status_badge(ui, obs.kind.code(), col);
+                status_dot_label(ui, obs.kind.code(), col);
                 ui.add_space(3.0);
                 ui.add(egui::Label::new(RichText::new(&obs.title).strong().size(12.0)).wrap());
                 ui.add(

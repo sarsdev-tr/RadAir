@@ -11,8 +11,12 @@ use crate::state::{
 use crate::theme::ThemeTokens;
 use crate::ui::help_text::MetricHelpKey;
 use crate::ui::widgets::{
-    compact_copy_button, copy_text_with_notice, explain_banner, industrial_button, status_badge,
+    compact_copy_button, copy_text_with_notice, explain_banner, industrial_button,
+    status_dot_label, weighted_row,
 };
+
+const BSSID_COL_WEIGHTS: [f32; 8] = [0.75, 1.55, 1.80, 1.05, 0.70, 0.75, 1.15, 1.35];
+const STATION_COL_WEIGHTS: [f32; 7] = [1.65, 1.10, 1.15, 1.60, 1.40, 0.85, 1.10];
 
 pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     explain_banner(ui, state.config.explain_mode, MetricHelpKey::ViewNetworks);
@@ -39,7 +43,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             .map(|c| (c.stations.len(), c.clusters.len()))
     };
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if industrial_button(
             ui,
             "Physical AP Grouped (10-Nibble)",
@@ -57,6 +61,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             "Flat BSSID Table",
             state.networks_subview == NetworksSubView::FlatBssid,
         )
+        .on_hover_text("Flat sortable list of all observed BSSIDs across channels")
         .clicked()
         {
             state.networks_subview = NetworksSubView::FlatBssid;
@@ -115,42 +120,23 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         return;
     }
 
-    // Header Row (Exact 8 clickable sortable columns per DESIGN.md)
+    // Header Row (Exact 8 clickable sortable columns)
     egui::Frame::new()
         .fill(ThemeTokens::BG_ELEVATED)
         .stroke(Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE))
         .corner_radius(CornerRadius::ZERO)
         .inner_margin(Margin::symmetric(8, 5))
         .show(ui, |ui| {
-            ui.columns(8, |cols| {
-                hdr(&mut cols[0], state, NetworkSortColumn::Status, "STATUS");
-                hdr(
-                    &mut cols[1],
-                    state,
-                    NetworkSortColumn::Ssid,
-                    "SSID / AP NAME",
-                );
-                hdr(
-                    &mut cols[2],
-                    state,
-                    NetworkSortColumn::Bssid,
-                    "BSSID & VENDOR",
-                );
-                hdr(
-                    &mut cols[3],
-                    state,
-                    NetworkSortColumn::Channel,
-                    "CHANNEL (WIDTH)",
-                );
-                hdr(&mut cols[4], state, NetworkSortColumn::Phy, "PHY");
-                hdr(&mut cols[5], state, NetworkSortColumn::Rssi, "RSSI");
-                hdr(&mut cols[6], state, NetworkSortColumn::Security, "SECURITY");
-                hdr(
-                    &mut cols[7],
-                    state,
-                    NetworkSortColumn::Airtime,
-                    "AIRTIME / RETRY",
-                );
+            weighted_row(ui, 20.0, &BSSID_COL_WEIGHTS, |idx, col_ui| match idx {
+                0 => hdr(col_ui, state, NetworkSortColumn::Status, "Status"),
+                1 => hdr(col_ui, state, NetworkSortColumn::Ssid, "SSID / AP"),
+                2 => hdr(col_ui, state, NetworkSortColumn::Bssid, "BSSID & Vendor"),
+                3 => hdr(col_ui, state, NetworkSortColumn::Channel, "Channel"),
+                4 => hdr(col_ui, state, NetworkSortColumn::Phy, "PHY"),
+                5 => hdr(col_ui, state, NetworkSortColumn::Rssi, "RSSI"),
+                6 => hdr(col_ui, state, NetworkSortColumn::Security, "Security"),
+                7 => hdr(col_ui, state, NetworkSortColumn::Airtime, "Airtime / Retry"),
+                _ => {}
             });
         });
 
@@ -170,7 +156,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     let (clicked_bssid, copy_action) = egui::ScrollArea::vertical()
         .id_salt("networks_scroll")
         .auto_shrink([false, false])
-        .show_rows(ui, 44.0, rows.len(), |ui, row_range| {
+        .show_rows(ui, 46.0, rows.len(), |ui, row_range| {
             let mut clicked: Option<wifi_core::MacAddr> = None;
             let mut copy_req: Option<(&'static str, String)> = None;
             for vis_idx in row_range {
@@ -190,14 +176,15 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                             .stroke(Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE))
                             .inner_margin(Margin::symmetric(8, 4))
                             .show(ui, |ui| {
-                                ui.set_min_height(34.0);
-                                ui.set_max_height(34.0);
+                                ui.set_min_height(38.0);
+                                ui.set_max_height(38.0);
                                 ui.horizontal_centered(|ui| {
-                                    status_badge(
-                                        ui,
-                                        &format!("{count} SSID"),
-                                        ThemeTokens::ACCENT_PRIMARY,
-                                    );
+                                    let ssid_cnt_lbl = if count == 1 {
+                                        "1 SSID".to_owned()
+                                    } else {
+                                        format!("{count} SSIDs")
+                                    };
+                                    status_dot_label(ui, &ssid_cnt_lbl, ThemeTokens::ACCENT_PRIMARY);
                                     let ap_lbl = format!(
                                         "Physical Radio {key}  ·  CH {ch} ({})  ·  Total Airtime {airtime_pct:.1}%",
                                         band.label()
@@ -270,8 +257,9 @@ fn hdr(ui: &mut Ui, state: &mut RadAirState, col: NetworkSortColumn, text: &str)
     };
     let resp = ui
         .add(
-            egui::Label::new(RichText::new(label).size(10.5).strong().color(color))
-                .sense(Sense::click()),
+            egui::Label::new(RichText::new(label).size(11.0).strong().color(color))
+                .sense(Sense::click())
+                .truncate(),
         )
         .on_hover_text("Click to sort");
     if resp.clicked() {
@@ -288,7 +276,7 @@ fn draw_bssid_row(
     let mut copy_req: Option<(&'static str, String)> = None;
     let bssid_str = b.meta.bssid.to_string();
     let row_rect =
-        egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 44.0));
+        egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 46.0));
     let row_resp = ui.interact(
         row_rect,
         ui.make_persistent_id(("bssid_row", b.meta.bssid)),
@@ -327,186 +315,193 @@ fn draw_bssid_row(
         .corner_radius(CornerRadius::ZERO)
         .inner_margin(Margin::symmetric(8, 4))
         .show(ui, |ui| {
-            ui.set_min_height(34.0);
-            ui.set_max_height(34.0);
-            ui.columns(8, |cols| {
-                // 1. Status
-                cols[0].horizontal(|ui| {
+            weighted_row(ui, 38.0, &BSSID_COL_WEIGHTS, |idx, col_ui| match idx {
+                0 => {
                     let retry = b.counters.retry_pct();
                     if has_critical_obs || b.airtime_pct_of_channel > 50.0 || retry > 40.0 {
-                        status_badge(ui, "CRIT", ThemeTokens::STATUS_CRITICAL);
+                        status_dot_label(col_ui, "Crit", ThemeTokens::STATUS_CRITICAL)
+                            .on_hover_text("Critical channel utilization, retry, or WIDS alert");
                     } else if b.warning_count > 0 {
-                        status_badge(
-                            ui,
-                            &format!("WARN {}", b.warning_count),
+                        status_dot_label(
+                            col_ui,
+                            &format!("Warn {}", b.warning_count),
                             ThemeTokens::STATUS_WARNING,
-                        );
-                    } else {
-                        status_badge(ui, "OK", ThemeTokens::STATUS_HEALTHY);
-                    }
-                });
-
-                // 2. SSID / Hostname
-                let title = if let Some(ref host) = b.meta.ap_hostname {
-                    format!("{} [{}]", b.meta.ssid, host)
-                } else {
-                    b.meta.ssid.clone()
-                };
-                cols[1]
-                    .add(
-                        egui::Label::new(
-                            RichText::new(&title)
-                                .strong()
-                                .color(ThemeTokens::TEXT_PRIMARY),
                         )
-                        .truncate(),
-                    )
-                    .on_hover_text(&title);
-
-                // 3. BSSID & Vendor
-                cols[2].vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.horizontal(|ui| {
+                        .on_hover_text("RF/security warning alerts observed on this BSSID");
+                    } else {
+                        status_dot_label(col_ui, "OK", ThemeTokens::STATUS_HEALTHY);
+                    }
+                }
+                1 => {
+                    let title = if let Some(ref host) = b.meta.ap_hostname {
+                        format!("{} [{}]", b.meta.ssid, host)
+                    } else {
+                        b.meta.ssid.clone()
+                    };
+                    col_ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new(&title)
+                                    .strong()
+                                    .color(ThemeTokens::TEXT_PRIMARY),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&title);
+                }
+                2 => {
+                    col_ui.vertical(|ui| {
+                        ui.spacing_mut().interact_size.y = 15.0;
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&bssid_str)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(ThemeTokens::TEXT_SECONDARY),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&bssid_str);
+                            if compact_copy_button(ui, "Copy BSSID to clipboard") {
+                                copy_req = Some(("BSSID", bssid_str.clone()));
+                            }
+                        });
                         ui.add(
                             egui::Label::new(
-                                RichText::new(&bssid_str)
+                                RichText::new(&b.meta.vendor_short)
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(ThemeTokens::TEXT_MUTED),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&b.meta.vendor_short);
+                    });
+                }
+                3 => {
+                    let ch_line1 = format!("CH {} ({})", b.meta.channel, b.meta.band.label());
+                    let ch_line2 = format!("{} MHz", b.meta.channel_width_mhz);
+                    col_ui.vertical(|ui| {
+                        ui.spacing_mut().interact_size.y = 15.0;
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&ch_line1)
                                     .monospace()
                                     .size(11.0)
-                                    .color(ThemeTokens::TEXT_SECONDARY),
+                                    .color(ThemeTokens::band_color(b.meta.band)),
                             )
                             .truncate(),
                         );
-                        if compact_copy_button(ui, "Copy BSSID to clipboard") {
-                            copy_req = Some(("BSSID", bssid_str.clone()));
-                        }
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&ch_line2)
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(ThemeTokens::band_color(b.meta.band)),
+                            )
+                            .truncate(),
+                        );
                     });
-                    ui.add(
+                }
+                4 => {
+                    col_ui.add(
                         egui::Label::new(
-                            RichText::new(&b.meta.vendor_short)
+                            RichText::new(b.meta.max_phy.short_label())
                                 .monospace()
-                                .size(10.5)
-                                .color(ThemeTokens::TEXT_MUTED),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(&b.meta.vendor_short);
-                });
-
-                // 4. Channel & Width
-                let ch_line1 = format!("CH {} ({})", b.meta.channel, b.meta.band.label());
-                let ch_line2 = format!("{} MHz", b.meta.channel_width_mhz);
-                cols[3].vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&ch_line1)
-                                .monospace()
-                                .size(11.0)
-                                .color(ThemeTokens::band_color(b.meta.band)),
-                        )
-                        .truncate(),
-                    );
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&ch_line2)
-                                .monospace()
-                                .size(10.5)
-                                .color(ThemeTokens::band_color(b.meta.band)),
-                        )
-                        .truncate(),
-                    );
-                });
-
-                // 5. PHY
-                cols[4].add(
-                    egui::Label::new(
-                        RichText::new(b.meta.max_phy.short_label())
-                            .monospace()
-                            .size(11.5)
-                            .color(ThemeTokens::TEXT_PRIMARY),
-                    )
-                    .truncate(),
-                );
-
-                // 6. RSSI
-                let rssi_str = b
-                    .counters
-                    .avg_rssi_dbm()
-                    .map(|r| format!("{r} dBm"))
-                    .unwrap_or_else(|| "—".into());
-                let rssi_col = match b.counters.avg_rssi_dbm() {
-                    Some(r) if r >= -65 => ThemeTokens::STATUS_HEALTHY,
-                    Some(r) if r >= -78 => ThemeTokens::STATUS_WARNING,
-                    Some(_) => ThemeTokens::STATUS_CRITICAL,
-                    None => ThemeTokens::TEXT_MUTED,
-                };
-                cols[5].add(
-                    egui::Label::new(
-                        RichText::new(rssi_str)
-                            .monospace()
-                            .size(11.5)
-                            .color(rssi_col),
-                    )
-                    .truncate(),
-                );
-
-                // 7. Security & Amendments
-                let sec_lbl = b.meta.security.label();
-                let amends = b.meta.amendments.to_tags().join("/");
-                let sec_col = if b.meta.security.is_weak() {
-                    ThemeTokens::STATUS_WARNING
-                } else {
-                    ThemeTokens::TEXT_PRIMARY
-                };
-                cols[6].vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(sec_lbl).monospace().size(11.0).color(sec_col),
-                        )
-                        .truncate(),
-                    );
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&amends).monospace().size(10.5).color(sec_col),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(&amends);
-                });
-
-                // 8. Airtime % & Retry %
-                let air_line1 = format!(
-                    "{:.1}% ({:.1} ms)",
-                    b.airtime_pct_of_channel,
-                    b.counters.total_airtime_us as f64 / 1000.0
-                );
-                let air_line2 = format!(
-                    "Retry {:.1}% ({} pkt)",
-                    b.counters.retry_pct(),
-                    b.counters.packet_count
-                );
-                cols[7].vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&air_line1)
-                                .monospace()
-                                .size(11.0)
+                                .size(11.5)
                                 .color(ThemeTokens::TEXT_PRIMARY),
                         )
                         .truncate(),
                     );
-                    ui.add(
+                }
+                5 => {
+                    let rssi_str = b
+                        .counters
+                        .avg_rssi_dbm()
+                        .map(|r| format!("{r} dBm"))
+                        .unwrap_or_else(|| "—".into());
+                    let rssi_col = match b.counters.avg_rssi_dbm() {
+                        Some(r) if r >= -65 => ThemeTokens::STATUS_HEALTHY,
+                        Some(r) if r >= -78 => ThemeTokens::STATUS_WARNING,
+                        Some(_) => ThemeTokens::STATUS_CRITICAL,
+                        None => ThemeTokens::TEXT_MUTED,
+                    };
+                    col_ui.add(
                         egui::Label::new(
-                            RichText::new(&air_line2)
+                            RichText::new(rssi_str)
                                 .monospace()
-                                .size(10.5)
-                                .color(ThemeTokens::TEXT_SECONDARY),
+                                .size(11.5)
+                                .color(rssi_col),
                         )
                         .truncate(),
                     );
-                });
+                }
+                6 => {
+                    let sec_lbl = b.meta.security.label();
+                    let amends = b.meta.amendments.to_tags().join("/");
+                    let sec_col = if b.meta.security.is_weak() {
+                        ThemeTokens::STATUS_WARNING
+                    } else {
+                        ThemeTokens::TEXT_PRIMARY
+                    };
+                    col_ui.vertical(|ui| {
+                        ui.spacing_mut().interact_size.y = 15.0;
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(sec_lbl).monospace().size(11.0).color(sec_col),
+                            )
+                            .truncate(),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&amends).monospace().size(10.5).color(sec_col),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&amends);
+                    });
+                }
+                7 => {
+                    let air_line1 = format!(
+                        "{:.1}% ({:.1} ms)",
+                        b.airtime_pct_of_channel,
+                        b.counters.total_airtime_us as f64 / 1000.0
+                    );
+                    let air_line2 = format!(
+                        "Retry {:.1}% ({} pkt)",
+                        b.counters.retry_pct(),
+                        b.counters.packet_count
+                    );
+                    col_ui.vertical(|ui| {
+                        ui.spacing_mut().interact_size.y = 15.0;
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&air_line1)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(ThemeTokens::TEXT_PRIMARY),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&air_line1);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&air_line2)
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(ThemeTokens::TEXT_SECONDARY),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&air_line2);
+                    });
+                }
+                _ => {}
             });
         });
 
@@ -535,11 +530,12 @@ fn show_stations_and_clusters(ui: &mut Ui, state: &mut RadAirState) {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    status_badge(
-                        ui,
-                        &format!("{} IE CLUSTERS", clusters.len()),
-                        ThemeTokens::STATUS_WARNING,
-                    );
+                    let cluster_lbl = if clusters.len() == 1 {
+                        "1 IE Cluster".to_owned()
+                    } else {
+                        format!("{} IE Clusters", clusters.len())
+                    };
+                    status_dot_label(ui, &cluster_lbl, ThemeTokens::STATUS_WARNING);
                     ui.label(
                         RichText::new(
                             "Stations sharing identical Probe/Assoc structural IE fingerprints (possible MAC randomization):",
@@ -605,23 +601,21 @@ fn show_stations_and_clusters(ui: &mut Ui, state: &mut RadAirState) {
         .corner_radius(CornerRadius::ZERO)
         .inner_margin(Margin::symmetric(8, 5))
         .show(ui, |ui| {
-            ui.columns(7, |cols| {
-                for (idx, lbl) in [
-                    "STATION MAC / TYPE",
-                    "VENDOR (OUI)",
-                    "IE FINGERPRINT",
-                    "PROBED SSIDs",
-                    "ASSOCIATED APs",
-                    "PROBES / PKTS",
-                    "LAST CH / RSSI",
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    cols[idx].add(
+            let titles = [
+                "Station MAC",
+                "Vendor (OUI)",
+                "IE Fingerprint",
+                "Probed SSIDs",
+                "Associated APs",
+                "Probes / Pkts",
+                "Last CH / RSSI",
+            ];
+            weighted_row(ui, 20.0, &STATION_COL_WEIGHTS, |idx, col_ui| {
+                if let Some(&lbl) = titles.get(idx) {
+                    col_ui.add(
                         egui::Label::new(
                             RichText::new(lbl)
-                                .size(10.5)
+                                .size(11.0)
                                 .strong()
                                 .color(ThemeTokens::TEXT_SECONDARY),
                         )
@@ -668,115 +662,139 @@ fn show_stations_and_clusters(ui: &mut Ui, state: &mut RadAirState) {
                     .corner_radius(CornerRadius::ZERO)
                     .inner_margin(Margin::symmetric(8, 4))
                     .show(ui, |ui| {
-                        ui.set_min_height(26.0);
-                        ui.set_max_height(26.0);
-                        ui.columns(7, |cols| {
-                            cols[0].horizontal(|ui| {
-                                if sta.is_randomized_mac {
-                                    status_badge(ui, "LAA", ThemeTokens::STATUS_WARNING);
-                                } else {
-                                    status_badge(ui, "OUI", ThemeTokens::STATUS_HEALTHY);
-                                }
-                                let mac_lbl = sta.mac.to_string();
-                                ui.add(
+                        weighted_row(ui, 28.0, &STATION_COL_WEIGHTS, |idx, col_ui| match idx {
+                            0 => {
+                                col_ui.horizontal(|ui| {
+                                    let (mac_tag, mac_col, mac_tip) = if sta.is_randomized_mac {
+                                        (
+                                            "LAA",
+                                            ThemeTokens::STATUS_WARNING,
+                                            "Locally administered (randomized) MAC address",
+                                        )
+                                    } else {
+                                        (
+                                            "OUI",
+                                            ThemeTokens::STATUS_HEALTHY,
+                                            "Universal burned-in OUI MAC address",
+                                        )
+                                    };
+                                    status_dot_label(ui, mac_tag, mac_col).on_hover_text(mac_tip);
+                                    let mac_lbl = sta.mac.to_string();
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&mac_lbl)
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(ThemeTokens::TEXT_PRIMARY),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&mac_lbl);
+                                });
+                            }
+                            1 => {
+                                col_ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(&sta.vendor_short)
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(ThemeTokens::TEXT_SECONDARY),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&sta.vendor_short);
+                            }
+                            2 => {
+                                let fp_txt = sta.ie_fingerprint.as_deref().unwrap_or("—");
+                                col_ui.add(
                                     egui::Label::new(
-                                        RichText::new(&mac_lbl)
+                                        RichText::new(fp_txt)
                                             .monospace()
                                             .size(11.0)
-                                            .color(ThemeTokens::TEXT_PRIMARY),
+                                            .color(ThemeTokens::ACCENT_PRIMARY),
                                     )
                                     .truncate(),
-                                )
-                                .on_hover_text(&mac_lbl);
-                            });
-                            cols[1].add(
-                                egui::Label::new(
-                                    RichText::new(&sta.vendor_short)
-                                        .monospace()
-                                        .size(11.0)
-                                        .color(ThemeTokens::TEXT_SECONDARY),
-                                )
-                                .truncate(),
-                            );
-                            let fp_txt = sta.ie_fingerprint.as_deref().unwrap_or("—");
-                            cols[2].add(
-                                egui::Label::new(
-                                    RichText::new(fp_txt)
-                                        .monospace()
-                                        .size(11.0)
-                                        .color(ThemeTokens::ACCENT_PRIMARY),
-                                )
-                                .truncate(),
-                            );
-                            let probed = if sta.probed_ssids.is_empty() {
-                                if sta.broadcast_probe_count > 0 {
-                                    String::from("<Wildcard Probe>")
+                                );
+                            }
+                            3 => {
+                                let probed = if sta.probed_ssids.is_empty() {
+                                    if sta.broadcast_probe_count > 0 {
+                                        String::from("<Wildcard Probe>")
+                                    } else {
+                                        String::from("—")
+                                    }
                                 } else {
-                                    String::from("—")
-                                }
-                            } else {
-                                sta.probed_ssids
-                                    .iter()
-                                    .cloned()
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            };
-                            cols[3]
-                                .add(
+                                    sta.probed_ssids
+                                        .iter()
+                                        .cloned()
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                };
+                                col_ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(&probed)
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(ThemeTokens::TEXT_PRIMARY),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&probed);
+                            }
+                            4 => {
+                                let assoc = if sta.associated_bssids.is_empty() {
+                                    String::from("Unassociated")
+                                } else {
+                                    sta.associated_bssids
+                                        .iter()
+                                        .map(|b| b.to_string())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                };
+                                col_ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(&assoc)
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(ThemeTokens::TEXT_SECONDARY),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&assoc);
+                            }
+                            5 => {
+                                col_ui.add(
                                     egui::Label::new(
-                                        RichText::new(&probed)
+                                        RichText::new(format!(
+                                            "{} / {}",
+                                            sta.probe_req_count, sta.total_frames
+                                        ))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(ThemeTokens::TEXT_PRIMARY),
+                                    )
+                                    .truncate(),
+                                );
+                            }
+                            6 => {
+                                let rssi = sta
+                                    .last_rssi_dbm
+                                    .map(|r| format!("{r} dBm"))
+                                    .unwrap_or_else(|| "—".into());
+                                col_ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("CH {} · {rssi}", sta.last_channel))
                                             .monospace()
                                             .size(11.0)
-                                            .color(ThemeTokens::TEXT_PRIMARY),
+                                            .color(ThemeTokens::band_color(sta.last_band)),
                                     )
                                     .truncate(),
-                                )
-                                .on_hover_text(&probed);
-                            let assoc = if sta.associated_bssids.is_empty() {
-                                String::from("Unassociated")
-                            } else {
-                                sta.associated_bssids
-                                    .iter()
-                                    .map(|b| b.to_string())
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            };
-                            cols[4]
-                                .add(
-                                    egui::Label::new(
-                                        RichText::new(&assoc)
-                                            .monospace()
-                                            .size(10.5)
-                                            .color(ThemeTokens::TEXT_SECONDARY),
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(&assoc);
-                            cols[5].add(
-                                egui::Label::new(
-                                    RichText::new(format!(
-                                        "{} / {}",
-                                        sta.probe_req_count, sta.total_frames
-                                    ))
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(ThemeTokens::TEXT_PRIMARY),
-                                )
-                                .truncate(),
-                            );
-                            let rssi = sta
-                                .last_rssi_dbm
-                                .map(|r| format!("{r} dBm"))
-                                .unwrap_or_else(|| "—".into());
-                            cols[6].add(
-                                egui::Label::new(
-                                    RichText::new(format!("CH {} · {rssi}", sta.last_channel))
-                                        .monospace()
-                                        .size(11.0)
-                                        .color(ThemeTokens::band_color(sta.last_band)),
-                                )
-                                .truncate(),
-                            );
+                                );
+                            }
+                            _ => {}
                         });
                     });
                 if row_resp.clicked() {
