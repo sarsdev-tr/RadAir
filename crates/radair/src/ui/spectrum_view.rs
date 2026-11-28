@@ -13,7 +13,7 @@ use crate::state::{RadAirState, SelectedEntity};
 use crate::theme::ThemeTokens;
 use crate::ui::help_text::{MetricHelpKey, help_text};
 use crate::ui::widgets::{
-    confidence_badge, explain_banner, industrial_button, status_badge, truncate_label,
+    confidence_badge, explain_banner, industrial_button, status_dot_label, truncate_label,
 };
 
 /// Computes the IEEE 802.11 center frequency in MHz for `(band, channel)`.
@@ -198,14 +198,21 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             &format!("2.4 GHz ({count_24})"),
             band == Band::Band24Ghz,
         )
+        .on_hover_text("Inspect 2.4 GHz channel overlap and RSSI spectral envelope")
         .clicked()
         {
             state.spectrum_band = Band::Band24Ghz;
         }
-        if industrial_button(ui, &format!("5 GHz ({count_5})"), band == Band::Band5Ghz).clicked() {
+        if industrial_button(ui, &format!("5 GHz ({count_5})"), band == Band::Band5Ghz)
+            .on_hover_text("Inspect 5 GHz UNII channel overlap and RSSI spectral envelope")
+            .clicked()
+        {
             state.spectrum_band = Band::Band5Ghz;
         }
-        if industrial_button(ui, &format!("6 GHz ({count_6})"), band == Band::Band6Ghz).clicked() {
+        if industrial_button(ui, &format!("6 GHz ({count_6})"), band == Band::Band6Ghz)
+            .on_hover_text("Inspect 6 GHz channel overlap and RSSI spectral envelope")
+            .clicked()
+        {
             state.spectrum_band = Band::Band6Ghz;
         }
         ui.separator();
@@ -369,6 +376,25 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         {
             label_y = (label_y - 13.0).max(plot.min.y + 12.0);
         }
+        if placed_labels
+            .iter()
+            .any(|&(px, py)| (px - cx).abs() < 95.0 && (py - label_y).abs() < 12.0)
+        {
+            let mut down_y = (y_top + 10.0).min(plot.max.y - 6.0);
+            while placed_labels
+                .iter()
+                .any(|&(px, py)| (px - cx).abs() < 95.0 && (py - down_y).abs() < 12.0)
+                && down_y < plot.max.y - 13.0
+            {
+                down_y += 13.0;
+            }
+            if !placed_labels
+                .iter()
+                .any(|&(px, py)| (px - cx).abs() < 95.0 && (py - down_y).abs() < 12.0)
+            {
+                label_y = down_y;
+            }
+        }
         placed_labels.push((cx, label_y));
         painter.text(
             Pos2::new(cx, label_y),
@@ -382,7 +408,8 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             },
         );
 
-        let hit_rect = Rect::from_min_max(Pos2::new(x_l, y_top - 12.0), Pos2::new(x_r, y_bot));
+        let hit_top = (y_top - 12.0).min(label_y - 12.0).max(plot.min.y);
+        let hit_rect = Rect::from_min_max(Pos2::new(x_l, hit_top), Pos2::new(x_r, y_bot));
         let tip = format!(
             "{} ({})\nCH {} ({} MHz) · {:.0} dBm · Airtime {:.1}% · Retry {:.1}%",
             b.meta.ssid,
@@ -438,9 +465,13 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     }
 
     ui.columns(2, |cols| {
+        let bottom_h = cols[0].available_height().max(160.0);
+        let overlap_h = (bottom_h * 0.46).clamp(90.0, 220.0);
+        let unexp_h = (bottom_h - overlap_h - 48.0).max(80.0);
+
         cols[0].label(
             RichText::new(format!(
-                "CHANNEL OVERLAP MATRIX — {} (CCI / ACI)",
+                "Channel Overlap Matrix — {} (CCI / ACI)",
                 band.label()
             ))
             .size(11.0)
@@ -450,7 +481,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         cols[0].add_space(4.0);
         egui::ScrollArea::vertical()
             .id_salt("spectrum_overlap_scroll")
-            .max_height(155.0)
+            .max_height(overlap_h)
             .auto_shrink([false, false])
             .show(&mut cols[0], |ui| {
                 for row in &overlap_rows {
@@ -461,27 +492,33 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                     } else {
                         ThemeTokens::STATUS_HEALTHY
                     };
+                    let metrics_txt = format!(
+                        "CCI: {} BSSIDs · ACI Overlap: {} · Util: {:.1}% · Peak: {}",
+                        row.cci_bssids,
+                        row.aci_overlapping_bssids,
+                        row.utilization_pct,
+                        row.peak_rssi_dbm
+                            .map(|r| format!("{r} dBm"))
+                            .unwrap_or_else(|| "—".into())
+                    );
                     egui::Frame::new()
                         .fill(ThemeTokens::BG_PANEL)
                         .stroke(Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE))
                         .inner_margin(Margin::symmetric(8, 4))
                         .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                status_badge(ui, &format!("CH {}", row.channel), sev_col);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "CCI: {} BSSIDs · ACI Overlap: {} · Util: {:.1}% · Peak: {}",
-                                        row.cci_bssids,
-                                        row.aci_overlapping_bssids,
-                                        row.utilization_pct,
-                                        row.peak_rssi_dbm
-                                            .map(|r| format!("{r} dBm"))
-                                            .unwrap_or_else(|| "—".into())
-                                    ))
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(ThemeTokens::TEXT_PRIMARY),
-                                );
+                                status_dot_label(ui, &format!("CH {}", row.channel), sev_col);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&metrics_txt)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(ThemeTokens::TEXT_PRIMARY),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&metrics_txt);
                             });
                         });
                 }
@@ -490,7 +527,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         cols[0].add_space(6.0);
         cols[0]
             .label(
-                RichText::new("UNEXPLAINED OCCUPANCY (AP QBSS LOAD - COMPUTED AIRTIME)")
+                RichText::new("Unexplained Occupancy (AP QBSS Load − Computed Airtime)")
                     .size(11.0)
                     .strong()
                     .color(ThemeTokens::TEXT_SECONDARY),
@@ -517,6 +554,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         } else {
             egui::ScrollArea::vertical()
                 .id_salt("spectrum_unexplained_scroll")
+                .max_height(unexp_h)
                 .auto_shrink([false, false])
                 .show(&mut cols[0], |ui| {
                     for row in display_rows {
@@ -527,8 +565,9 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                             .stroke(Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE))
                             .inner_margin(Margin::symmetric(8, 4))
                             .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
                                 ui.horizontal_wrapped(|ui| {
-                                    status_badge(
+                                    status_dot_label(
                                         ui,
                                         &format!("CH {} ({})", row.channel, row.band.label()),
                                         ThemeTokens::ACCENT_PRIMARY,
@@ -553,7 +592,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         }
 
         cols[1].label(
-            RichText::new("RSSI & AIRTIME TIME-SERIES (SELECTED BSSID / CHANNEL)")
+            RichText::new("RSSI & Airtime Time-Series (Selected BSSID / Channel)")
                 .size(11.0)
                 .strong()
                 .color(ThemeTokens::TEXT_SECONDARY),

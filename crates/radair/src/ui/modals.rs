@@ -35,10 +35,14 @@ pub fn show_all_modals(ctx: &egui::Context, state: &mut RadAirState) {
 }
 
 fn show_about_modal(ctx: &egui::Context, state: &mut RadAirState) {
+    let mut open = state.show_about_modal;
+    let mut close_clicked = false;
     egui::Window::new("About RadAir")
+        .open(&mut open)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .collapsible(false)
         .resizable(false)
-        .default_width(470.0)
+        .default_width(480.0)
         .show(ctx, |ui| {
             ui.label(
                 RichText::new(format!(
@@ -71,28 +75,60 @@ fn show_about_modal(ctx: &egui::Context, state: &mut RadAirState) {
                 .color(ThemeTokens::TEXT_SECONDARY),
             );
             ui.add_space(8.0);
-            if industrial_button(ui, "Close (Esc)", false).clicked() {
-                state.show_about_modal = false;
+            ui.label(
+                RichText::new("Keyboard Shortcuts")
+                    .size(11.0)
+                    .strong()
+                    .color(ThemeTokens::TEXT_SECONDARY),
+            );
+            ui.label(
+                RichText::new(
+                    "Ctrl+O: Open trace   ·   Ctrl+F: Focus filter   ·   1–5: Switch view\n\
+                     Space: Live capture start/stop   ·   Backspace: Treemap up   ·   Esc: Close drawer/dialog",
+                )
+                .monospace()
+                .size(11.0)
+                .color(ThemeTokens::TEXT_PRIMARY),
+            );
+            ui.add_space(8.0);
+            if industrial_button(ui, "Close", false)
+                .on_hover_text("Close dialog (Esc)")
+                .clicked()
+            {
+                close_clicked = true;
             }
         });
+    state.show_about_modal = open && !close_clicked;
 }
 
 fn show_filter_help_modal(ctx: &egui::Context, state: &mut RadAirState) {
-    egui::Window::new("Filter DSL v2 Reference (Ctrl+F)")
+    let mut open = state.show_filter_help;
+    let mut close_clicked = false;
+    egui::Window::new("Filter DSL v2 Reference")
+        .open(&mut open)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .collapsible(false)
         .resizable(false)
-        .default_width(480.0)
+        .default_width(500.0)
         .show(ctx, |ui| {
             ui.label(RichText::new(FILTER_DSL_HELP).monospace().size(11.5));
             ui.add_space(6.0);
-            if industrial_button(ui, "Close (Esc)", false).clicked() {
-                state.show_filter_help = false;
+            if industrial_button(ui, "Close", false)
+                .on_hover_text("Close dialog (Esc)")
+                .clicked()
+            {
+                close_clicked = true;
             }
         });
+    state.show_filter_help = open && !close_clicked;
 }
 
 fn show_wpa_modal(ctx: &egui::Context, state: &mut RadAirState) {
+    let mut open = state.show_wpa_modal;
+    let mut close_clicked = false;
     egui::Window::new("WPA2/WPA3 Keyring (CCMP / GCMP-128 / GCMP-256)")
+        .open(&mut open)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .collapsible(false)
         .resizable(false)
         .default_width(500.0)
@@ -111,12 +147,15 @@ fn show_wpa_modal(ctx: &egui::Context, state: &mut RadAirState) {
                 .size(11.0)
                 .color(ThemeTokens::TEXT_SECONDARY),
             );
-            ui.add(
+            let wpa_edit = ui.add(
                 TextEdit::singleline(&mut state.wpa_psk_input)
-                    .desired_width(380.0)
+                    .desired_width(420.0)
                     .hint_text("Corp-WiFi:secretpass123")
                     .font(egui::TextStyle::Monospace),
             );
+            if wpa_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                state.apply_wpa_psk();
+            }
             if let Some(ref err) = state.wpa_modal_error {
                 ui.label(
                     RichText::new(err)
@@ -134,22 +173,36 @@ fn show_wpa_modal(ctx: &egui::Context, state: &mut RadAirState) {
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if industrial_button(ui, "Apply Key", true).clicked() {
+                if industrial_button(ui, "Apply Key", true)
+                    .on_hover_text("Apply passphrase or key entries (Enter)")
+                    .clicked()
+                {
                     state.apply_wpa_psk();
                 }
-                if industrial_button(ui, "Clear Keys", false).clicked() {
+                if industrial_button(ui, "Clear Keys", false)
+                    .on_hover_text("Remove all configured decryption keys")
+                    .clicked()
+                {
                     state.wpa_psk_input.clear();
                     state.apply_wpa_psk();
                 }
-                if industrial_button(ui, "Close (Esc)", false).clicked() {
-                    state.show_wpa_modal = false;
+                if industrial_button(ui, "Close", false)
+                    .on_hover_text("Close dialog (Esc)")
+                    .clicked()
+                {
+                    close_clicked = true;
                 }
             });
         });
+    state.show_wpa_modal = open && !close_clicked;
 }
 
 fn show_remote_modal(ctx: &egui::Context, state: &mut RadAirState) {
+    let mut open = state.show_remote_modal;
+    let mut close_clicked = false;
     egui::Window::new("Remote 802.11 Sensor (SSH / TCP / Pipe)")
+        .open(&mut open)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .collapsible(false)
         .resizable(false)
         .default_width(470.0)
@@ -160,12 +213,15 @@ fn show_remote_modal(ctx: &egui::Context, state: &mut RadAirState) {
                 )
                 .size(12.0),
             );
-            ui.add(
+            let remote_edit = ui.add(
                 TextEdit::singleline(&mut state.remote_sensor_input)
                     .desired_width(440.0)
                     .hint_text("ssh://root@192.168.1.50/wlan0@36  or  tcp://127.0.0.1:5555")
                     .font(egui::TextStyle::Monospace),
             );
+            if remote_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                state.start_remote_capture();
+            }
             ui.label(
                 RichText::new(
                     "Examples (separate multiple sensors with ';' to merge streams simultaneously):\n\
@@ -195,18 +251,29 @@ fn show_remote_modal(ctx: &egui::Context, state: &mut RadAirState) {
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if industrial_button(ui, "Connect & Stream", true).clicked() {
+                if industrial_button(ui, "Connect & Stream", true)
+                    .on_hover_text("Connect and begin streaming remote Radiotap frames (Enter)")
+                    .clicked()
+                {
                     state.start_remote_capture();
                 }
-                if industrial_button(ui, "Close (Esc)", false).clicked() {
-                    state.show_remote_modal = false;
+                if industrial_button(ui, "Close", false)
+                    .on_hover_text("Close dialog (Esc)")
+                    .clicked()
+                {
+                    close_clicked = true;
                 }
             });
         });
+    state.show_remote_modal = open && !close_clicked;
 }
 
 fn show_diff_modal(ctx: &egui::Context, state: &mut RadAirState) {
+    let mut open = state.show_diff_modal;
+    let mut close_clicked = false;
     egui::Window::new("Before / After RF Trace Diff")
+        .open(&mut open)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .collapsible(false)
         .resizable(true)
         .default_width(640.0)
@@ -236,27 +303,36 @@ fn show_diff_modal(ctx: &egui::Context, state: &mut RadAirState) {
             }
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                if industrial_button(ui, "Compare File...", true).clicked()
+                if industrial_button(ui, "Compare File…", true)
+                    .on_hover_text("Select an After .pcap/.pcapng trace to compare against baseline")
+                    .clicked()
                     && let Some(path) = rfd::FileDialog::new()
                         .add_filter("802.11 Capture", &["pcapng", "pcap", "cap"])
                         .pick_file()
                 {
                     state.compare_against_file(&path);
                 }
-                if industrial_button(ui, "Compare vs Sample", false).clicked() {
+                if industrial_button(ui, "Compare vs Sample", false)
+                    .on_hover_text("Compare baseline against the built-in sample capture")
+                    .clicked()
+                {
                     state.compare_against_sample();
                 }
                 let export_clicked = ui
                     .add_enabled_ui(state.diff_report.is_some(), |ui| {
-                        industrial_button(ui, "Export Markdown", false).clicked()
+                        industrial_button(ui, "Export Markdown", false)
+                            .on_hover_text("Save Before / After diff summary as Markdown")
+                            .clicked()
                     })
                     .inner;
                 if export_clicked {
                     state.export_diff_markdown();
                 }
-                if industrial_button(ui, "Close (Esc)", false).clicked() {
-                    state.cancel_diff_worker();
-                    state.show_diff_modal = false;
+                if industrial_button(ui, "Close", false)
+                    .on_hover_text("Close dialog (Esc)")
+                    .clicked()
+                {
+                    close_clicked = true;
                 }
             });
 
@@ -309,8 +385,8 @@ fn show_diff_modal(ctx: &egui::Context, state: &mut RadAirState) {
                     .color(ThemeTokens::TEXT_SECONDARY),
                 );
                 ui.add_space(6.0);
-                egui::ScrollArea::vertical()
-                    .max_height(260.0)
+                egui::ScrollArea::both()
+                    .max_height(280.0)
                     .show(ui, |ui| {
                         for ch in &report.channels {
                             ui.label(
@@ -331,7 +407,7 @@ fn show_diff_modal(ctx: &egui::Context, state: &mut RadAirState) {
                         }
                         render_diff_list(
                             ui,
-                            "ADDED BSSIDs:",
+                            "Added BSSIDs",
                             ThemeTokens::ACCENT_PRIMARY,
                             "+",
                             &report.added_bssids,
@@ -341,7 +417,7 @@ fn show_diff_modal(ctx: &egui::Context, state: &mut RadAirState) {
                         );
                         render_diff_list(
                             ui,
-                            "REMOVED BSSIDs:",
+                            "Removed BSSIDs",
                             ThemeTokens::TEXT_SECONDARY,
                             "-",
                             &report.removed_bssids,
@@ -351,7 +427,7 @@ fn show_diff_modal(ctx: &egui::Context, state: &mut RadAirState) {
                         );
                         render_diff_list(
                             ui,
-                            "RESOLVED FINDINGS:",
+                            "Resolved Findings",
                             ThemeTokens::STATUS_HEALTHY,
                             "-",
                             &report.resolved_observations,
@@ -361,7 +437,7 @@ fn show_diff_modal(ctx: &egui::Context, state: &mut RadAirState) {
                         );
                         render_diff_list(
                             ui,
-                            "NEW FINDINGS:",
+                            "New Findings",
                             ThemeTokens::STATUS_WARNING,
                             "+",
                             &report.new_observations,
@@ -372,6 +448,11 @@ fn show_diff_modal(ctx: &egui::Context, state: &mut RadAirState) {
                     });
             }
         });
+    let next_open = open && !close_clicked;
+    if !next_open {
+        state.cancel_diff_worker();
+    }
+    state.show_diff_modal = next_open;
 }
 
 #[allow(clippy::too_many_arguments)]
