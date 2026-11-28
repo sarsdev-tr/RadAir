@@ -1751,10 +1751,7 @@ pub(crate) fn sudo_list_grants_nopass_for_exe(list_stdout: &str, exe: &std::path
         let mut nopass_active = false;
         for mut spec in after_runas.split(',') {
             spec = spec.trim();
-            loop {
-                let Some(tag) = SUDO_TAGS.iter().copied().find(|t| spec.starts_with(t)) else {
-                    break;
-                };
+            while let Some(tag) = SUDO_TAGS.iter().copied().find(|t| spec.starts_with(t)) {
                 if tag == "NOPASSWD:" {
                     nopass_active = true;
                 } else if tag == "PASSWD:" {
