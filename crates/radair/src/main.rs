@@ -323,7 +323,7 @@ impl eframe::App for RadAirApp {
                 ui::top_bar::show(ui, &mut self.state);
             });
 
-        // Zone 4: 24px Status Footer
+        // Zone 4: 26px Status Footer
         egui::TopBottomPanel::bottom("status_footer")
             .exact_height(26.0)
             .frame(
