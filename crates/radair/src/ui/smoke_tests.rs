@@ -47,7 +47,7 @@ fn run_single_frame_with_mods(
             });
         if state.analyzer.store.bucket_count() > 0 {
             egui::TopBottomPanel::top("timeline_scrubber")
-                .exact_height(56.0)
+                .exact_height(60.0)
                 .show(ctx, |ui| {
                     ui::timeline::show(ui, state);
                 });

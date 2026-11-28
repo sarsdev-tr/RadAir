@@ -336,10 +336,10 @@ impl eframe::App for RadAirApp {
                 ui::status_footer::show(ui, &mut self.state);
             });
 
-        // Zone 2: 56px Time-Bucket Scrubber (visible when data is loaded)
+        // Zone 2: 60px Time-Bucket Scrubber (visible when data is loaded)
         if self.state.analyzer.store.bucket_count() > 0 {
             egui::TopBottomPanel::top("timeline_scrubber")
-                .exact_height(56.0)
+                .exact_height(60.0)
                 .frame(
                     egui::Frame::new()
                         .fill(ThemeTokens::BG_PANEL)
