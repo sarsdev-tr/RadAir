@@ -5,7 +5,7 @@ use egui::{CornerRadius, Margin, RichText, Stroke, Ui};
 
 use crate::state::RadAirState;
 use crate::theme::ThemeTokens;
-use crate::ui::widgets::{industrial_button, primary_button, status_badge};
+use crate::ui::widgets::{industrial_button, primary_button, status_dot_label};
 
 pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     egui::ScrollArea::vertical()
@@ -28,7 +28,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                         ui.set_width((card_w - 48.0).max(272.0));
                         ui.vertical(|ui| {
                 ui.label(
-                    RichText::new("802.11 AIRTIME, TREEMAP & 0xDD FORENSICS STUDIO")
+                    RichText::new("802.11 Airtime, Treemap & 0xDD Forensics")
                         .strong()
                         .size(16.0)
                         .color(ThemeTokens::TEXT_PRIMARY),
@@ -51,10 +51,17 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                         "Load Sample Trace ({} Frames)",
                         wifi_core::synth_pcap::SAMPLE_PACKET_COUNT
                     );
-                    if primary_button(ui, &sample_btn_label, 36.0).clicked() {
+                    if primary_button(ui, &sample_btn_label, 36.0)
+                        .on_hover_text(
+                            "Load built-in synthetic 802.11 capture with RF congestion, WIDS alerts, IE clusters, and WPA2-PSK frames",
+                        )
+                        .clicked()
+                    {
                         state.load_sample_capture();
                     }
-                    if industrial_button(ui, "Open .pcap / .pcapng (Ctrl+O)", false).clicked()
+                    if industrial_button(ui, "Open .pcap / .pcapng", false)
+                        .on_hover_text("Open a local .pcap, .pcapng, or .cap capture file (Ctrl+O)")
+                        .clicked()
                         && let Some(path) = rfd::FileDialog::new()
                             .add_filter("802.11 Capture", &["pcapng", "pcap", "cap"])
                             .pick_file()
@@ -71,6 +78,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                         let clicked = ui
                             .add_enabled_ui(can_capture, |ui| {
                                 industrial_button(ui, "Start Live Monitor Capture", false)
+                                    .on_hover_text("Start live 802.11 capture in Monitor Mode on the selected interface")
                                     .on_disabled_hover_text(disabled_note)
                                     .clicked()
                             })
@@ -80,6 +88,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                         }
                     }
                     if industrial_button(ui, "Remote Sensor (SSH / TCP)", state.show_remote_modal)
+                        .on_hover_text("Stream live Radiotap frames from a remote Linux sensor or FIFO pipe")
                         .clicked()
                     {
                         state.show_remote_modal = true;
@@ -89,12 +98,15 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                 ui.add_space(20.0);
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("DETECTED WIRELESS INTERFACES")
-                            .size(11.0)
+                        RichText::new("Wireless Interfaces")
+                            .size(11.5)
                             .strong()
                             .color(ThemeTokens::TEXT_SECONDARY),
                     );
-                    if industrial_button(ui, "Refresh", false).clicked() {
+                    if industrial_button(ui, "Refresh", false)
+                        .on_hover_text("Re-scan available wireless adapters and Monitor Mode support")
+                        .clicked()
+                    {
                         state.refresh_adapters();
                     }
                 });
@@ -105,6 +117,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                     .stroke(Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE))
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         if state.adapters.is_empty() {
                             ui.label(
                                 RichText::new(
@@ -115,7 +128,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                             );
                         } else {
                             for (i, ad) in state.adapters.iter().enumerate() {
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     let selected = i == state.selected_adapter_idx;
                                     if ui
                                         .radio(selected, RichText::new(&ad.description).strong())
@@ -125,18 +138,22 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                                     }
                                     if ad.monitor_supported {
                                         if ad.status_note.contains("Experimental") {
-                                            status_badge(
+                                            status_dot_label(
                                                 ui,
-                                                "EXPERIMENTAL",
+                                                "Experimental",
                                                 ThemeTokens::STATUS_WARNING,
                                             );
                                         } else {
-                                            status_badge(ui, "READY", ThemeTokens::STATUS_HEALTHY);
+                                            status_dot_label(
+                                                ui,
+                                                "Ready",
+                                                ThemeTokens::STATUS_HEALTHY,
+                                            );
                                         }
                                     } else {
-                                        status_badge(
+                                        status_dot_label(
                                             ui,
-                                            "OFFLINE ONLY",
+                                            "Offline only",
                                             ThemeTokens::STATUS_WARNING,
                                         );
                                     }
@@ -149,15 +166,20 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                                         );
                                     }
                                 });
-                                ui.label(
-                                    RichText::new(format!(
-                                        "   ID: {}  |  {}",
-                                        ad.id_guid, ad.status_note
-                                    ))
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(ThemeTokens::TEXT_MUTED),
-                                );
+                                ui.indent(("adapter_meta", i), |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "ID: {}  |  {}",
+                                                ad.id_guid, ad.status_note
+                                            ))
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(ThemeTokens::TEXT_MUTED),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
                                 ui.add_space(4.0);
                             }
                         }
@@ -166,8 +188,8 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                 if !state.config.recent_files.is_empty() {
                     ui.add_space(16.0);
                     ui.label(
-                        RichText::new("RECENT TRACES")
-                            .size(11.0)
+                        RichText::new("Recent Traces")
+                            .size(11.5)
                             .strong()
                             .color(ThemeTokens::TEXT_SECONDARY),
                     );
