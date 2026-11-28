@@ -1,6 +1,6 @@
-# RadAir `v0.4.1` consolidated cross-platform and field test report
+# RadAir `v0.4.2` consolidated cross-platform and field test report
 
-This standalone, GitHub-ready verification report consolidates **all offline, desktop GUI, live monitor-mode, competitor benchmark, and residential over-the-air field tests** executed across **Linux (`x86_64`)**, **Windows 11 (`AMD64`)**, and **macOS Sequoia (`arm64`, Apple M2)**. (Platform GUI/field hardware runs below retain their verified `v0.1.0-beta.1` measurements alongside updated `v0.4.1` workspace, UI smoke, CI gates, and Linux `MT7612U` live runs.)
+This standalone, GitHub-ready verification report consolidates **all offline, desktop GUI, live monitor-mode, competitor benchmark, and residential over-the-air field tests** executed across **Linux (`x86_64`)**, **Windows 11 (`AMD64`)**, and **macOS Sequoia (`arm64`, Apple M2)**. (Platform GUI/field hardware runs below retain their verified `v0.1.0-beta.1` measurements alongside updated `v0.4.2` workspace, UI smoke, CI gates, and Linux `MT7612U` live runs.)
 
 > **Privacy & Reproducibility Guarantee:** All live residential captures (`86,591` frames on Linux `MT7612U`) were analyzed with `--anonymize-macs radair-field-2026 --keep-oui --deterministic`. No real household/neighbor SSIDs or un-anonymized individual MAC addresses appear anywhere in this document or repository.
 
@@ -10,7 +10,7 @@ This standalone, GitHub-ready verification report consolidates **all offline, de
 
 | Verification Domain | Status | Primary Evidence |
 | :--- | :---: | :--- |
-| **Workspace Tests & Lints** | **PASS** | **`197 / 197`** unit, UI smoke (`1440x860` + `1024x640`), seeded adversarial smoke, & golden CLI tests across workspace binaries (`0` failed, `0` ignored); `0` Clippy warnings (Linux + `x86_64-pc-windows-gnu`); `0` rustdoc warnings |
+| **Workspace Tests & Lints** | **PASS** | **`199 / 199`** unit, UI smoke (`1440x860`, `1024x640`, `1024x260`), seeded adversarial smoke, & golden CLI tests across workspace binaries (`0` failed, `0` ignored); `0` Clippy warnings (Linux + `x86_64-pc-windows-gnu`); `0` rustdoc warnings |
 | **License & Distribution Hygiene** | **PASS** | `GPL-3.0-or-later`, **`383`** workspace/third-party packages audited (`LICENSE AUDIT PASSED`), strict ASCII docs/scripts, `0` privacy leaks |
 | **Airtime Calibration (`tshark 4.2.2` & `4.6.10`)** | **PASS** | `sample_capture.pcapng` (`3,156` frames): **`0.00 us` MAE** (`0.00%`) across `11a`, `11b`, `11n`; What-If **`0.01 pp`** error; Vendor-IE **`0.00%` static FPR** |
 | **Linux Live Monitor (`MT7612U`)** | **VERIFIED** | `v0.2.1` `wlx90de80b6a540` `pkexec` `--hop all` (`131` frames, `8` CHs) + `radair-sensor` `--hop 5g` (`2x4 s`, `403` frames); `CH 6`/`CH 36` `9.9-13.9 MiB` RSS, `<0.2 s` CPU; automatic `managed` restoration |
@@ -96,6 +96,11 @@ Anonymized over-the-air residential captures on Linux `MT7612U` (`86,591` frames
 ---
 
 ## 7. Release fixes and unverified hardware scope
+
+### Fixes verified for `v0.4.2` (`199 / 199` workspace tests)
+1. Remote SSH watchdog and `sudoers` precedence (`wifi-capture`): Duplicated SSH stdin onto descriptor `3` (`exec 3<&0`), closed descriptor `3` in `tcpdump` and hopper subshells (`3<&-`), switched watchdog reads to `cat <&3`, cleared traps inside `cleanup()`, passed `ssh -T`, increased teardown timeout to `1200ms`, added a live Unix shell watchdog regression test, and fixed `sudo_list_grants_nopass_for_exe` to apply `sudoers` last-match-wins semantics.
+2. Core decryption and WIDS accuracy (`wifi-core`): Guarded `Wpa2Decryptor::try_decrypt_frame_with_cipher` pairwise TK fallback with `!is_group_frame`, skipped already-tried `(bssid, sta)` pairs, and excluded non-LAA `SecurityLevel::Unknown` sibling BSSIDs from mixed `EvilTwinSuspect` conflict emission.
+3. UI layout, reference script, and release packaging (`radair`, `scripts/`, `.github/`): Fixed first-click one-frame dissector overflow and `40.0` short-viewport height floor in `packets_view.rs`, cached `critical_bssids` inside `NetworkRowsCache`, keyed `scripts/compare_reference.py` `--qbss` lookups on `(sec, band, ch)` with `rel_ts_us`, pinned `cargo-bundle` `0.12.0`, refreshed `.deb` `Installed-Size`, switched `CHANGELOG.md` extraction to literal prefix matching, and recaptured the fullscreen `1920x1080` `17_modal_about_license.png` screenshot.
 
 ### Fixes verified for `v0.4.1` (`197 / 197` workspace tests)
 1. Core PHY, WIDS, and decryption (`wifi-core`): Added `40 MHz` VHT and `16`-stream EHT airtime lookups, excluded `SecurityLevel::Unknown` from security mismatch alerts, retained channel `0` BSSIDs, preserved confirmed security flags across truncated IEs, restricted raw EAPOL decryption checks to unicast MPDUs (`<= 1024` bytes), bounded `anonymize_macs_in_text` octet boundaries, indexed dwell occupancy lookup, and added NIST SP 800-38D AES-GCM, IEEE 802.11i PRF-384, and OpenSSL AES-CCM test vectors.

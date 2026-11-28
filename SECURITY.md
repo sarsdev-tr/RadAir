@@ -6,8 +6,8 @@ Security updates apply to the `0.4.x` release line:
 
 | Version | Supported |
 | :--- | :--- |
-| `0.4.1` | Yes |
-| `< 0.4.1` | Upgrade to latest |
+| `0.4.2` | Yes |
+| `< 0.4.2` | Upgrade to latest |
 
 ## Reporting a vulnerability
 
