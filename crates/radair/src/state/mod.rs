@@ -192,6 +192,7 @@ pub(crate) struct NetworkRowsCache {
     pub sort_column: NetworkSortColumn,
     pub sort_descending: bool,
     pub rows: Vec<NetworkRow>,
+    pub critical_bssids: std::collections::BTreeSet<wifi_core::MacAddr>,
 }
 
 /// Cached output of `simulate_what_if` + re-evaluated observations so 60 FPS UI repaints
@@ -943,6 +944,7 @@ impl RadAirState {
                 sort_column,
                 sort_descending,
                 rows,
+                critical_bssids,
             });
         }
     }
