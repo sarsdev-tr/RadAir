@@ -50,15 +50,6 @@ pub enum CaptureMode {
     Monitor,
 }
 
-impl CaptureMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            CaptureMode::Normal => "Normal (Station)",
-            CaptureMode::Monitor => "Monitor (802.11 Raw)",
-        }
-    }
-}
-
 /// Discovered wireless interface reported by the host OS API.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WirelessAdapter {

@@ -848,7 +848,7 @@ impl PcapNgRingWriter {
         max_files: usize,
     ) -> Self {
         let base = base_name.into();
-        let initial_seq = scan_max_ring_seq(&dir, &base);
+        let (initial_seq, existing_files) = scan_existing_ring_files(&dir, &base);
         Self {
             dir,
             base_name: base,
@@ -857,7 +857,7 @@ impl PcapNgRingWriter {
             seq: initial_seq,
             current_bytes: 0,
             active: None,
-            created_files: std::collections::VecDeque::new(),
+            created_files: existing_files,
         }
     }
 
@@ -919,12 +919,15 @@ impl PcapNgRingWriter {
     }
 }
 
-fn scan_max_ring_seq(dir: &Path, base_name: &str) -> u64 {
+fn scan_existing_ring_files(
+    dir: &Path,
+    base_name: &str,
+) -> (u64, std::collections::VecDeque<std::path::PathBuf>) {
     let prefix = format!("{base_name}_");
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
+        return (0, std::collections::VecDeque::new());
     };
-    let mut max_seq = 0u64;
+    let mut found: Vec<(u64, std::path::PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
@@ -934,10 +937,13 @@ fn scan_max_ring_seq(dir: &Path, base_name: &str) -> u64 {
             && let Some(num_str) = rest.strip_suffix(".pcapng")
             && let Ok(n) = num_str.parse::<u64>()
         {
-            max_seq = max_seq.max(n);
+            found.push((n, entry.path()));
         }
     }
-    max_seq
+    found.sort_by_key(|(seq, _)| *seq);
+    let max_seq = found.last().map_or(0, |(seq, _)| *seq);
+    let queue = found.into_iter().map(|(_, p)| p).collect();
+    (max_seq, queue)
 }
 
 /// Computes the `.dwell.csv` sidecar path paired with a `.pcap` or `.pcapng` trace file.
@@ -1166,9 +1172,10 @@ pub(crate) fn run_headless_capture_to_file_internal(
                 capture_err = Some(e);
                 break;
             }
-            Ok(CaptureEvent::Progress(_))
-            | Ok(CaptureEvent::FileMetadata(_))
-            | Ok(CaptureEvent::Notice(_)) => {}
+            Ok(CaptureEvent::Notice(_)) => {
+                deadline.get_or_insert_with(|| Instant::now() + effective_dur);
+            }
+            Ok(CaptureEvent::Progress(_)) | Ok(CaptureEvent::FileMetadata(_)) => {}
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
         }
@@ -1192,9 +1199,7 @@ pub(crate) fn run_headless_capture_to_file_internal(
     if let Some(err) = write_err {
         return Err(err);
     }
-    if let Some(err) = capture_err
-        && written == 0
-    {
+    if let Some(err) = capture_err {
         return Err(err);
     }
     Ok((written, dwells.len()))
@@ -1335,9 +1340,14 @@ pub(crate) fn run_sensor_stream_from_receiver(
                     stream_ended = true;
                     break;
                 }
-                Ok(CaptureEvent::Progress(_))
-                | Ok(CaptureEvent::FileMetadata(_))
-                | Ok(CaptureEvent::Notice(_)) => {}
+                Ok(CaptureEvent::Notice(_)) => {
+                    if started.is_none() {
+                        let s = Instant::now();
+                        started = Some(s);
+                        deadline = Some(s + effective_interval);
+                    }
+                }
+                Ok(CaptureEvent::Progress(_)) | Ok(CaptureEvent::FileMetadata(_)) => {}
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                     stream_ended = true;
@@ -1599,7 +1609,7 @@ mod tests {
             .expect("CaptureEvent::FileMetadata emitted");
         assert_eq!(streamed_meta, expected_meta);
 
-        // 2. PcapNgRingWriter picks non-colliding seq after restart
+        // 2. PcapNgRingWriter picks non-colliding seq after restart and enforces max_files pruning
         std::fs::write(dir.join("field_0001.pcapng"), b"old1").unwrap();
         std::fs::write(dir.join("field_0002.pcapng"), b"old2").unwrap();
         let mut ring = PcapNgRingWriter::new(dir.clone(), "field", 2_048, 2);
@@ -1608,8 +1618,10 @@ mod tests {
             .expect("append to new seq");
         ring.flush().expect("flush ring");
         let retained = ring.retained_files();
-        assert_eq!(retained.len(), 1);
-        assert!(retained[0].ends_with("field_0003.pcapng"));
+        assert_eq!(retained.len(), 2);
+        assert!(retained[0].ends_with("field_0002.pcapng"));
+        assert!(retained[1].ends_with("field_0003.pcapng"));
+        assert!(!dir.join("field_0001.pcapng").exists());
 
         // 3. Reject > MAX_PCAPNG_INTERFACES IDBs cleanly
         let many_idbs_path = dir.join("too_many_idbs.pcapng");

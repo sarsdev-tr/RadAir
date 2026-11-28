@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use pcap_file::DataLink;
@@ -579,17 +579,6 @@ fn stream_live_pcap_reader_tracked<R: Read>(
     }
 }
 
-/// Streams live Radiotap `.pcap` or `.pcapng` bytes from any [`Read`] source into `tx`.
-pub fn stream_live_pcap_reader<R: Read>(
-    reader: R,
-    stop_flag: &AtomicBool,
-    tx: &Sender<CaptureEvent>,
-) -> Result<u64, ActionableCaptureError> {
-    let counter = AtomicU64::new(0);
-    let pending = AtomicBool::new(false);
-    stream_live_pcap_reader_tracked(reader, stop_flag, tx, &counter, &pending)
-}
-
 fn iw_channel_width_token(ch: u32, width_mhz: Option<u16>) -> &'static str {
     match width_mhz {
         Some(20) => " HT20",
@@ -620,11 +609,30 @@ pub(crate) fn build_ssh_remote_cmd(
 ) -> String {
     let tune_cmd = match channel {
         Some(ch) if ch >= 5955 => {
-            format!("iw dev {iface} set freq {ch} 2>/dev/null || true; ")
+            let bw = match width_mhz {
+                Some(20) => " HT20",
+                Some(80) => " 80MHz",
+                Some(160) => " 160MHz",
+                Some(320) => " 320MHz",
+                _ => "",
+            };
+            if bw.is_empty() {
+                format!("iw dev {iface} set freq {ch} 2>/dev/null || true; ")
+            } else {
+                format!(
+                    "(iw dev {iface} set freq {ch}{bw} 2>/dev/null || iw dev {iface} set freq {ch} 2>/dev/null || true); "
+                )
+            }
         }
         Some(ch) => {
             let bw = iw_channel_width_token(ch, width_mhz);
-            format!("iw dev {iface} set channel {ch}{bw} 2>/dev/null || true; ")
+            if bw.is_empty() {
+                format!("iw dev {iface} set channel {ch} 2>/dev/null || true; ")
+            } else {
+                format!(
+                    "(iw dev {iface} set channel {ch}{bw} 2>/dev/null || iw dev {iface} set channel {ch} 2>/dev/null || true); "
+                )
+            }
         }
         None => String::new(),
     };
@@ -646,7 +654,7 @@ pub(crate) fn build_ssh_remote_cmd(
         None => String::new(),
     };
     format!(
-        "cleanup() {{ if [ -n \"${{HOP_PID:-}}\" ]; then kill \"$HOP_PID\" 2>/dev/null || true; fi; if [ -n \"${{PID:-}}\" ]; then kill \"$PID\" 2>/dev/null || true; fi; iw dev {iface} set type managed 2>/dev/null || true; ip link set {iface} up 2>/dev/null || true; }}; trap cleanup EXIT INT TERM HUP; ip link set {iface} down 2>/dev/null || true; iw dev {iface} set type monitor 2>/dev/null || true; ip link set {iface} up 2>/dev/null || true; {tune_cmd}tcpdump -i {iface} -U -s 65535 -y IEEE802_11_RADIO -w - & PID=$!; {hop_setup}wait \"$PID\""
+        "cleanup() {{ if [ -n \"${{WATCHDOG_PID:-}}\" ]; then kill \"$WATCHDOG_PID\" 2>/dev/null || true; fi; if [ -n \"${{HOP_PID:-}}\" ]; then kill \"$HOP_PID\" 2>/dev/null || true; fi; if [ -n \"${{PID:-}}\" ]; then kill \"$PID\" 2>/dev/null || true; wait \"$PID\" 2>/dev/null || true; fi; ip link set {iface} down 2>/dev/null || true; iw dev {iface} set type managed 2>/dev/null || true; ip link set {iface} up 2>/dev/null || true; }}; trap cleanup EXIT INT TERM HUP; ip link set {iface} down 2>/dev/null || true; iw dev {iface} set type monitor 2>/dev/null || true; ip link set {iface} up 2>/dev/null || true; {tune_cmd}tcpdump -i {iface} -U -s 65535 -y IEEE802_11_RADIO -w - & PID=$!; (cat >/dev/null 2>&1; kill -TERM \"$$\" 2>/dev/null || true) & WATCHDOG_PID=$!; {hop_setup}wait \"$PID\""
     )
 }
 
@@ -788,7 +796,7 @@ fn run_single_remote_session(
             cmd.arg("--")
                 .arg(user_host)
                 .arg(&remote_cmd)
-                .stdin(Stdio::null())
+                .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
 
@@ -802,25 +810,48 @@ fn run_single_remote_session(
                 requires_elevation: false,
             })?;
 
+            let child_stdin = child.stdin.take();
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
+            let stdin_slot: Arc<Mutex<Option<std::process::ChildStdin>>> =
+                Arc::new(Mutex::new(child_stdin));
             let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(Some(child)));
             let done = Arc::new(AtomicBool::new(false));
 
+            let watcher_stdin = Arc::clone(&stdin_slot);
             let watcher_child = Arc::clone(&child_slot);
             let watcher_stop = Arc::clone(stop_flag);
             let watcher_done = Arc::clone(&done);
             let watcher = std::thread::spawn(move || {
                 while !watcher_done.load(Ordering::Relaxed) {
                     if watcher_stop.load(Ordering::Relaxed) {
-                        if let Some(ref mut c) =
-                            *watcher_child.lock().unwrap_or_else(|e| e.into_inner())
+                        drop(
+                            watcher_stdin
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take(),
+                        );
+                        let deadline = Instant::now() + Duration::from_millis(250);
+                        let mut exited = false;
+                        while Instant::now() < deadline {
+                            if let Some(ref mut c) =
+                                *watcher_child.lock().unwrap_or_else(|e| e.into_inner())
+                                && c.try_wait().ok().flatten().is_some()
+                            {
+                                exited = true;
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                        if !exited
+                            && let Some(ref mut c) =
+                                *watcher_child.lock().unwrap_or_else(|e| e.into_inner())
                         {
                             let _ = c.kill();
                         }
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(100));
+                    std::thread::sleep(Duration::from_millis(50));
                 }
             });
 
@@ -845,11 +876,14 @@ fn run_single_remote_session(
             };
 
             done.store(true, Ordering::Relaxed);
+            drop(stdin_slot.lock().unwrap_or_else(|e| e.into_inner()).take());
+            let _ = watcher.join();
             if let Some(ref mut c) = *child_slot.lock().unwrap_or_else(|e| e.into_inner()) {
-                let _ = c.kill();
+                if c.try_wait().ok().flatten().is_none() {
+                    let _ = c.kill();
+                }
                 let _ = c.wait();
             }
-            let _ = watcher.join();
             let stderr_text = stderr_handle
                 .and_then(|h| h.join().ok())
                 .unwrap_or_default()
@@ -1162,6 +1196,16 @@ mod tests {
 
         let cmd_bw = build_ssh_remote_cmd("wlan0", Some(36), Some(80), None);
         assert!(cmd_bw.contains("iw dev wlan0 set channel 36 80MHz"));
+        assert!(cmd_bw.contains("iw dev wlan0 set channel 36 2>/dev/null"));
+        let down_idx = cmd_bw.find("ip link set wlan0 down").unwrap();
+        let managed_idx = cmd_bw.find("iw dev wlan0 set type managed").unwrap();
+        assert!(
+            down_idx < managed_idx,
+            "cleanup must bring interface down before restoring managed mode"
+        );
+        assert!(cmd_bw.contains("WATCHDOG_PID=$!"));
+        let cmd_6g = build_ssh_remote_cmd("wlan0", Some(6115), Some(80), None);
+        assert!(cmd_6g.contains("iw dev wlan0 set freq 6115 80MHz"));
         let cmd_hop = build_ssh_remote_cmd("wlan1", None, None, Some(RemoteHopBand::All));
         assert!(cmd_hop.contains("HOP_PID=$!"));
         assert!(cmd_hop.contains("kill \"$HOP_PID\""));
