@@ -4,6 +4,34 @@ All notable changes to RadAir are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Semantic Versioning](https://semver.org/spec/v2.0.0.html), and the RadAir release notes guide (`docs/RELEASE_NOTES_STYLE.md`).
 
+## [0.4.0] - 2026-11-28
+
+### Highlights
+- Organized the desktop top command bar into categorized `File`, `Capture`, `Analyze`, and `Help` menus with an inline `Live`/`Stop` toggle, RadAir brand logo, and live red or green filter validation border, freeing horizontal space on `1024x640` screens and above.
+- Added a Wireshark-style three-pane frame workflow in the Raw Frames view, pairing the packet table with an interactive protocol tree, synchronized hex/ASCII byte highlighting, draggable splitter, and right-click filter and copy actions.
+- Fixed vertical clipping in the Time Buckets strip, grouped repeated RF and WIDS observation alerts with a compact overflow popover, and converted fixed-width tables to proportional column layouts across narrow viewports.
+- Added Linux Wayland application ID (`"radair"`) and desktop WM-class matching so window titlebars and docks display the RadAir radar emblem alongside native desktop applications.
+
+### Added
+- Three-pane packet dissector (`ui/packets_view.rs`) with `compute_frame_spans`, collapsible layer nodes, bidirectional byte-range selection across Radiotap, 802.11 MAC, fixed management fields, tagged IEs, decrypted or raw payload, and CRC-32 FCS, plus row right-click filter/exclude/copy actions.
+- Shared UI chrome helpers (`menu_trigger_button`, `status_dot_label`, `weighted_row`, `compact_button`) in `crates/radair/src/ui/widgets.rs`.
+- RadAir radar mark in the top command bar, live filter syntax validation border styling, and OS window `app_id` plus `StartupWMClass=radair` desktop integration (`crates/radair/src/main.rs`, `ui/top_bar.rs`, `packaging/radair.desktop`).
+- Narrow `1024x640` headless `egui` smoke coverage (`headless_egui_renders_cleanly_at_narrow_1024x640_viewport`) and unit tests (`viewport_builder_sets_wayland_app_id_and_icon`, `compute_frame_spans_handles_unparsed_and_empty_frames`).
+
+### Changed
+- Bumped workspace crates (`wifi-oui`, `wifi-core`, `wifi-capture`, `radair`) to `0.4.0` and refreshed golden CLI baselines (`crates/radair/tests/golden/`).
+- Reorganized `crates/radair/src/ui/top_bar.rs` into four categorized dropdown menus (`File`, `Capture`, `Analyze`, `Help`) alongside a compact `Live`/`Stop` capture button, slimmed `ui/status_footer.rs`, and unified inspector tabs, spectrum layout, modal close buttons, and empty-state typography.
+- Replaced hardcoded pixel table column widths in `ui/networks_view.rs`, `ui/vendor_ie_view.rs`, and `ui/packets_view.rs` with proportional `weighted_row` layouts that adapt without horizontal overflow.
+
+### Fixed
+- Increased top timeline panel height in `crates/radair/src/ui/timeline.rs` and `crates/radair/src/main.rs` so the `Time buckets (1s)` summary row and `Full (10s)` status indicator render completely without bottom clipping.
+- Grouped repeated alert categories and capped visible chips in `ui/treemap_view.rs` with a `+N more` dropdown menu so high-alert traces stay within viewport bounds.
+- Cleared stale out-of-bounds `selected_packet_idx` values before layout, bounded narrow dissector split widths in `ui/packets_view.rs`, and switched the footer confidence readout in `ui/status_footer.rs` to `confidence_badge`.
+
+### Hardware scope
+- Verified across `186` workspace and golden CLI tests (`0` failed, `0` ignored) and `383` audited dependency packages (`LICENSE AUDIT PASSED`).
+- Physical `6 GHz` live capture (`MT7921AU`) and on-device Raspberry Pi ARM64 field testing remain pending physical hardware availability.
+
 ## [0.3.0] - 2026-11-28
 
 ### Highlights
@@ -171,6 +199,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Se
 - Verified `127 / 127` workspace and golden tests, `383`-package `LICENSE AUDIT PASSED`, Linux `MT7612U` live monitor (`2.4 GHz` / `5 GHz` +DFS), `Kismet 2026.10.R1` process-tree benchmark, `86,591`-frame anonymized residential field traces with `tshark 4.2.2` calibration, macOS Apple M2 `11/11 PASS`, and Windows 11 `9/9 PASS` + passive fallback (`4,420` frames).
 - Physical `6 GHz` / `802.11ax` live capture (`MT7921AU`), multi-NIC concurrent arrays (`capture-multi`), physical OpenWrt `iw survey` correlation, and Raspberry Pi field deployment remain pending physical hardware availability.
 
+[0.4.0]: https://github.com/sarsdev-tr/RadAir/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/sarsdev-tr/RadAir/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/sarsdev-tr/RadAir/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/sarsdev-tr/RadAir/compare/v0.2.0...v0.2.1

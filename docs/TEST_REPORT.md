@@ -1,6 +1,6 @@
-# RadAir `v0.3.0` consolidated cross-platform and field test report
+# RadAir `v0.4.0` consolidated cross-platform and field test report
 
-This standalone, GitHub-ready verification report consolidates **all offline, desktop GUI, live monitor-mode, competitor benchmark, and residential over-the-air field tests** executed across **Linux (`x86_64`)**, **Windows 11 (`AMD64`)**, and **macOS Sequoia (`arm64`, Apple M2)**. (Platform GUI/field hardware runs below retain their verified `v0.1.0-beta.1` measurements alongside updated `v0.3.0` workspace, CI gates, and Linux `MT7612U` live runs.)
+This standalone, GitHub-ready verification report consolidates **all offline, desktop GUI, live monitor-mode, competitor benchmark, and residential over-the-air field tests** executed across **Linux (`x86_64`)**, **Windows 11 (`AMD64`)**, and **macOS Sequoia (`arm64`, Apple M2)**. (Platform GUI/field hardware runs below retain their verified `v0.1.0-beta.1` measurements alongside updated `v0.4.0` workspace, UI smoke, CI gates, and Linux `MT7612U` live runs.)
 
 > **Privacy & Reproducibility Guarantee:** All live residential captures (`86,591` frames on Linux `MT7612U`) were analyzed with `--anonymize-macs radair-field-2026 --keep-oui --deterministic`. No real household/neighbor SSIDs or un-anonymized individual MAC addresses appear anywhere in this document or repository.
 
@@ -10,7 +10,7 @@ This standalone, GitHub-ready verification report consolidates **all offline, de
 
 | Verification Domain | Status | Primary Evidence |
 | :--- | :---: | :--- |
-| **Workspace Tests & Lints** | **PASS** | **`182 / 182`** unit, UI smoke, seeded adversarial smoke, & golden CLI tests across workspace binaries (`0` failed, `0` ignored); `0` Clippy warnings (Linux + `x86_64-pc-windows-gnu`); `0` rustdoc warnings |
+| **Workspace Tests & Lints** | **PASS** | **`186 / 186`** unit, UI smoke (`1440x860` + `1024x640`), seeded adversarial smoke, & golden CLI tests across workspace binaries (`0` failed, `0` ignored); `0` Clippy warnings (Linux + `x86_64-pc-windows-gnu`); `0` rustdoc warnings |
 | **License & Distribution Hygiene** | **PASS** | `GPL-3.0-or-later`, **`383`** workspace/third-party packages audited (`LICENSE AUDIT PASSED`), strict ASCII docs/scripts, `0` privacy leaks |
 | **Airtime Calibration (`tshark 4.2.2` & `4.6.10`)** | **PASS** | `sample_capture.pcapng` (`3,156` frames): **`0.00 us` MAE** (`0.00%`) across `11a`, `11b`, `11n`; What-If **`0.01 pp`** error; Vendor-IE **`0.00%` static FPR** |
 | **Linux Live Monitor (`MT7612U`)** | **VERIFIED** | `v0.2.1` `wlx90de80b6a540` `pkexec` `--hop all` (`131` frames, `8` CHs) + `radair-sensor` `--hop 5g` (`2x4 s`, `403` frames); `CH 6`/`CH 36` `9.9-13.9 MiB` RSS, `<0.2 s` CPU; automatic `managed` restoration |
@@ -46,7 +46,7 @@ Linux and macOS passed **`11 / 11` checks** (`tshark 4.2.2` / `4.6.10`). Windows
 
 | Test Case | Linux Wall | Windows 11 Wall | macOS M2 Wall | Verified Output |
 | :--- | ---: | ---: | ---: | :--- |
-| `radair --version` | `0.001 s` | `0.085 s` | `0.003 s` | `RadAir 0.3.0`, `rc=0` |
+| `radair --version` | `0.001 s` | `0.085 s` | `0.003 s` | `RadAir 0.4.0`, `rc=0` |
 | `analyze --sample --psk Corp-Voice:radair2026 --fail-on-wids` | `0.066 s` | `0.152 s` | `0.080-0.088 s` | `rc=2`, `eapol_handshakes=1` |
 | `diff --sample --sample` | `0.099 s` | `0.177 s` | `0.123-0.124 s` | `0` delta, `rc=0` |
 | `frames --sample CSV` | `0.079 s` | `0.154 s` | `0.106 s` | `3,156` frames + headers, `rc=0` |
