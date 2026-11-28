@@ -679,3 +679,90 @@ fn ccmp256_80211w_mfp_deauth_bip_mmie_and_igtk_extraction_work() {
     assert!(parsed_kdes.gtk.is_some());
     assert_eq!(parsed_kdes.igtk.map(|(id, _)| id), Some(4));
 }
+
+#[test]
+fn verifies_independent_nist_gcm_ieee_prf384_and_openssl_ccmp_gcmp_vectors() {
+    use super::primitives::{AesExpandedKey, gcm_gctr_with_key, ghash};
+
+    // 1. NIST SP 800-38D Test Case 4 (AES-128-GCM with AAD + 60B plaintext)
+    let key = parse_hex_bytes("feffe9928665731c6d6a8f9467308308").unwrap();
+    let iv = parse_hex_bytes("cafebabefacedbaddecaf888").unwrap();
+    let aad = parse_hex_bytes("feedfacedeadbeeffeedfacedeadbeefabaddad2").unwrap();
+    let pt = parse_hex_bytes(
+        "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72\
+         1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+    )
+    .unwrap();
+    let expected_ct = parse_hex_bytes(
+        "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e\
+         21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091",
+    )
+    .unwrap();
+    let expected_tag = parse_hex_bytes("5bc94fbc3221a5db94fae95ae7121a47").unwrap();
+
+    let exp = AesExpandedKey::from_key(&key).unwrap();
+    let h = exp.encrypt_block(&[0u8; 16]);
+    let mut j0 = [0u8; 16];
+    j0[..12].copy_from_slice(&iv);
+    j0[15] = 1;
+    let mut ct = pt.clone();
+    gcm_gctr_with_key(&exp, j0, &mut ct);
+    assert_eq!(ct, expected_ct);
+    let s = ghash(h, &aad, &ct);
+    let e_j0 = exp.encrypt_block(&j0);
+    let mut tag = [0u8; 16];
+    for i in 0..16 {
+        tag[i] = s[i] ^ e_j0[i];
+    }
+    assert_eq!(&tag[..], expected_tag.as_slice());
+
+    // 2. IEEE 802.11i PRF-384 vector cross-checked against Python hmac/sha1
+    let pmk: [u8; 32] =
+        parse_hex_bytes("0dc0d6eb90555ed6419756b9a15ec3e3209b63df707dd508d14581f8982721af")
+            .unwrap()
+            .try_into()
+            .unwrap();
+    let aa = [0xA0, 0xF3, 0xC1, 0x12, 0x23, 0x34];
+    let spa = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+    let expected_ptk = parse_hex_bytes(
+        "7366a72022006e6e28062f46ff65421c79ca4ca7120011cf228f9e459bae6e8d43dea2bca4091dc1d15ebee63da1db0e",
+    )
+    .unwrap();
+    assert_eq!(
+        &derive_ptk(&pmk, MacAddr(aa), MacAddr(spa), &[0xAA; 32], &[0xBB; 32])[..],
+        expected_ptk.as_slice()
+    );
+
+    // 3. Independently encrypted (OpenSSL AESCCM / AESGCM) 802.11 MPDUs decrypted by RadAir
+    let tk: [u8; 16] = parse_hex_bytes("c0c1c2c3c4c5c6c7c8c9cacbcccdcecf")
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let expected_mpdu_pt =
+        parse_hex_bytes("aaaa0300000008004500001c0001000040117cce7f0000017f000001").unwrap();
+    let ccmp_mpdu = parse_hex_bytes(
+        "08410000a0f3c1122334001122334455a0f3c112233410000100002000000000\
+         52f9de3e5bcf52901fda86edd579286329e67914ffa58760ac9766ee0c1c8230d9d8b721",
+    )
+    .unwrap();
+    let gcmp_mpdu = parse_hex_bytes(
+        "08410000a0f3c1122334001122334455a0f3c112233410000100002000000000\
+         ba39b7b7ec9eb5994f6d57088dfc11ebe894507a575eeab8cf2c72da894a3f7e2523c6dcc7d8362db603c073",
+    )
+    .unwrap();
+    assert_eq!(
+        decrypt_ccmp_mpdu(&ccmp_mpdu, &tk),
+        Some(expected_mpdu_pt.clone())
+    );
+    assert_eq!(decrypt_gcmp_mpdu(&gcmp_mpdu, &tk), Some(expected_mpdu_pt));
+
+    // Confirm broadcast try_decrypt_mpdu fails fast without scanning pairwise TKs
+    let mut dec = Wpa2Decryptor::default();
+    dec.register_tk(MacAddr(aa), MacAddr(spa), tk);
+    let mut bcast_mpdu = ccmp_mpdu.clone();
+    bcast_mpdu[4..10].copy_from_slice(&[0xFF; 6]);
+    assert!(
+        dec.try_decrypt_mpdu(&bcast_mpdu, Some(MacAddr(aa)), None)
+            .is_none()
+    );
+}

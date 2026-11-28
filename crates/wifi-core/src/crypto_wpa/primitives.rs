@@ -1013,7 +1013,7 @@ pub fn aes256_encrypt_block(key: &[u8; 32], input: &[u8; 16]) -> [u8; 16] {
     aes_encrypt_with_rk(&rk.0, input)
 }
 
-enum AesExpandedKey {
+pub(super) enum AesExpandedKey {
     Aes128([[u8; 16]; 11]),
     Aes256([[u8; 16]; 15]),
 }
@@ -1036,7 +1036,7 @@ impl Drop for AesExpandedKey {
 }
 
 impl AesExpandedKey {
-    fn from_key(key: &[u8]) -> Option<Self> {
+    pub(super) fn from_key(key: &[u8]) -> Option<Self> {
         if key.len() == 16 {
             let k: [u8; 16] = key.try_into().ok()?;
             Some(Self::Aes128(aes128_key_schedule(&k)))
@@ -1048,7 +1048,7 @@ impl AesExpandedKey {
         }
     }
 
-    fn encrypt_block(&self, block: &[u8; 16]) -> [u8; 16] {
+    pub(super) fn encrypt_block(&self, block: &[u8; 16]) -> [u8; 16] {
         match self {
             Self::Aes128(rk) => aes_encrypt_with_rk(rk, block),
             Self::Aes256(rk) => aes_encrypt_with_rk(rk, block),
@@ -1074,7 +1074,7 @@ fn gf128_mul(x: [u8; 16], y: [u8; 16]) -> [u8; 16] {
     z.to_be_bytes()
 }
 
-fn ghash(h: [u8; 16], aad: &[u8], ct: &[u8]) -> [u8; 16] {
+pub(super) fn ghash(h: [u8; 16], aad: &[u8], ct: &[u8]) -> [u8; 16] {
     let mut y = [0u8; 16];
     let mut absorb = |data: &[u8]| {
         for chunk in data.chunks(16) {
@@ -1111,7 +1111,7 @@ fn gcmp_aad_and_nonce(mpdu: &[u8], iv: &[u8]) -> Option<(Vec<u8>, [u8; 12], usiz
     Some((aad, nonce, hdr_len))
 }
 
-fn gcm_gctr_with_key(exp: &AesExpandedKey, j0: [u8; 16], data: &mut [u8]) {
+pub(super) fn gcm_gctr_with_key(exp: &AesExpandedKey, j0: [u8; 16], data: &mut [u8]) {
     let mut ctr = u32::from_be_bytes([j0[12], j0[13], j0[14], j0[15]]);
     let mut cb = j0;
     for chunk in data.chunks_mut(16) {

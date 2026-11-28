@@ -83,29 +83,79 @@ fn classify_unexplained_gap(unexplained_pct: f32) -> &'static str {
     }
 }
 
-fn bucket_listened_us_for_channel(
+struct DwellBucketIndex {
+    has_dwells: bool,
+    by_band_ch: BTreeMap<(u64, Band, u8), u64>,
+    by_ch_any_band: BTreeMap<(u64, u8), u64>,
+}
+
+fn preaggregate_dwell_by_bucket(
     dwell_segments: &[ChannelDwellSegment],
-    sec_start_ts: u64,
-    sec_end_ts: u64,
-    band: Band,
-    channel: u8,
-    fallback_us: u64,
-) -> u64 {
+    bucket_indices: &[u64],
+    origin: u64,
+    bucket_dur: u64,
+) -> DwellBucketIndex {
     if dwell_segments.is_empty() {
-        return fallback_us;
+        return DwellBucketIndex {
+            has_dwells: false,
+            by_band_ch: BTreeMap::new(),
+            by_ch_any_band: BTreeMap::new(),
+        };
     }
-    let mut overlap_us = 0u64;
-    for s in dwell_segments {
-        if !s.ok || s.channel != channel || (s.band != band && band != Band::Unknown) {
-            continue;
-        }
-        let lo = s.start_ts_us.max(sec_start_ts);
-        let hi = s.end_ts_us.min(sec_end_ts);
-        if hi > lo {
-            overlap_us = overlap_us.saturating_add(hi - lo);
+    let mut by_band_ch: BTreeMap<(u64, Band, u8), u64> = BTreeMap::new();
+    let mut by_ch_any_band: BTreeMap<(u64, u8), u64> = BTreeMap::new();
+    if !bucket_indices.is_empty() && bucket_dur > 0 {
+        for s in dwell_segments {
+            if !s.ok || s.channel == 0 || s.end_ts_us <= s.start_ts_us || s.end_ts_us <= origin {
+                continue;
+            }
+            let rel_start = s.start_ts_us.saturating_sub(origin);
+            let rel_end = s.end_ts_us.saturating_sub(origin);
+            let b_start = rel_start / bucket_dur;
+            let b_end = rel_end.saturating_sub(1) / bucket_dur;
+            let pos = bucket_indices.partition_point(|&idx| idx < b_start);
+            for &b_idx in &bucket_indices[pos..] {
+                if b_idx > b_end {
+                    break;
+                }
+                let sec_start = origin.saturating_add(b_idx.saturating_mul(bucket_dur));
+                let sec_end = sec_start.saturating_add(bucket_dur);
+                let lo = s.start_ts_us.max(sec_start);
+                let hi = s.end_ts_us.min(sec_end);
+                if hi > lo {
+                    let overlap = hi - lo;
+                    let slot = by_band_ch.entry((b_idx, s.band, s.channel)).or_insert(0);
+                    *slot = (*slot).saturating_add(overlap).min(bucket_dur);
+                    let any_slot = by_ch_any_band.entry((b_idx, s.channel)).or_insert(0);
+                    *any_slot = (*any_slot).saturating_add(overlap).min(bucket_dur);
+                }
+            }
         }
     }
-    overlap_us.min(sec_end_ts.saturating_sub(sec_start_ts))
+    DwellBucketIndex {
+        has_dwells: true,
+        by_band_ch,
+        by_ch_any_band,
+    }
+}
+
+impl DwellBucketIndex {
+    fn listened_us(&self, bucket_index: u64, band: Band, channel: u8, fallback_us: u64) -> u64 {
+        if !self.has_dwells {
+            return fallback_us;
+        }
+        if band == Band::Unknown {
+            self.by_ch_any_band
+                .get(&(bucket_index, channel))
+                .copied()
+                .unwrap_or(0)
+        } else {
+            self.by_band_ch
+                .get(&(bucket_index, band, channel))
+                .copied()
+                .unwrap_or(0)
+        }
+    }
 }
 
 /// Evaluates per-second channel occupancy and AP-QBSS vs. PHY airtime unexplained gaps.
@@ -120,6 +170,9 @@ pub fn compute_unexplained_occupancy(
     let origin = store.first_ts_us.unwrap_or(0);
     let buckets = store.buckets_in_range(start_rel_us, end_rel_us);
     let is_sliced = start_rel_us.is_some() || end_rel_us.is_some();
+    let bucket_indices: Vec<u64> = buckets.iter().map(|b| b.bucket_index).collect();
+    let dwell_index =
+        preaggregate_dwell_by_bucket(dwell_segments, &bucket_indices, origin, bucket_dur);
 
     let mut timeline_points = Vec::new();
     let mut qbss_all_by_ch: BTreeMap<(Band, u8), Vec<f32>> = BTreeMap::new();
@@ -127,7 +180,6 @@ pub fn compute_unexplained_occupancy(
 
     for bucket in buckets {
         let sec_start_ts = origin.saturating_add(bucket.bucket_index.saturating_mul(bucket_dur));
-        let sec_end_ts = sec_start_ts.saturating_add(bucket_dur);
         let mut ch_keys: BTreeSet<(Band, u8)> = bucket.by_channel.keys().copied().collect();
         ch_keys.extend(bucket.qbss_utils_by_channel.keys().copied());
 
@@ -141,14 +193,8 @@ pub fn compute_unexplained_occupancy(
                 .cloned()
                 .unwrap_or_default();
             let qbss_vals = bucket.qbss_utils_by_channel.get(&(band, channel));
-            let listened_us = bucket_listened_us_for_channel(
-                dwell_segments,
-                sec_start_ts,
-                sec_end_ts,
-                band,
-                channel,
-                bucket_dur,
-            );
+            let listened_us =
+                dwell_index.listened_us(bucket.bucket_index, band, channel, bucket_dur);
             if listened_us == 0 && counters.total_airtime_us == 0 {
                 continue;
             }

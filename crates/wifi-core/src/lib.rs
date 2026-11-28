@@ -393,9 +393,10 @@ impl CaptureAnalyzer {
             self.wpa_decryptor
                 .observe_mpdu(&mpdu, frame.bssid, frame.station_mac);
         } else if self.wpa_decryptor.active_key_count() > 0
-            && let Some(pt) =
-                self.wpa_decryptor
-                    .try_decrypt_mpdu(&mpdu, frame.bssid, frame.station_mac)
+            && mpdu.len() <= 1024
+            && !frame.receiver.is_some_and(|r| r.is_multicast())
+            && let (Some(bss), Some(sta)) = (frame.bssid, frame.station_mac)
+            && let Some(pt) = self.wpa_decryptor.try_decrypt_mpdu_exact(&mpdu, bss, sta)
             && pt.len() >= 8 + 99
             && pt[..8] == [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8E]
         {

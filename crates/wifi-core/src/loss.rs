@@ -315,23 +315,6 @@ pub struct MeasurementQualitySummary {
 }
 
 impl MeasurementQualitySummary {
-    /// Builds a deterministic quality summary combining `SequenceLossTracker`, `TimeSliceSummary`,
-    /// and any explicit `ChannelDwellSegment` log.
-    pub fn build(
-        tracker: &SequenceLossTracker,
-        slice: &TimeSliceSummary,
-        dwell_segments: &[ChannelDwellSegment],
-        non_empty_bucket_count: usize,
-    ) -> Self {
-        Self::build_for_slice(
-            tracker,
-            slice,
-            dwell_segments,
-            non_empty_bucket_count,
-            false,
-        )
-    }
-
     /// Builds a deterministic quality summary, aligning frame totals and avoiding capture-wide
     /// sequence-loss carryover when `is_sliced` is true.
     pub fn build_for_slice(
