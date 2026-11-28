@@ -445,6 +445,7 @@ impl eframe::App for RadAirApp {
                     },
                 }
             });
+        self.state.record_focus_state(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

@@ -28,6 +28,7 @@ pub(crate) struct ActiveWorker {
     pub(crate) source_label: String,
     pub(crate) pending_recent_file: Option<PathBuf>,
     pub(crate) last_refresh: Instant,
+    pub(crate) pending_refresh: bool,
     pub(crate) received_packets: VecDeque<(u64, Vec<u8>)>,
     pub(crate) received_meta: VecDeque<Option<PacketFilterMeta>>,
     pub(crate) received_bytes: usize,
@@ -139,6 +140,15 @@ fn apply_keyring_entry(
         return decryptor.add_passphrase(ssid, pass);
     }
     false
+}
+
+pub(crate) fn format_remote_source_label(spec_str: &str, stream_count: usize) -> String {
+    if stream_count > 1 {
+        format!("Multi-Sensor ({stream_count} streams)")
+    } else {
+        let safe_spec = spec_str.split('?').next().unwrap_or(spec_str);
+        format!("Remote ({safe_spec})")
+    }
 }
 
 impl RadAirState {
@@ -335,6 +345,7 @@ impl RadAirState {
             source_label: file_name,
             pending_recent_file: Some(path),
             last_refresh: Instant::now(),
+            pending_refresh: false,
             received_packets: VecDeque::new(),
             received_meta: VecDeque::new(),
             received_bytes: 0,
@@ -406,6 +417,7 @@ impl RadAirState {
             source_label: self.source_label.clone(),
             pending_recent_file: None,
             last_refresh: Instant::now(),
+            pending_refresh: false,
             received_packets: VecDeque::new(),
             received_meta: VecDeque::new(),
             received_bytes: 0,
@@ -439,11 +451,7 @@ impl RadAirState {
 
         self.is_live_capturing = true;
         self.is_stopping_live = false;
-        let label = if parsed_specs.len() > 1 {
-            format!("Multi-Sensor ({} streams)", parsed_specs.len())
-        } else {
-            format!("Remote ({spec_str})")
-        };
+        let label = format_remote_source_label(&spec_str, parsed_specs.len());
         self.source_kind = SourceKind::Live(label, None);
         self.refresh_source_label();
         self.product_state = ProductState::Active;
@@ -461,6 +469,7 @@ impl RadAirState {
             source_label: self.source_label.clone(),
             pending_recent_file: None,
             last_refresh: Instant::now(),
+            pending_refresh: false,
             received_packets: VecDeque::new(),
             received_meta: VecDeque::new(),
             received_bytes: 0,
@@ -564,6 +573,7 @@ impl RadAirState {
                 Some(idx) => Some(idx - 1),
                 None => None,
             };
+            self.cached_packet_decrypt = None;
             self.raw_buffer_bytes = self.raw_buffer_bytes.saturating_sub(ev_data.len());
             self.raw_packet_meta.pop_front();
             self.dropped_raw_packets = self.dropped_raw_packets.saturating_add(1);
@@ -813,12 +823,18 @@ impl RadAirState {
                 }
             }
 
-            if dirty && !finished {
+            if !finished && (dirty || w.pending_refresh) {
                 if w.last_refresh.elapsed().as_millis() >= 120 {
                     w.last_refresh = Instant::now();
+                    w.pending_refresh = false;
+                    dirty = true;
                 } else {
+                    w.pending_refresh = true;
                     dirty = false;
                 }
+            } else if finished && w.pending_refresh {
+                w.pending_refresh = false;
+                dirty = true;
             }
         }
 
@@ -880,7 +896,7 @@ impl RadAirState {
             }
         }
 
-        if dirty || self.filter_dirty {
+        if dirty {
             self.rebuild_snapshot();
         }
 
