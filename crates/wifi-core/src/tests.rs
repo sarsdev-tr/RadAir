@@ -2904,3 +2904,107 @@ fn accepts_raw_80211_ppi_and_mixed_interface_pcapng_streams() {
         CoreError::UnsupportedDatalink(DataLink::ETHERNET)
     ));
 }
+
+#[test]
+fn ignores_unknown_security_in_wids_retains_channel_zero_aps_and_preserves_confirmed_ies() {
+    let ap_beacon = MacAddr([0x00, 0x11, 0x22, 0xAA, 0x01, 0x01]);
+    let ap_assoc_only = MacAddr([0x00, 0x44, 0x55, 0xAA, 0x02, 0x02]);
+    let sta1 = MacAddr([0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01]);
+    let mut analyzer = CaptureAnalyzer::default();
+
+    // 1. Confirmed Beacon with RSN + Vendor IE on ESSID "CorpWiFi"
+    let mut beacon_ies = vec![
+        vec![0x00, 8, b'C', b'o', b'r', b'p', b'W', b'i', b'F', b'i'],
+        vec![0x03, 1, 6],
+        vec![
+            0x30, 18, 0x01, 0x00, 0x00, 0x0F, 0xAC, 0x04, 0x01, 0x00, 0x00, 0x0F, 0xAC, 0x04, 0x01,
+            0x00, 0x00, 0x0F, 0xAC, 0x01,
+        ],
+        vec![0xDD, 7, 0x00, 0x50, 0xF2, 0x02, 0x01, 0x01, 0x80],
+    ];
+    let mut full_mgmt = vec![0x80, 0x00, 0x00, 0x00]; // Beacon
+    full_mgmt.extend_from_slice(&[0xFF; 6]);
+    full_mgmt.extend_from_slice(&ap_beacon.0);
+    full_mgmt.extend_from_slice(&ap_beacon.0);
+    full_mgmt.extend_from_slice(&[0x00, 0x00]); // seq
+    full_mgmt.extend_from_slice(&[0u8; 12]); // fixed 12B
+    for ie in beacon_ies.drain(..) {
+        full_mgmt.extend_from_slice(&ie);
+    }
+    let rt_ch6 = synth_pcap::build_radiotap_frame(
+        synth_pcap::SynthRadio {
+            tsft_us: 1_000,
+            freq_mhz: 2437,
+            rssi_dbm: -45,
+            bad_fcs: false,
+            ampdu_ref: None,
+            phy: synth_pcap::SynthPhy::Legacy { rate_500kbps: 48 },
+        },
+        &full_mgmt,
+    );
+    analyzer.ingest_radiotap_packet(&rt_ch6, 1_000);
+
+    // 2. Subsequent truncated Beacon (broken IE length 200) must NOT wipe vendor_ouis/ie_tags
+    let mut trunc_mgmt = vec![0x80, 0x00, 0x00, 0x00];
+    trunc_mgmt.extend_from_slice(&[0xFF; 6]);
+    trunc_mgmt.extend_from_slice(&ap_beacon.0);
+    trunc_mgmt.extend_from_slice(&ap_beacon.0);
+    trunc_mgmt.extend_from_slice(&[0x10, 0x00]);
+    trunc_mgmt.extend_from_slice(&[0u8; 12]);
+    trunc_mgmt.extend_from_slice(&[0x00, 8, b'C', b'o', b'r', b'p', b'W', b'i', b'F', b'i']);
+    trunc_mgmt.extend_from_slice(&[0xDD, 200, 0x00]); // truncated!
+    let rt_trunc = synth_pcap::build_radiotap_frame(
+        synth_pcap::SynthRadio {
+            tsft_us: 2_000,
+            freq_mhz: 2437,
+            rssi_dbm: -45,
+            bad_fcs: false,
+            ampdu_ref: None,
+            phy: synth_pcap::SynthPhy::Legacy { rate_500kbps: 48 },
+        },
+        &trunc_mgmt,
+    );
+    analyzer.ingest_radiotap_packet(&rt_trunc, 2_000);
+
+    // 3. AssocRequest from different OUI AP on same ESSID -> SecurityLevel::Unknown, NO channel field (raw 802.11 / ch=0)
+    let mut assoc_mgmt = vec![0x00, 0x00, 0x00, 0x00]; // AssocRequest
+    assoc_mgmt.extend_from_slice(&ap_assoc_only.0);
+    assoc_mgmt.extend_from_slice(&sta1.0);
+    assoc_mgmt.extend_from_slice(&ap_assoc_only.0);
+    assoc_mgmt.extend_from_slice(&[0x20, 0x00]);
+    assoc_mgmt.extend_from_slice(&[0x11, 0x04, 0x0A, 0x00]); // 4B fixed params
+    assoc_mgmt.extend_from_slice(&[0x00, 8, b'C', b'o', b'r', b'p', b'W', b'i', b'F', b'i']);
+    let mut rt_no_ch = vec![0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00];
+    rt_no_ch.extend_from_slice(&assoc_mgmt);
+    analyzer.ingest_radiotap_packet(&rt_no_ch, 3_000);
+
+    let snap = analyzer.snapshot(None, None, &FilterQuery::default());
+    let bssids: Vec<MacAddr> = snap
+        .tree
+        .all_bssids()
+        .iter()
+        .map(|b| b.meta.bssid)
+        .collect();
+    assert!(bssids.contains(&ap_beacon));
+    assert!(
+        bssids.contains(&ap_assoc_only),
+        "channel-0 BSSID must stay in NodeTree alongside ch-6 AP"
+    );
+    let beacon_node = snap
+        .tree
+        .all_bssids()
+        .into_iter()
+        .find(|b| b.meta.bssid == ap_beacon)
+        .unwrap();
+    assert!(
+        beacon_node.meta.vendor_ouis.contains(&[0x00, 0x50, 0xF2]),
+        "truncated trailing beacon must preserve confirmed vendor_ouis"
+    );
+    assert!(
+        !snap.observations.iter().any(|o| matches!(
+            o.kind,
+            ObservationKind::SecurityMismatch | ObservationKind::EvilTwinSuspect
+        )),
+        "SecurityLevel::Unknown AP must not trigger false SecurityMismatch/EvilTwinSuspect"
+    );
+}

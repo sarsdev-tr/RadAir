@@ -700,14 +700,21 @@ impl ObservationEngine {
         }
 
         for (essid, entries) in essid_security_map {
-            let distinct: BTreeSet<SecurityLevel> = entries.iter().map(|e| e.security).collect();
-            let distinct_ouis: BTreeSet<[u8; 3]> = entries.iter().map(|e| e.bssid.oui()).collect();
-            let distinct_mfp: BTreeSet<bool> = entries.iter().map(|e| e.mfp_required).collect();
+            let known_entries: Vec<_> = entries
+                .iter()
+                .filter(|e| e.security != SecurityLevel::Unknown)
+                .collect();
+            let distinct: BTreeSet<SecurityLevel> =
+                known_entries.iter().map(|e| e.security).collect();
+            let known_ouis: BTreeSet<[u8; 3]> =
+                known_entries.iter().map(|e| e.bssid.oui()).collect();
+            let distinct_mfp: BTreeSet<bool> =
+                known_entries.iter().map(|e| e.mfp_required).collect();
             if distinct.len() > 1 {
                 let modes: Vec<&str> = distinct.iter().map(|s| s.label()).collect();
                 let summary_modes = modes.join(" vs ");
                 let mut seen_bssid = BTreeSet::new();
-                for entry in &entries {
+                for entry in &known_entries {
                     if !seen_bssid.insert(entry.bssid) {
                         continue;
                     }
@@ -731,9 +738,9 @@ impl ObservationEngine {
             }
 
             let has_cross_oui_sec_conflict =
-                distinct_ouis.len() > 1 && (distinct.len() > 1 || distinct_mfp.len() > 1);
+                known_ouis.len() > 1 && (distinct.len() > 1 || distinct_mfp.len() > 1);
             let has_weak_downgrade =
-                distinct.len() > 1 && entries.iter().any(|e| e.security.is_weak());
+                distinct.len() > 1 && known_entries.iter().any(|e| e.security.is_weak());
             let has_burned_in = entries.iter().any(|e| !e.bssid.is_locally_administered());
             let has_laa = entries.iter().any(|e| e.bssid.is_locally_administered());
             // Legitimate enterprise multi-BSSID LAA APs (UniFi/Aruba/Cisco/6 GHz) either make all
@@ -746,11 +753,11 @@ impl ObservationEngine {
             let has_laa_rogue_coexistence =
                 has_burned_in && has_laa && distinct_base_ouis.len() > 1;
             if has_cross_oui_sec_conflict || has_weak_downgrade || has_laa_rogue_coexistence {
-                let reason: String = if has_weak_downgrade && distinct_ouis.len() == 1 {
+                let reason: String = if has_weak_downgrade && known_ouis.len() == 1 {
                     "Multiple BSSIDs sharing the same ESSID and vendor OUI advertise conflicting security with a weak Open/WEP/TKIP downgrade posture.".into()
                 } else if has_laa_rogue_coexistence
-                    && distinct.len() == 1
-                    && distinct_mfp.len() == 1
+                    && distinct.len() <= 1
+                    && distinct_mfp.len() <= 1
                 {
                     "Distinct BSSIDs including a Locally Administered (randomized) MAC advertise the same ESSID concurrently.".into()
                 } else {
