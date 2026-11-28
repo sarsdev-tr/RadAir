@@ -2,7 +2,8 @@
 //! View Tab 2: 8-column Networks & Channels Table with 10-nibble Physical AP Grouping.
 
 use egui::{CornerRadius, Margin, RichText, Sense, Stroke, Ui};
-use wifi_core::{BssidNode, ObservationEngine};
+use std::collections::BTreeSet;
+use wifi_core::{BssidNode, MacAddr};
 
 use crate::state::{
     NetworkRow, NetworkSortColumn, NetworksSubView, RadAirState, SelectedEntity, resolve_bssid_row,
@@ -140,11 +141,12 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         });
 
     state.ensure_network_rows_cache();
-    let critical_bssids = ObservationEngine::critical_bssids(&state.snapshot.observations);
-    let rows: &[NetworkRow] = state
-        .cached_network_rows
-        .as_ref()
-        .map_or(&[], |c| c.rows.as_slice());
+    static EMPTY_CRITICAL: BTreeSet<MacAddr> = BTreeSet::new();
+    let (rows, critical_bssids): (&[NetworkRow], &BTreeSet<MacAddr>) =
+        match state.cached_network_rows.as_ref() {
+            Some(c) => (c.rows.as_slice(), &c.critical_bssids),
+            None => (&[], &EMPTY_CRITICAL),
+        };
     let tree = &state.snapshot.tree;
     let selected_bssid = match state.selected {
         SelectedEntity::Bssid(mac) => Some(mac),

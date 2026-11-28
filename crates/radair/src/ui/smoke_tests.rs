@@ -370,6 +370,18 @@ fn headless_egui_renders_cleanly_at_narrow_1024x640_viewport() {
         egui::vec2(1024.0, 640.0),
     );
     assert_eq!(state.selected_packet_idx, None);
+
+    // Short viewport with selected packet dissector must stay cleanly bounded without panic.
+    state.selected = SelectedEntity::None;
+    state.selected_packet_idx = Some(0);
+    run_single_frame_with_size(
+        &ctx,
+        &mut state,
+        Vec::new(),
+        Modifiers::NONE,
+        egui::vec2(1024.0, 260.0),
+    );
+    assert_eq!(state.selected_packet_idx, Some(0));
 }
 
 #[test]

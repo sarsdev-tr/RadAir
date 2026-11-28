@@ -441,6 +441,9 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
 
     if let Some(raw_idx) = pending_selection {
         state.selected_packet_idx = Some(raw_idx);
+        if !has_selection {
+            ui.ctx().request_repaint();
+        }
     }
     if let Some(action) = pending_action {
         match action {
@@ -457,7 +460,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         }
     }
 
-    if state.selected_packet_idx.is_some() {
+    if has_selection {
         let (split_rect, split_resp) = ui.allocate_exact_size(
             egui::vec2(ui.available_width().max(60.0), 5.0),
             Sense::click_and_drag(),
@@ -724,7 +727,7 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
         .flatten()
         .filter(|&(s, e)| s < e && e <= data.len());
 
-    let inner_h = (panel_h - 16.0).max(120.0);
+    let inner_h = (panel_h - 16.0).max(40.0);
     egui::Frame::new()
         .fill(ThemeTokens::BG_INPUT)
         .stroke(Stroke::new(1.0_f32, ThemeTokens::BORDER_STRONG))
