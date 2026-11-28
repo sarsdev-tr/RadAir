@@ -90,12 +90,15 @@ def main():
         ap_by_sec_ch[(sec, band, ch)] = float(r["busy_pct"])
 
     qbss_by_sec_ch = {}
+    min_qbss_ts = min((int(r["ts_us"]) for r in qbss_rows), default=0)
     for r in qbss_rows:
-        ts_us = int(r["ts_us"])
+        rel_raw = (r.get("rel_ts_us") or "").strip()
+        ts_us = int(rel_raw) if rel_raw else (int(r["ts_us"]) - min_qbss_ts)
         sec = ts_us // 1_000_000
+        band = (r.get("band") or "").strip()
         ch = int(r["channel"])
         val = float(r["channel_util_pct"])
-        qbss_by_sec_ch.setdefault((sec, ch), []).append(val)
+        qbss_by_sec_ch.setdefault((sec, band, ch), []).append(val)
 
     aligned = []
     for (sec, band, ch), ap_busy in sorted(ap_by_sec_ch.items()):
@@ -104,8 +107,8 @@ def main():
             continue
         comp = ra["computed_util_pct"]
         qbss_val = ra["qbss_median_util_pct"]
-        if qbss_val is None and (sec, ch) in qbss_by_sec_ch:
-            vals = qbss_by_sec_ch[(sec, ch)]
+        if qbss_val is None and (sec, band, ch) in qbss_by_sec_ch:
+            vals = qbss_by_sec_ch[(sec, band, ch)]
             qbss_val = sum(vals) / len(vals)
         aligned.append(
             {
