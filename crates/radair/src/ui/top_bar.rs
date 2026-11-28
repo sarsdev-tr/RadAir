@@ -23,11 +23,33 @@ fn channel_plan_short_label(plan: LiveChannelPlan) -> String {
     }
 }
 
+fn radair_logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let key = egui::Id::new("radair_logo_tex");
+    if let Some(cached) = ctx.data_mut(|d| d.get_temp::<Option<egui::TextureHandle>>(key)) {
+        return cached;
+    }
+    let loaded =
+        eframe::icon_data::from_png_bytes(include_bytes!("../../../../assets/radair_icon.png"))
+            .ok()
+            .map(|icon| {
+                let img = egui::ColorImage::from_rgba_unmultiplied(
+                    [icon.width as usize, icon.height as usize],
+                    &icon.rgba,
+                );
+                ctx.load_texture("radair_logo", img, egui::TextureOptions::LINEAR)
+            });
+    ctx.data_mut(|d| d.insert_temp(key, loaded.clone()));
+    loaded
+}
+
 pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     ui.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
 
-        // 1. Left group: Brand + 4 categorized dropdown menus + single Capture/Stop action
+        // 1. Left group: Logo + Brand + 4 categorized dropdown menus + single Capture/Stop action
+        if let Some(tex) = radair_logo_texture(ui.ctx()) {
+            ui.add(egui::Image::new((tex.id(), egui::vec2(20.0, 20.0))));
+        }
         ui.label(
             RichText::new("RadAir")
                 .strong()
@@ -534,12 +556,26 @@ fn show_filter_box(ui: &mut Ui, state: &mut RadAirState) {
             16.0
         };
     let filter_w = (ui.available_width() - trailing_reserve).clamp(110.0, 260.0);
-    let filter_resp = ui.add(
-        TextEdit::singleline(&mut state.filter_text)
-            .desired_width(filter_w)
-            .hint_text("Filter… (Ctrl+F)")
-            .font(egui::TextStyle::Monospace),
-    );
+    let filter_resp = ui
+        .scope(|ui| {
+            if !state.filter_invalid_tokens.is_empty() {
+                let s = egui::Stroke::new(1.0_f32, ThemeTokens::STATUS_CRITICAL);
+                ui.visuals_mut().widgets.inactive.bg_stroke = s;
+                ui.visuals_mut().widgets.hovered.bg_stroke = s;
+                ui.visuals_mut().selection.stroke = s;
+            } else if !state.filter_text.trim().is_empty() {
+                let s =
+                    egui::Stroke::new(1.0_f32, ThemeTokens::STATUS_HEALTHY.gamma_multiply(0.75));
+                ui.visuals_mut().widgets.inactive.bg_stroke = s;
+            }
+            ui.add(
+                TextEdit::singleline(&mut state.filter_text)
+                    .desired_width(filter_w)
+                    .hint_text("Filter… (Ctrl+F)")
+                    .font(egui::TextStyle::Monospace),
+            )
+        })
+        .inner;
     if state.focus_filter_next_frame {
         filter_resp.request_focus();
         state.focus_filter_next_frame = false;
