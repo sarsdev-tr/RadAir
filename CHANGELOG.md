@@ -4,6 +4,31 @@ All notable changes to RadAir are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Semantic Versioning](https://semver.org/spec/v2.0.0.html), and the RadAir release notes guide (`docs/RELEASE_NOTES_STYLE.md`).
 
+## [0.4.2] - 2026-11-29
+
+### Highlights
+- Fixed remote SSH capture sessions closing immediately after launch so `ssh://` sensors keep streaming until stopped and tear down `tcpdump` cleanly once stdin closes.
+- Fixed WPA2 filter decryption skipping unnecessary pairwise key scans on multicast traffic, aligned `scripts/compare_reference.py` QBSS comparisons by relative time and band, and smoothed first-click and short-viewport layouts in the packet dissector.
+- Tightened `sudoers` `NOPASSWD: ALL` negation handling, excluded non-LAA `Unknown`-security APs from mixed Evil-Twin alerts, cached critical BSSIDs per snapshot, and hardened Debian and changelog release packaging.
+- Refreshed the fullscreen `1920x1080` `About RadAir` screenshot (`docs/screenshots/17_modal_about_license.png`) for `v0.4.2`.
+
+### Changed
+- Bumped workspace crates (`wifi-oui`, `wifi-core`, `wifi-capture`, `radair`) to `0.4.2` and refreshed golden CLI baselines (`crates/radair/tests/golden/`).
+- Stored `critical_bssids` inside `NetworkRowsCache` (`crates/radair/src/state/mod.rs`) and borrowed cached sets in `crates/radair/src/ui/networks_view.rs` instead of reallocating per frame.
+- Pinned `cargo-bundle` to `0.12.0`, updated `.deb` `DEBIAN/control` `Installed-Size`, and switched `CHANGELOG.md` matching to literal prefix lookup in `.github/workflows/release.yml`.
+- Updated `docs/screenshots/17_modal_about_license.png` (`1920x1080`), `SECURITY.md`, `docs/TEST_REPORT.md`, and `.github/ISSUE_TEMPLATE/bug_report.yml` for `v0.4.2`.
+
+### Fixed
+- Duplicated SSH stdin to descriptor `3` (`exec 3<&0`), closed `3<&-` in `tcpdump` and channel-hopper children, read descriptor `3` in the EOF watchdog (`cat <&3`), cleared traps inside `cleanup()`, added `ssh -T`, and extended EOF shutdown wait to `1200ms` in `crates/wifi-capture/src/remote.rs` (`build_ssh_remote_cmd`, `run_single_remote_session`).
+- Changed `sudo_list_grants_nopass_for_exe` in `crates/wifi-capture/src/live.rs` to evaluate `sudoers` rules in last-match-wins order so trailing `!` negations and `PASSWD:` overrides revoke earlier `NOPASSWD: ALL` grants.
+- Guarded pairwise TK lookups and fallback scans in `Wpa2Decryptor::try_decrypt_frame_with_cipher` (`crates/wifi-core/src/crypto_wpa/decryptor.rs`) with `!is_group_frame`, skipped already-tried `(bssid, sta)` pairs, and skipped non-LAA `SecurityLevel::Unknown` sibling BSSIDs during `EvilTwinSuspect` conflict emission in `crates/wifi-core/src/observations.rs`.
+- Fixed first-click one-frame dissector overflow via `has_selection` + `request_repaint()` and lowered `show_hex_dissector` minimum height floor from `120.0` to `40.0` in `crates/radair/src/ui/packets_view.rs`.
+- Aligned `scripts/compare_reference.py` `--qbss` lookups on `rel_ts_us` (with `ts_us - min_qbss_ts` fallback) and `(sec, band, ch)` keys so `2.4 GHz` and `6 GHz` channel numbers do not collide.
+
+### Hardware scope
+- Verified across `199` workspace and golden CLI tests (`0` failed, `0` ignored) and `383` audited dependency packages (`LICENSE AUDIT PASSED`).
+- Physical `6 GHz` live capture (`MT7921AU`) and on-device Raspberry Pi ARM64 field testing remain pending physical hardware availability.
+
 ## [0.4.1] - 2026-11-29
 
 ### Highlights
@@ -227,6 +252,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Se
 - Verified `127 / 127` workspace and golden tests, `383`-package `LICENSE AUDIT PASSED`, Linux `MT7612U` live monitor (`2.4 GHz` / `5 GHz` +DFS), `Kismet 2026.10.R1` process-tree benchmark, `86,591`-frame anonymized residential field traces with `tshark 4.2.2` calibration, macOS Apple M2 `11/11 PASS`, and Windows 11 `9/9 PASS` + passive fallback (`4,420` frames).
 - Physical `6 GHz` / `802.11ax` live capture (`MT7921AU`), multi-NIC concurrent arrays (`capture-multi`), physical OpenWrt `iw survey` correlation, and Raspberry Pi field deployment remain pending physical hardware availability.
 
+[0.4.2]: https://github.com/sarsdev-tr/RadAir/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/sarsdev-tr/RadAir/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/sarsdev-tr/RadAir/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/sarsdev-tr/RadAir/compare/v0.2.2...v0.3.0
