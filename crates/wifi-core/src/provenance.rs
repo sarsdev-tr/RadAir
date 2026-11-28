@@ -123,12 +123,19 @@ pub fn anonymize_macs_in_text(text: &str, pseudo: Option<&MacPseudonymizer>) -> 
     let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
     while i < bytes.len() {
-        let prev_colon_hex = i >= 2 && bytes[i - 1] == b':' && bytes[i - 2].is_ascii_hexdigit();
-        let next_colon_hex =
-            i + 18 < bytes.len() && bytes[i + 17] == b':' && bytes[i + 18].is_ascii_hexdigit();
+        let prev_colon_octet = i >= 3
+            && bytes[i - 1] == b':'
+            && bytes[i - 2].is_ascii_hexdigit()
+            && bytes[i - 3].is_ascii_hexdigit()
+            && (i == 3 || !bytes[i - 4].is_ascii_alphanumeric());
+        let next_colon_octet = i + 19 < bytes.len()
+            && bytes[i + 17] == b':'
+            && bytes[i + 18].is_ascii_hexdigit()
+            && bytes[i + 19].is_ascii_hexdigit()
+            && (i + 20 == bytes.len() || !bytes[i + 20].is_ascii_alphanumeric());
         if i + 17 <= bytes.len()
-            && (i == 0 || (!bytes[i - 1].is_ascii_hexdigit() && !prev_colon_hex))
-            && (i + 17 == bytes.len() || (!bytes[i + 17].is_ascii_hexdigit() && !next_colon_hex))
+            && (i == 0 || (!bytes[i - 1].is_ascii_hexdigit() && !prev_colon_octet))
+            && (i + 17 == bytes.len() || (!bytes[i + 17].is_ascii_hexdigit() && !next_colon_octet))
             && is_colon_mac_slice(&bytes[i..i + 17])
             && let Ok(mac) = text[i..i + 17].parse::<MacAddr>()
         {
@@ -523,5 +530,22 @@ mod tests {
         let md = prov.to_markdown_block();
         assert!(md.contains("adapter `MediaTek MT7612U`"));
         assert!(md.contains("iface `wlx0`"));
+    }
+
+    #[test]
+    fn anonymizes_prefixed_macs_and_preserves_8_octet_sequences() {
+        let p = MacPseudonymizer::new("lab-key-2026", false);
+        let input = "bssid:AA:BB:CC:11:22:33 sta:02:11:22:33:44:55 mac:AA:BB:CC:11:22:33 \
+                     mld:AA:BB:CC:44:55:66 AA:BB:CC:11:22:33:deauth eui64=00:11:22:33:44:55:66:77";
+        let out = anonymize_macs_in_text(input, Some(&p));
+        assert!(!out.contains("AA:BB:CC:11:22:33"));
+        assert!(!out.contains("02:11:22:33:44:55"));
+        assert!(!out.contains("AA:BB:CC:44:55:66"));
+        assert!(out.contains("bssid:"));
+        assert!(out.contains("sta:"));
+        assert!(out.contains("mac:"));
+        assert!(out.contains("mld:"));
+        assert!(out.contains(":deauth"));
+        assert!(out.contains("00:11:22:33:44:55:66:77"));
     }
 }

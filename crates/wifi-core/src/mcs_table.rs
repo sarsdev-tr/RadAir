@@ -72,6 +72,16 @@ pub fn vht_kbps(bw_mhz: u16, mcs: u8, nss: u8, short_gi: bool) -> u32 {
         return ((13_000 * streams + 1) / 3) * 100;
     }
     let base_1ss = match (bw_mhz, short_gi) {
+        (40, false) => match idx {
+            8 => 162_000,
+            9 => 180_000,
+            _ => HT_40_LGI_1SS[idx],
+        },
+        (40, true) => match idx {
+            8 => 180_000,
+            9 => 200_000,
+            _ => HT_40_SGI_1SS[idx],
+        },
         (80, false) => VHT_80_LGI_1SS[idx],
         (80, true) => VHT_80_SGI_1SS[idx],
         (160, false) => VHT_160_LGI_1SS[idx],
@@ -110,19 +120,21 @@ pub fn he_kbps(bw_mhz: u16, mcs: u8, nss: u8, gi_ns: u16) -> u32 {
     scaled * streams
 }
 
-/// Returns EHT (802.11be) physical data rate in kbps (extends HE with 320 MHz & MCS 12–15).
+/// Returns EHT (802.11be) physical data rate in kbps (extends HE with 320 MHz, 16SS & MCS 12–15).
 pub fn eht_kbps(bw_mhz: u16, mcs: u8, nss: u8, gi_ns: u16) -> u32 {
-    let bw_scale = if bw_mhz >= 320 { 2 } else { 1 };
+    let bw_scale = if bw_mhz >= 320 { 2u64 } else { 1u64 };
     let effective_bw = if bw_mhz >= 320 { 160 } else { bw_mhz };
-    match mcs {
+    let streams = u64::from(nss.clamp(1, 16));
+    let rate = match mcs {
         // 4096-QAM rate 3/4 (9 b/sym vs 8.333 b/sym at 1024-QAM 5/6 = 27/25 = 1.08x)
-        12 => (he_kbps(effective_bw, 11, nss, gi_ns) * bw_scale * 27) / 25,
+        12 => (u64::from(he_kbps(effective_bw, 11, 1, gi_ns)) * streams * bw_scale * 27) / 25,
         // 4096-QAM rate 5/6 (10 b/sym vs 8.333 b/sym = 6/5 = 1.20x)
-        13 => (he_kbps(effective_bw, 11, nss, gi_ns) * bw_scale * 6) / 5,
+        13 => (u64::from(he_kbps(effective_bw, 11, 1, gi_ns)) * streams * bw_scale * 6) / 5,
         // EHT-DUP (MCS 14: 20 MHz BPSK-DCM 1/2 duplicated across 2 subchannels -> 1/4 of 1SS MCS 0)
-        14 => (he_kbps(effective_bw, 0, 1, gi_ns) * bw_scale / 4).max(1_000),
+        14 => (u64::from(he_kbps(effective_bw, 0, 1, gi_ns)) * bw_scale / 4).max(1_000),
         // BPSK-DCM (MCS 15: BPSK 1/2 DCM -> 1/2 of 1SS MCS 0)
-        15 => (he_kbps(effective_bw, 0, 1, gi_ns) * bw_scale / 2).max(1_000),
-        m => he_kbps(effective_bw, m.min(11), nss, gi_ns) * bw_scale,
-    }
+        15 => (u64::from(he_kbps(effective_bw, 0, 1, gi_ns)) * bw_scale / 2).max(1_000),
+        m => u64::from(he_kbps(effective_bw, m.min(11), 1, gi_ns)) * streams * bw_scale,
+    };
+    rate.min(u64::from(u32::MAX)) as u32
 }
