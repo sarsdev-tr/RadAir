@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Hierarchical `NodeTree` (`Channel -> PhysicalAP (10-nibble) -> BSSID -> Client`) built from time-slices.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use wifi_oui::OuiDatabase;
 
@@ -242,11 +242,13 @@ impl BssidMetadata {
             self.security = resolved_sec;
             self.mfp_required = ies.security.mfp_required;
         }
-        self.amendments = ies.amendments;
-        self.latest_ies.clone_from(&ies.ies);
-        self.latest_vendor_ies.clone_from(&ies.vendor_ies);
-        self.ie_tags = ies.ies.iter().map(|ie| ie.tag_id).collect();
-        self.vendor_ouis = ies.vendor_ies.iter().map(|v| v.oui).collect();
+        if !ies.ie_truncated || !self.has_confirmed_security {
+            self.amendments = ies.amendments;
+            self.latest_ies.clone_from(&ies.ies);
+            self.latest_vendor_ies.clone_from(&ies.vendor_ies);
+            self.ie_tags = ies.ies.iter().map(|ie| ie.tag_id).collect();
+            self.vendor_ouis = ies.vendor_ies.iter().map(|v| v.oui).collect();
+        }
         if ies.ie_truncated {
             self.has_truncated_ie = true;
         }
@@ -348,7 +350,9 @@ impl NodeTree {
             (Band, u8, MacAddr),
             Vec<(MacAddr, AirtimeCounters)>,
         > = BTreeMap::new();
+        let mut seen_ch_client_bssids = BTreeSet::new();
         for (&(band, ch, bssid, sta), counters) in &slice.by_channel_station {
+            seen_ch_client_bssids.insert(bssid);
             clients_by_ch_bssid
                 .entry((band, ch, bssid))
                 .or_default()
@@ -357,8 +361,8 @@ impl NodeTree {
 
         let mut clients_by_bssid: BTreeMap<MacAddr, Vec<(MacAddr, AirtimeCounters)>> =
             BTreeMap::new();
-        if clients_by_ch_bssid.is_empty() {
-            for (&(bssid, sta), counters) in &slice.by_station {
+        for (&(bssid, sta), counters) in &slice.by_station {
+            if !seen_ch_client_bssids.contains(&bssid) {
                 clients_by_bssid
                     .entry(bssid)
                     .or_default()
@@ -366,25 +370,24 @@ impl NodeTree {
             }
         }
 
-        let entries: Vec<((Band, u8, MacAddr), &AirtimeCounters)> =
-            if !slice.by_channel_bssid.is_empty() {
-                slice
-                    .by_channel_bssid
-                    .iter()
-                    .map(|(&k, cnt)| (k, cnt))
-                    .collect()
-            } else {
-                slice
-                    .by_bssid
-                    .iter()
-                    .map(|(&bssid, cnt)| {
-                        let (band, ch) = catalog
-                            .get(&bssid)
-                            .map_or((Band::Unknown, 0), |m| (m.band, m.channel));
-                        ((band, ch, bssid), cnt)
-                    })
-                    .collect()
-            };
+        let mut entries: Vec<((Band, u8, MacAddr), &AirtimeCounters)> = slice
+            .by_channel_bssid
+            .iter()
+            .map(|(&k, cnt)| (k, cnt))
+            .collect();
+        let seen_ch_bssids: BTreeSet<MacAddr> = slice
+            .by_channel_bssid
+            .keys()
+            .map(|&(_, _, bssid)| bssid)
+            .collect();
+        for (&bssid, cnt) in &slice.by_bssid {
+            if !seen_ch_bssids.contains(&bssid) {
+                let (band, ch) = catalog
+                    .get(&bssid)
+                    .map_or((Band::Unknown, 0), |m| (m.band, m.channel));
+                entries.push(((band, ch, bssid), cnt));
+            }
+        }
 
         for ((band, channel, bssid), counters) in entries {
             let mut meta = catalog
