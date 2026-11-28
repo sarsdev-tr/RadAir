@@ -12,25 +12,27 @@ use crate::state::{
 use crate::theme::apply_industrial_theme;
 use crate::ui;
 
-fn make_raw_input(events: Vec<Event>, modifiers: Modifiers) -> RawInput {
+fn make_raw_input_with_size(
+    events: Vec<Event>,
+    modifiers: Modifiers,
+    screen_size: egui::Vec2,
+) -> RawInput {
     RawInput {
-        screen_rect: Some(Rect::from_min_size(
-            egui::pos2(0.0, 0.0),
-            egui::vec2(1440.0, 860.0),
-        )),
+        screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), screen_size)),
         modifiers,
         events,
         ..Default::default()
     }
 }
 
-fn run_single_frame_with_mods(
+fn run_single_frame_with_size(
     ctx: &egui::Context,
     state: &mut RadAirState,
     events: Vec<Event>,
     modifiers: Modifiers,
+    screen_size: egui::Vec2,
 ) {
-    let input = make_raw_input(events, modifiers);
+    let input = make_raw_input_with_size(events, modifiers, screen_size);
     let output = ctx.run(input, |ctx| {
         state.flush_debounced_filter(ctx);
         state.handle_keyboard_shortcuts(ctx);
@@ -55,6 +57,7 @@ fn run_single_frame_with_mods(
         if state.selected != SelectedEntity::None {
             egui::SidePanel::right("context_inspector")
                 .default_width(360.0)
+                .min_width(320.0)
                 .show(ctx, |ui| {
                     ui::inspector::show(ui, state);
                 });
@@ -95,6 +98,15 @@ fn run_single_frame_with_mods(
     assert!(!output.shapes.is_empty(), "egui frame should emit shapes");
 }
 
+fn run_single_frame_with_mods(
+    ctx: &egui::Context,
+    state: &mut RadAirState,
+    events: Vec<Event>,
+    modifiers: Modifiers,
+) {
+    run_single_frame_with_size(ctx, state, events, modifiers, egui::vec2(1440.0, 860.0));
+}
+
 fn run_single_frame(ctx: &egui::Context, state: &mut RadAirState, events: Vec<Event>) {
     run_single_frame_with_mods(ctx, state, events, Modifiers::NONE);
 }
@@ -117,17 +129,16 @@ fn press_key(key: Key, ctrl: bool) -> (Vec<Event>, Modifiers) {
     )
 }
 
-#[test]
-fn headless_egui_renders_all_views_states_inspector_and_modals_without_panic() {
-    let ctx = egui::Context::default();
-    apply_industrial_theme(&ctx);
-
+fn exercise_full_ui_at_viewport(
+    ctx: &egui::Context,
+    screen_size: egui::Vec2,
+) -> (RadAirState, wifi_core::MacAddr) {
     let mut state = RadAirState::new_headless(wifi_core::RfPolicyProfile::Default);
     state.config.explain_mode = true;
 
     // 1. Empty state
     state.product_state = ProductState::Empty;
-    run_single_frame(&ctx, &mut state, Vec::new());
+    run_single_frame_with_size(ctx, &mut state, Vec::new(), Modifiers::NONE, screen_size);
 
     // 2. Loading state
     state.product_state = ProductState::Loading(CaptureProgress {
@@ -135,7 +146,7 @@ fn headless_egui_renders_all_views_states_inspector_and_modals_without_panic() {
         total_bytes: 1024,
         packets_read: 42,
     });
-    run_single_frame(&ctx, &mut state, Vec::new());
+    run_single_frame_with_size(ctx, &mut state, Vec::new(), Modifiers::NONE, screen_size);
 
     // 3. Error state (empty capture)
     state.product_state = ProductState::Error(ActionableCaptureError {
@@ -145,9 +156,9 @@ fn headless_egui_renders_all_views_states_inspector_and_modals_without_panic() {
         can_fallback_to_offline: true,
         requires_elevation: false,
     });
-    run_single_frame(&ctx, &mut state, Vec::new());
+    run_single_frame_with_size(ctx, &mut state, Vec::new(), Modifiers::NONE, screen_size);
 
-    // 4. Active sample trace across all 5 ViewModes + subviews + What-If overlay
+    // 4. Active sample trace across all 5 ViewModes + subviews + What-If overlay + spectrum bands
     state.load_sample_capture();
     assert!(matches!(state.product_state, ProductState::Active));
 
@@ -170,10 +181,36 @@ fn headless_egui_renders_all_views_states_inspector_and_modals_without_panic() {
                 NetworksSubView::StationsProbes,
             ] {
                 state.networks_subview = sub;
-                run_single_frame(&ctx, &mut state, Vec::new());
+                run_single_frame_with_size(
+                    ctx,
+                    &mut state,
+                    Vec::new(),
+                    Modifiers::NONE,
+                    screen_size,
+                );
+            }
+        } else if view == ViewMode::Packets {
+            state.selected_packet_idx = None;
+            run_single_frame_with_size(ctx, &mut state, Vec::new(), Modifiers::NONE, screen_size);
+            state.selected_packet_idx = Some(0);
+            run_single_frame_with_size(ctx, &mut state, Vec::new(), Modifiers::NONE, screen_size);
+        } else if view == ViewMode::Spectrum {
+            for band in [
+                wifi_core::Band::Band24Ghz,
+                wifi_core::Band::Band5Ghz,
+                wifi_core::Band::Band6Ghz,
+            ] {
+                state.spectrum_band = band;
+                run_single_frame_with_size(
+                    ctx,
+                    &mut state,
+                    Vec::new(),
+                    Modifiers::NONE,
+                    screen_size,
+                );
             }
         } else {
-            run_single_frame(&ctx, &mut state, Vec::new());
+            run_single_frame_with_size(ctx, &mut state, Vec::new(), Modifiers::NONE, screen_size);
         }
     }
 
@@ -230,7 +267,7 @@ fn headless_egui_renders_all_views_states_inspector_and_modals_without_panic() {
             InspectorTab::IeHex,
         ] {
             state.inspector_tab = tab;
-            run_single_frame(&ctx, &mut state, Vec::new());
+            run_single_frame_with_size(ctx, &mut state, Vec::new(), Modifiers::NONE, screen_size);
         }
     }
 
@@ -241,7 +278,17 @@ fn headless_egui_renders_all_views_states_inspector_and_modals_without_panic() {
     state.show_wpa_modal = true;
     state.show_remote_modal = true;
     state.show_diff_modal = true;
-    run_single_frame(&ctx, &mut state, Vec::new());
+    run_single_frame_with_size(ctx, &mut state, Vec::new(), Modifiers::NONE, screen_size);
+
+    (state, bssid_node.meta.bssid)
+}
+
+#[test]
+fn headless_egui_renders_all_views_states_inspector_and_modals_without_panic() {
+    let ctx = egui::Context::default();
+    apply_industrial_theme(&ctx);
+
+    let (mut state, bssid_mac) = exercise_full_ui_at_viewport(&ctx, egui::vec2(1440.0, 860.0));
 
     // 7. Escape closes modals first, then clears Inspector selection; keys 1..5, arrows, Backspace, Ctrl+F
     let (ev, md) = press_key(Key::Escape, false);
@@ -268,7 +315,7 @@ fn headless_egui_renders_all_views_states_inspector_and_modals_without_panic() {
     run_single_frame_with_mods(&ctx, &mut state, ev, md);
     assert_eq!(state.view_mode, ViewMode::Treemap);
 
-    state.drill_level = TreemapDrillLevel::Bssid(bssid_node.meta.bssid);
+    state.drill_level = TreemapDrillLevel::Bssid(bssid_mac);
     let (ev, md) = press_key(Key::Backspace, false);
     run_single_frame_with_mods(&ctx, &mut state, ev, md);
     assert!(matches!(
@@ -287,4 +334,15 @@ fn headless_egui_renders_all_views_states_inspector_and_modals_without_panic() {
         ctx.memory(|m| m.focused().is_some()),
         "Ctrl+F must focus filter TextEdit"
     );
+}
+
+#[test]
+fn headless_egui_renders_cleanly_at_narrow_1024x640_viewport() {
+    let ctx = egui::Context::default();
+    apply_industrial_theme(&ctx);
+
+    let (mut state, _) = exercise_full_ui_at_viewport(&ctx, egui::vec2(1024.0, 640.0));
+    let (ev, md) = press_key(Key::Escape, false);
+    run_single_frame_with_size(&ctx, &mut state, ev, md, egui::vec2(1024.0, 640.0));
+    assert!(!state.show_about_modal && !state.show_diff_modal);
 }
