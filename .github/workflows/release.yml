@@ -113,11 +113,11 @@ jobs:
             libssl-dev \
             gcc-aarch64-linux-gnu
           rustup target add aarch64-unknown-linux-gnu
-          cargo install cargo-bundle --locked
+          cargo install cargo-bundle --version 0.12.0 --locked
 
       - name: Install cargo-bundle on macOS
         if: runner.os == 'macOS'
-        run: cargo install cargo-bundle --locked
+        run: cargo install cargo-bundle --version 0.12.0 --locked
 
       - name: Build Windows standalone binary, sign (if secret set) & archive
         if: runner.os == 'Windows'
@@ -190,6 +190,12 @@ jobs:
           if [ -d target/release/deb_repack/DEBIAN ]; then
             chmod 0755 target/release/deb_repack/DEBIAN
             (cd target/release/deb_repack && find usr lib -type f -print0 | xargs -0 md5sum > DEBIAN/md5sums)
+            INSTALLED_KB="$(du -sk target/release/deb_repack/usr target/release/deb_repack/lib | awk '{s+=$1} END {print s}')"
+            if grep -q '^Installed-Size:' target/release/deb_repack/DEBIAN/control; then
+              sed -i "s/^Installed-Size:.*/Installed-Size: ${INSTALLED_KB}/" target/release/deb_repack/DEBIAN/control
+            else
+              echo "Installed-Size: ${INSTALLED_KB}" >> target/release/deb_repack/DEBIAN/control
+            fi
           fi
           dpkg-deb --root-owner-group -b target/release/deb_repack "dist/linux/${DEB_NAME}"
           dpkg-deb -c "dist/linux/${DEB_NAME}"
@@ -364,7 +370,7 @@ jobs:
             echo "HAS_RELEASE_NOTES=true" >> "$GITHUB_ENV"
           elif [ -f "CHANGELOG.md" ]; then
             awk -v ver="$VERSION" '
-              $0 ~ "^## \\[" ver "\\]" { found=1; next }
+              index($0, "## [" ver "]") == 1 { found=1; next }
               found && /^## \[/ { exit }
               found { print }
             ' CHANGELOG.md > release_notes.md
