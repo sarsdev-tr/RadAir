@@ -48,3 +48,7 @@ These rules apply to all coding agents and contributors working in this reposito
   - `python3 scripts/license_audit.py`
   - `cargo test --locked --workspace`
 - Never echo, print, or log git remote URLs or personal access tokens. Run push and API commands with `set +x` and scrub any `https://[^@]+@` pattern from stderr.
+
+## 5. Non-code synchronization before every push
+
+- Follow [`.agents/rules/non-code-sync.md`](.agents/rules/non-code-sync.md) before every `git push` and release bump so documentation, packaging units, workflow asset paths, issue templates, golden baselines, and OUI/license notices stay aligned with the codebase.
