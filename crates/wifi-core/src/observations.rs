@@ -765,6 +765,9 @@ impl ObservationEngine {
                 };
                 let mut seen_bssid = BTreeSet::new();
                 for entry in &entries {
+                    if !has_laa_rogue_coexistence && entry.security == SecurityLevel::Unknown {
+                        continue;
+                    }
                     if policy.check_authorized_bssid(&essid, entry.bssid) == Some(true) {
                         continue;
                     }

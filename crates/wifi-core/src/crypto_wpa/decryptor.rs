@@ -822,20 +822,23 @@ impl Wpa2Decryptor {
             }
         }
 
-        if let (Some(bss), Some(sta)) = (frame.bssid, frame.station_mac)
-            && let Some(tk) = self.active_tks.get(&(bss, sta))
-            && let Some((pt, cipher)) = tk.try_decrypt_mpdu_with_cipher(mpdu)
-        {
-            let summary = format_summary(&pt);
-            return Some((pt, summary, cipher));
-        }
-
-        for ((bss, _), tk) in &self.active_tks {
-            if frame.bssid.is_none_or(|fb| fb == *bss)
+        if !is_group_frame {
+            if let (Some(bss), Some(sta)) = (frame.bssid, frame.station_mac)
+                && let Some(tk) = self.active_tks.get(&(bss, sta))
                 && let Some((pt, cipher)) = tk.try_decrypt_mpdu_with_cipher(mpdu)
             {
                 let summary = format_summary(&pt);
                 return Some((pt, summary, cipher));
+            }
+
+            for ((bss, sta), tk) in &self.active_tks {
+                if frame.bssid.is_none_or(|fb| fb == *bss)
+                    && !(frame.bssid == Some(*bss) && frame.station_mac == Some(*sta))
+                    && let Some((pt, cipher)) = tk.try_decrypt_mpdu_with_cipher(mpdu)
+                {
+                    let summary = format_summary(&pt);
+                    return Some((pt, summary, cipher));
+                }
             }
         }
         if is_group_frame && frame.kind == crate::model::FrameKind::Data {

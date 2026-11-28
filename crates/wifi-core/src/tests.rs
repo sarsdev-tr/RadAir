@@ -3008,3 +3008,82 @@ fn ignores_unknown_security_in_wids_retains_channel_zero_aps_and_preserves_confi
         "SecurityLevel::Unknown AP must not trigger false SecurityMismatch/EvilTwinSuspect"
     );
 }
+
+#[test]
+fn evil_twin_conflict_skips_non_laa_unknown_security_sibling_bssid() {
+    let mut analyzer = CaptureAnalyzer::new(FcsFilterMode::AcceptEverything);
+    // Use locally generated OUIs cleanly (bit 1 of octet 0 MUST be 0 so none are LAA).
+    let ap_wpa2 = MacAddr([0x00, 0x11, 0x22, 0xAA, 0xBB, 0x01]);
+    let ap_open = MacAddr([0x00, 0x33, 0x44, 0xCC, 0xDD, 0x02]);
+    let ap_unknown = MacAddr([0x00, 0x55, 0x66, 0xEE, 0xFF, 0x03]);
+    let sta = MacAddr([0x02, 0x99, 0x88, 0x77, 0x66, 0x55]);
+
+    for (ts, bssid, cap_privacy, rsn) in [
+        (1_000u64, ap_wpa2, 0x0411u16, true),
+        (2_000u64, ap_open, 0x0401u16, false),
+    ] {
+        let mut beacon = vec![0x80, 0x00, 0x00, 0x00];
+        beacon.extend_from_slice(&[0xFF; 6]);
+        beacon.extend_from_slice(&bssid.0);
+        beacon.extend_from_slice(&bssid.0);
+        beacon.extend_from_slice(&[0x10, 0x00]);
+        beacon.extend_from_slice(&0u64.to_le_bytes());
+        beacon.extend_from_slice(&100u16.to_le_bytes());
+        beacon.extend_from_slice(&cap_privacy.to_le_bytes());
+        beacon.extend_from_slice(&[0x00, 6, b'E', b'v', b'i', b'l', b'A', b'P']);
+        beacon.extend_from_slice(&[0x03, 1, 6]);
+        if rsn {
+            beacon.extend_from_slice(&[
+                0x30, 20, 0x01, 0x00, 0x00, 0x0F, 0xAC, 0x04, 0x01, 0x00, 0x00, 0x0F, 0xAC, 0x04,
+                0x01, 0x00, 0x00, 0x0F, 0xAC, 0x02, 0x0C, 0x00,
+            ]);
+        }
+        let rt = synth_pcap::build_radiotap_frame(
+            synth_pcap::SynthRadio {
+                tsft_us: ts,
+                freq_mhz: 2437,
+                rssi_dbm: -45,
+                bad_fcs: false,
+                ampdu_ref: None,
+                phy: synth_pcap::SynthPhy::Legacy { rate_500kbps: 48 },
+            },
+            &beacon,
+        );
+        analyzer.ingest_radiotap_packet(&rt, ts);
+    }
+
+    // 3rd BSSID: AssocRequest only -> SecurityLevel::Unknown, non-LAA
+    let mut assoc = vec![0x00, 0x00, 0x00, 0x00];
+    assoc.extend_from_slice(&ap_unknown.0);
+    assoc.extend_from_slice(&sta.0);
+    assoc.extend_from_slice(&ap_unknown.0);
+    assoc.extend_from_slice(&[0x20, 0x00]);
+    assoc.extend_from_slice(&[0x11, 0x04, 0x0A, 0x00]);
+    assoc.extend_from_slice(&[0x00, 6, b'E', b'v', b'i', b'l', b'A', b'P']);
+    let rt_assoc = synth_pcap::build_radiotap_frame(
+        synth_pcap::SynthRadio {
+            tsft_us: 3_000,
+            freq_mhz: 2437,
+            rssi_dbm: -50,
+            bad_fcs: false,
+            ampdu_ref: None,
+            phy: synth_pcap::SynthPhy::Legacy { rate_500kbps: 48 },
+        },
+        &assoc,
+    );
+    analyzer.ingest_radiotap_packet(&rt_assoc, 3_000);
+
+    let snap = analyzer.snapshot(None, None, &FilterQuery::default());
+    let evil_bssids: Vec<MacAddr> = snap
+        .observations
+        .iter()
+        .filter(|o| o.kind == ObservationKind::EvilTwinSuspect)
+        .filter_map(|o| o.bssid)
+        .collect();
+    assert!(evil_bssids.contains(&ap_wpa2));
+    assert!(evil_bssids.contains(&ap_open));
+    assert!(
+        !evil_bssids.contains(&ap_unknown),
+        "non-LAA SecurityLevel::Unknown BSSID must not be flagged as EvilTwinSuspect: {evil_bssids:?}"
+    );
+}
