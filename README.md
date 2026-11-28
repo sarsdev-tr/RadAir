@@ -22,7 +22,7 @@ Live Monitor Mode capture is verified on Linux for 2.4 GHz and 5 GHz (+DFS) usin
 | ![Vendor-IE Detective](docs/screenshots/08_vendor_ie_detective_mutations.png) | ![WPA2 Decrypted Dissector](docs/screenshots/09_raw_frames_wpa2_decrypted_dissector.png) | ![RF Spectrum](docs/screenshots/11_spectrum_24ghz_overlap_unexplained.png) |
 
 <details>
-<summary>More screenshots (11 additional views, inspector tabs, and modals)</summary>
+<summary>More screenshots (12 additional views, 3-pane dissector, inspector tabs, and modals)</summary>
 
 | Start Screen & Adapters | Channel Drill-Down & Inspector | Explain Mode & PHY Inspector |
 | :---: | :---: | :---: |
@@ -31,8 +31,8 @@ Live Monitor Mode capture is verified on Linux for 2.4 GHz and 5 GHz (+DFS) usin
 | ![Stations & IE Clusters](docs/screenshots/07_networks_stations_ie_clusters.png) | ![WIDS Deauth](docs/screenshots/10_raw_frames_wids_deauth_timeslice.png) | ![5 GHz Spectrum](docs/screenshots/12_spectrum_5ghz_bonded_80mhz.png) |
 | **Filter DSL v2 Reference** | **WPA2/WPA3 Keyring** | **Before / After Trace Diff** |
 | ![Filter DSL v2](docs/screenshots/13_modal_filter_dsl_v2.png) | ![WPA Keyring](docs/screenshots/14_modal_wpa_keyring.png) | ![Before/After Diff](docs/screenshots/15_modal_before_after_diff.png) |
-| **Remote Sensor (SSH / TCP / Pipe)** | **About & License** | |
-| ![Remote Sensor](docs/screenshots/16_modal_remote_sensor.png) | ![About RadAir](docs/screenshots/17_modal_about_license.png) | |
+| **Remote Sensor (SSH / TCP / Pipe)** | **About & License** | **3-Pane Protocol Tree & Hex Sync** |
+| ![Remote Sensor](docs/screenshots/16_modal_remote_sensor.png) | ![About RadAir](docs/screenshots/17_modal_about_license.png) | ![3-Pane Protocol Dissector](docs/screenshots/18_raw_frames_protocol_tree_and_hex_sync.png) |
 
 </details>
 
