@@ -77,6 +77,12 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             });
         });
 
+    if state
+        .selected_packet_idx
+        .is_some_and(|i| i >= state.raw_packets.len())
+    {
+        state.selected_packet_idx = None;
+    }
     let has_selection = state.selected_packet_idx.is_some();
     let avail_h = ui.available_height();
     let max_dissector_h = (avail_h * 0.65).max(180.0);
@@ -789,9 +795,10 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
             ui.separator();
 
             let body_h = ui.available_height().max(90.0);
-            let total_w = ui.available_width().max(320.0);
-            let left_w = (total_w * 0.46).clamp(180.0, 560.0);
-            let right_w = (total_w - left_w - 13.0).max(160.0);
+            let total_w = ui.available_width().max(293.0);
+            let max_left = (total_w - 153.0).max(140.0).min(560.0);
+            let left_w = (total_w * 0.46).clamp(140.0, max_left);
+            let right_w = (total_w - left_w - 13.0).max(140.0);
 
             ui.horizontal(|ui| {
                 // Left Bottom Pane: Packet Details Protocol Tree
@@ -1392,5 +1399,26 @@ mod tests {
             saw_beacon && saw_data,
             "sample capture must exercise both Beacon and Data spans"
         );
+    }
+
+    #[test]
+    fn compute_frame_spans_handles_unparsed_and_empty_frames() {
+        let empty = compute_frame_spans(&[], None);
+        assert_eq!(empty.total, (0, 0));
+        assert_eq!(empty.radiotap, (0, 0));
+        assert_eq!(empty.mac_hdr, (0, 0));
+        assert_eq!(empty.body_or_payload, None);
+        assert_eq!(empty.fcs, None);
+        assert_eq!(empty.innermost_span_for_byte(0), None);
+
+        let raw = [0xAAu8, 0xBB, 0xCC];
+        let unparsed = compute_frame_spans(&raw, None);
+        assert_eq!(unparsed.total, (0, 3));
+        assert_eq!(unparsed.radiotap, (0, 0));
+        assert_eq!(unparsed.mac_hdr, (0, 0));
+        assert_eq!(unparsed.body_or_payload, Some((0, 3)));
+        assert_eq!(unparsed.fcs, None);
+        assert_eq!(unparsed.innermost_span_for_byte(1), Some((0, 3)));
+        assert_eq!(unparsed.innermost_span_for_byte(3), None);
     }
 }

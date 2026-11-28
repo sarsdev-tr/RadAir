@@ -6,7 +6,7 @@ use wifi_core::{RfPolicyProfile, confidence_for_trace};
 
 use crate::state::RadAirState;
 use crate::theme::ThemeTokens;
-use crate::ui::widgets::{confidence_color, status_dot_label, truncate_label};
+use crate::ui::widgets::{confidence_badge, status_dot_label, truncate_label};
 
 pub fn show(ui: &mut egui::Ui, state: &mut RadAirState) {
     ui.horizontal_centered(|ui| {
@@ -59,8 +59,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut RadAirState) {
                 if state.snapshot.tree.total_packets > 0 {
                     ui.separator();
                     let conf = confidence_for_trace(&state.snapshot.quality);
-                    let col = confidence_color(conf.level);
-                    status_dot_label(ui, conf.level.tag(), col).on_hover_text(&conf.detail_tooltip);
+                    confidence_badge(ui, &conf);
                 }
 
                 if state.analyzer.store.filtered_bad_fcs_packets > 0 {
