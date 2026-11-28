@@ -119,5 +119,5 @@ E4:5F:01	RaspberryPi	Raspberry Pi Trading Ltd
 08:00:27	VirtualBox	Oracle VirtualBox
 
 # Synthetic & Lab Simulation OUIs (Phase 1 Test Vectors)
-AA:BB:CC	EnterpriseSim	AirScope Lab Enterprise AP
+AA:BB:CC	EnterpriseSim	RadAir Lab Enterprise AP
 DE:AD:BE	UnknownLab	Unknown Experimental Vendor
