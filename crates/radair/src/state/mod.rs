@@ -7,7 +7,7 @@ mod worker;
 
 #[cfg(test)]
 pub(crate) use filtering::build_network_rows;
-pub(crate) use filtering::{NetworkRow, build_network_rows_with_critical, resolve_bssid_row};
+pub(crate) use filtering::{NetworkRow, resolve_bssid_row};
 pub use reports::ReportExportOptions;
 
 #[cfg(test)]
@@ -178,6 +178,22 @@ pub(crate) struct AlertBucketCache {
     pub buckets: BTreeMap<u64, ObservationSeverity>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct VendorIeKeysCache {
+    pub snapshot_epoch: u64,
+    pub keys: Vec<VendorIeKey>,
+    pub mutating_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct NetworkRowsCache {
+    pub snapshot_epoch: u64,
+    pub grouped: bool,
+    pub sort_column: NetworkSortColumn,
+    pub sort_descending: bool,
+    pub rows: Vec<NetworkRow>,
+}
+
 /// Cached output of `simulate_what_if` + re-evaluated observations so 60 FPS UI repaints
 /// avoid cloning `NodeTree` unless the snapshot or simulation parameters actually change.
 #[derive(Debug, Clone)]
@@ -256,6 +272,8 @@ pub struct RadAirState {
     pub(crate) cached_station_clusters: Option<StationClusterCache>,
     pub(crate) cached_alert_buckets: Option<AlertBucketCache>,
     pub(crate) cached_packet_decrypt: Option<PacketDecryptCache>,
+    pub(crate) cached_vendor_ie_keys: Option<VendorIeKeysCache>,
+    pub(crate) cached_network_rows: Option<NetworkRowsCache>,
     pub time_range_start_us: Option<u64>,
     pub time_range_end_us: Option<u64>,
     pub raw_packets: VecDeque<(u64, Vec<u8>)>,
@@ -392,6 +410,8 @@ impl RadAirState {
             cached_station_clusters: None,
             cached_alert_buckets: None,
             cached_packet_decrypt: None,
+            cached_vendor_ie_keys: None,
+            cached_network_rows: None,
             time_range_start_us: None,
             time_range_end_us: None,
             raw_packets: VecDeque::new(),
@@ -704,6 +724,8 @@ impl RadAirState {
         self.what_if_cache = None;
         self.cached_station_clusters = None;
         self.cached_alert_buckets = None;
+        self.cached_vendor_ie_keys = None;
+        self.cached_network_rows = None;
         self.filter_dirty = false;
         self.filter_dirty_since = None;
         self.cached_packet_indices = self.matching_packet_indices();
@@ -869,6 +891,60 @@ impl RadAirState {
         self.cached_packet_decrypt
             .as_ref()
             .and_then(|c| c.result.as_ref())
+    }
+
+    pub(crate) fn ensure_vendor_ie_keys_cache(&mut self) {
+        let cache_hit = self
+            .cached_vendor_ie_keys
+            .as_ref()
+            .is_some_and(|c| c.snapshot_epoch == self.snapshot_epoch);
+        if !cache_hit {
+            let mut mutating_count = 0usize;
+            let keys: Vec<VendorIeKey> = self
+                .matching_vendor_ie_records()
+                .into_iter()
+                .map(|rec| {
+                    if rec.has_mutating_bytes() {
+                        mutating_count += 1;
+                    }
+                    rec.key
+                })
+                .collect();
+            self.cached_vendor_ie_keys = Some(VendorIeKeysCache {
+                snapshot_epoch: self.snapshot_epoch,
+                keys,
+                mutating_count,
+            });
+        }
+    }
+
+    pub(crate) fn ensure_network_rows_cache(&mut self) {
+        let grouped = self.networks_subview == NetworksSubView::GroupedAp;
+        let sort_column = self.sort_column;
+        let sort_descending = self.sort_descending;
+        let cache_hit = self.cached_network_rows.as_ref().is_some_and(|c| {
+            c.snapshot_epoch == self.snapshot_epoch
+                && c.grouped == grouped
+                && c.sort_column == sort_column
+                && c.sort_descending == sort_descending
+        });
+        if !cache_hit {
+            let critical_bssids = ObservationEngine::critical_bssids(&self.snapshot.observations);
+            let rows = filtering::build_network_rows_with_critical(
+                &self.snapshot.tree,
+                grouped,
+                sort_column,
+                sort_descending,
+                &critical_bssids,
+            );
+            self.cached_network_rows = Some(NetworkRowsCache {
+                snapshot_epoch: self.snapshot_epoch,
+                grouped,
+                sort_column,
+                sort_descending,
+                rows,
+            });
+        }
     }
 
     pub fn select_entity(&mut self, entity: SelectedEntity, open_ie_tab: bool) {
@@ -1084,26 +1160,29 @@ impl RadAirState {
         } else {
             let bssids: Vec<MacAddr> = match (&self.view_mode, &self.drill_level) {
                 (ViewMode::Networks, _) => {
-                    let critical_bssids =
-                        wifi_core::ObservationEngine::critical_bssids(&self.snapshot.observations);
-                    let rows = build_network_rows_with_critical(
-                        &self.snapshot.tree,
-                        self.networks_subview == NetworksSubView::GroupedAp,
-                        self.sort_column,
-                        self.sort_descending,
-                        &critical_bssids,
-                    );
-                    rows.into_iter()
-                        .filter_map(|row| match row {
-                            NetworkRow::Bssid {
-                                ch_idx,
-                                ap_idx,
-                                bssid_idx,
-                            } => resolve_bssid_row(&self.snapshot.tree, ch_idx, ap_idx, bssid_idx)
-                                .map(|b| b.meta.bssid),
-                            NetworkRow::ApHeader { .. } => None,
+                    self.ensure_network_rows_cache();
+                    self.cached_network_rows
+                        .as_ref()
+                        .map(|c| {
+                            c.rows
+                                .iter()
+                                .filter_map(|row| match *row {
+                                    NetworkRow::Bssid {
+                                        ch_idx,
+                                        ap_idx,
+                                        bssid_idx,
+                                    } => resolve_bssid_row(
+                                        &self.snapshot.tree,
+                                        ch_idx,
+                                        ap_idx,
+                                        bssid_idx,
+                                    )
+                                    .map(|b| b.meta.bssid),
+                                    NetworkRow::ApHeader { .. } => None,
+                                })
+                                .collect()
                         })
-                        .collect()
+                        .unwrap_or_default()
                 }
                 (ViewMode::Treemap, TreemapDrillLevel::Channel(band, ch)) => self
                     .snapshot

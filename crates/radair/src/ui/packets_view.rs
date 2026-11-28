@@ -2,7 +2,7 @@
 //! View Tab 4: Virtualized Raw Frames Table + Wireshark-style Colorized Hex & ASCII Dissector.
 
 use egui::{CornerRadius, Margin, RichText, Sense, Stroke, Ui};
-use wifi_core::{FrameKind, FrameSubtype, ParsedFrame, parse_80211_frame};
+use wifi_core::{Band, FrameKind, FrameSubtype, ParsedFrame, parse_80211_frame};
 
 use crate::state::{RadAirState, SelectedEntity};
 use crate::theme::ThemeTokens;
@@ -85,19 +85,20 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     }
     let has_selection = state.selected_packet_idx.is_some();
     let avail_h = ui.available_height();
-    let max_dissector_h = (avail_h * 0.65).max(180.0);
+    let min_dissector_h = (avail_h * 0.45).min(160.0);
+    let max_dissector_h = (avail_h * 0.65).max(min_dissector_h);
     let dissector_h_id = egui::Id::new("packets_dissector_h");
     let dissector_h = if has_selection {
         ui.data(|d| d.get_temp::<f32>(dissector_h_id))
             .unwrap_or_else(|| 270.0_f32.min(max_dissector_h))
-            .clamp(160.0, max_dissector_h)
+            .clamp(min_dissector_h, max_dissector_h)
     } else {
         0.0
     };
     let table_h = if has_selection {
-        (avail_h - dissector_h - 11.0).max(100.0)
+        (avail_h - dissector_h - 23.0).max(80.0)
     } else {
-        avail_h.max(120.0)
+        avail_h.max(100.0)
     };
 
     let first_ts = state
@@ -161,9 +162,21 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                                 ui.close_menu();
                             }
                         }
-                        if ui.button(format!("Filter: CH {}", f.channel)).clicked() {
-                            pending_action =
-                                Some(FrameRowAction::SetFilter(format!("ch:{}", f.channel)));
+                        let band_tok = match f.band {
+                            Band::Band24Ghz => Some("2.4"),
+                            Band::Band5Ghz => Some("5"),
+                            Band::Band6Ghz => Some("6"),
+                            Band::Unknown => None,
+                        };
+                        if ui
+                            .button(format!("Filter: CH {} ({})", f.channel, f.band.label()))
+                            .clicked()
+                        {
+                            let expr = match band_tok {
+                                Some(bt) => format!("band:{bt} ch:{}", f.channel),
+                                None => format!("ch:{}", f.channel),
+                            };
+                            pending_action = Some(FrameRowAction::SetFilter(expr));
                             ui.close_menu();
                         }
                         let sub_lbl = f.subtype.label();
@@ -444,7 +457,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         }
     }
 
-    if has_selection {
+    if state.selected_packet_idx.is_some() {
         let (split_rect, split_resp) = ui.allocate_exact_size(
             egui::vec2(ui.available_width().max(60.0), 5.0),
             Sense::click_and_drag(),
@@ -463,7 +476,8 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             Stroke::new(1.0_f32, line_col),
         );
         if split_resp.dragged() {
-            let next_h = (dissector_h - split_resp.drag_delta().y).clamp(160.0, max_dissector_h);
+            let next_h =
+                (dissector_h - split_resp.drag_delta().y).clamp(min_dissector_h, max_dissector_h);
             ui.data_mut(|d| d.insert_temp(dissector_h_id, next_h));
         }
 
@@ -719,37 +733,32 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
         .show(ui, |ui| {
             ui.set_min_height(inner_h);
             ui.set_max_height(inner_h);
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 let rel_s = ts_us.saturating_sub(first_ts) as f64 / 1_000_000.0;
-                ui.label(
-                    RichText::new(format!(
-                        "Frame #{}  ·  +{rel_s:.6}s  ·  {} bytes",
-                        raw_idx + 1,
-                        data.len(),
-                    ))
-                    .monospace()
-                    .strong()
-                    .size(12.0)
-                    .color(ThemeTokens::ACCENT_PRIMARY),
+                let mut summary = format!(
+                    "Frame #{}  ·  +{rel_s:.6}s  ·  {} B",
+                    raw_idx + 1,
+                    data.len(),
                 );
-
                 if let Some(ref f) = parsed {
                     let seq_str = f
                         .sequence_number
                         .map(|s| format!("Seq {s}"))
                         .unwrap_or_else(|| "NoSeq".into());
-                    ui.label(
-                        RichText::new(format!(
-                            "·  CH {} ({})  ·  {}  ·  {seq_str}  ·  Airtime {} us",
-                            f.channel,
-                            f.band.label(),
-                            f.subtype.label(),
-                            f.airtime.total_us,
-                        ))
-                        .monospace()
-                        .size(11.5)
-                        .color(ThemeTokens::TEXT_SECONDARY),
-                    );
+                    let disp_airtime_us = cached_meta
+                        .map(|m| m.airtime_total_us)
+                        .unwrap_or(f.airtime.total_us);
+                    let ampdu_tag = if cached_meta.is_some_and(|m| m.is_ampdu_subframe) {
+                        " [AMPDU]"
+                    } else {
+                        ""
+                    };
+                    summary.push_str(&format!(
+                        "  ·  CH {} ({})  ·  {}  ·  {seq_str}  ·  {disp_airtime_us} us{ampdu_tag}",
+                        f.channel,
+                        f.band.label(),
+                        f.subtype.label(),
+                    ));
                 }
 
                 let bssid_opt = parsed.as_ref().and_then(|f| f.bssid);
@@ -789,6 +798,19 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
                             &hex_dump,
                         );
                     }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&summary)
+                                    .monospace()
+                                    .strong()
+                                    .size(11.5)
+                                    .color(ThemeTokens::ACCENT_PRIMARY),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&summary);
+                    });
                 });
             });
 
@@ -1299,7 +1321,15 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
 }
 
 fn compute_mac_header_len(f: &ParsedFrame, mpdu: &[u8]) -> usize {
-    let order_bit = mpdu.len() >= 2 && (u16::from_le_bytes([mpdu[0], mpdu[1]]) & 0x8000) != 0;
+    let fc = if mpdu.len() >= 2 {
+        u16::from_le_bytes([mpdu[0], mpdu[1]])
+    } else {
+        0
+    };
+    let order_bit = (fc & 0x8000) != 0;
+    let is_qos_data = matches!(f.kind, FrameKind::Data)
+        && (matches!(f.subtype, FrameSubtype::QosData | FrameSubtype::QosNull)
+            || (((fc >> 4) & 0x0F) & 0x08) != 0);
     let base_len = match f.kind {
         FrameKind::Control => match f.subtype {
             FrameSubtype::Ack | FrameSubtype::Cts => 10,
@@ -1317,7 +1347,7 @@ fn compute_mac_header_len(f: &ParsedFrame, mpdu: &[u8]) -> usize {
             if f.to_ds && f.from_ds {
                 len += 6; // Address 4
             }
-            if matches!(f.subtype, FrameSubtype::QosData | FrameSubtype::QosNull) {
+            if is_qos_data {
                 len += 2; // QoS Control
                 if order_bit {
                     len += 4; // +HTC
@@ -1339,11 +1369,15 @@ fn compute_mac_header_len(f: &ParsedFrame, mpdu: &[u8]) -> usize {
 }
 
 fn format_hex_bytes(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .map(|b| format!("{b:02X}"))
-        .collect::<Vec<_>>()
-        .join(" ")
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len().saturating_mul(3));
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let _ = write!(out, "{b:02X}");
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1420,5 +1454,31 @@ mod tests {
         assert_eq!(unparsed.fcs, None);
         assert_eq!(unparsed.innermost_span_for_byte(1), Some((0, 3)));
         assert_eq!(unparsed.innermost_span_for_byte(3), None);
+    }
+
+    #[test]
+    fn compute_frame_spans_handles_qos_other_wds_and_htc_header_lengths() {
+        for (fc_bytes, expected_hdr_len) in [
+            ([0x98u8, 0x00u8], 26usize), // QoS subtype 9 (Other(2, 9))
+            ([0x88u8, 0x03u8], 32usize), // 4-addr WDS QoS Data
+            ([0x88u8, 0x80u8], 30usize), // QoS Data + +HTC Order
+            ([0x88u8, 0x83u8], 36usize), // 4-addr WDS QoS Data + +HTC Order
+        ] {
+            let mut raw = vec![0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]; // 8B radiotap (no FCS flag)
+            raw.extend_from_slice(&fc_bytes);
+            raw.resize(8 + expected_hdr_len + 4, 0xAB); // header + 4B MSDU payload
+            let parsed = parse_80211_frame(&raw, 1_000, None).expect("parse synthetic QoS frame");
+            let spans = compute_frame_spans(&raw, Some(&parsed));
+            assert_eq!(spans.radiotap, (0, 8));
+            assert_eq!(
+                spans.mac_hdr,
+                (8, 8 + expected_hdr_len),
+                "unexpected MAC header span for FC {fc_bytes:02X?}"
+            );
+            assert_eq!(
+                spans.body_or_payload,
+                Some((8 + expected_hdr_len, 8 + expected_hdr_len + 4))
+            );
+        }
     }
 }

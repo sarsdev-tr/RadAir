@@ -32,12 +32,7 @@ pub fn compact_button(ui: &mut Ui, label: &str, active: bool) -> egui::Response 
     industrial_button_sized(ui, label, active, 22.0)
 }
 
-fn industrial_button_sized(
-    ui: &mut Ui,
-    label: &str,
-    active: bool,
-    min_height: f32,
-) -> egui::Response {
+fn styled_industrial_button(label: &str, active: bool, min_height: f32) -> Button<'_> {
     let (fill, border, text_col) = if active {
         (
             ThemeTokens::ACCENT_PRIMARY.gamma_multiply(0.18),
@@ -51,12 +46,20 @@ fn industrial_button_sized(
             ThemeTokens::TEXT_PRIMARY,
         )
     };
-    let btn = Button::new(RichText::new(label).color(text_col))
+    Button::new(RichText::new(label).color(text_col))
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, border))
         .corner_radius(CornerRadius::same(2))
-        .min_size(egui::vec2(0.0, min_height));
-    ui.add(btn)
+        .min_size(egui::vec2(0.0, min_height))
+}
+
+fn industrial_button_sized(
+    ui: &mut Ui,
+    label: &str,
+    active: bool,
+    min_height: f32,
+) -> egui::Response {
+    ui.add(styled_industrial_button(label, active, min_height))
 }
 
 /// Top command-bar menu trigger styled to match [`industrial_button`].
@@ -66,25 +69,12 @@ pub fn menu_trigger_button(
     active: bool,
     add_contents: impl FnOnce(&mut Ui),
 ) -> egui::Response {
-    let (fill, border, text_col) = if active {
-        (
-            ThemeTokens::ACCENT_PRIMARY.gamma_multiply(0.18),
-            ThemeTokens::ACCENT_PRIMARY,
-            ThemeTokens::TEXT_PRIMARY,
-        )
-    } else {
-        (
-            ThemeTokens::BG_ELEVATED,
-            ThemeTokens::BORDER_STRONG,
-            ThemeTokens::TEXT_PRIMARY,
-        )
-    };
-    let btn = Button::new(RichText::new(label).color(text_col))
-        .fill(fill)
-        .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(2))
-        .min_size(egui::vec2(0.0, 26.0));
-    egui::menu::menu_custom_button(ui, btn, add_contents).response
+    egui::menu::menu_custom_button(
+        ui,
+        styled_industrial_button(label, active, 26.0),
+        add_contents,
+    )
+    .response
 }
 
 /// Danger/Stop industrial toggle button.
@@ -176,7 +166,7 @@ pub fn weighted_row(
 }
 
 /// Non-color-only semantic badge (`[CRIT]`, `[WARN]`, `[OK]`).
-pub fn status_badge(ui: &mut Ui, text: &str, color: Color32) {
+fn status_badge(ui: &mut Ui, text: &str, color: Color32) {
     egui::Frame::new()
         .fill(color.gamma_multiply(0.16))
         .stroke(Stroke::new(1.0_f32, color))
@@ -346,7 +336,7 @@ pub fn copy_text_with_notice(
     value: &str,
 ) {
     ctx.copy_text(value.to_owned());
-    *status_notice = Some(format!("Copied {label}: {value}"));
+    *status_notice = Some(format!("Copied {label}: {}", truncate_label(value, 64)));
 }
 
 /// Compact 18px bordered copy button for BSSID / SSID / OUI / Hex fields.

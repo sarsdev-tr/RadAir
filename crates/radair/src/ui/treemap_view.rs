@@ -557,6 +557,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
 
             struct ObsGroup<'a> {
                 kind: ObservationKind,
+                band: wifi_core::Band,
                 channel: u8,
                 severity: ObservationSeverity,
                 target: SelectedEntity,
@@ -564,11 +565,11 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             }
             let mut groups: Vec<ObsGroup<'_>> = Vec::new();
             let mut obs_sorted: Vec<&Observation> = active_obs.iter().collect();
-            obs_sorted.sort_by_key(|o| (o.severity, o.channel, o.kind));
+            obs_sorted.sort_by_key(|o| (o.severity, o.band, o.channel, o.kind));
             for obs in obs_sorted {
                 if let Some(existing) = groups
                     .iter_mut()
-                    .find(|g| g.kind == obs.kind && g.channel == obs.channel)
+                    .find(|g| g.kind == obs.kind && g.band == obs.band && g.channel == obs.channel)
                 {
                     if obs.severity < existing.severity {
                         existing.severity = obs.severity;
@@ -578,6 +579,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                 } else {
                     groups.push(ObsGroup {
                         kind: obs.kind,
+                        band: obs.band,
                         channel: obs.channel,
                         severity: obs.severity,
                         target: observation_target(obs),
@@ -624,16 +626,18 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                         for (idx, grp) in groups.iter().enumerate() {
                             let label = if grp.items.len() > 1 {
                                 format!(
-                                    "{} (x{}) · CH {}",
+                                    "{} (x{}) · CH {} ({})",
                                     friendly_observation_name(grp.kind),
                                     grp.items.len(),
-                                    grp.channel
+                                    grp.channel,
+                                    grp.band.label()
                                 )
                             } else {
                                 format!(
-                                    "{} · CH {}",
+                                    "{} · CH {} ({})",
                                     friendly_observation_name(grp.kind),
-                                    grp.channel
+                                    grp.channel,
+                                    grp.band.label()
                                 )
                             };
                             let col = ThemeTokens::severity_color(grp.severity);

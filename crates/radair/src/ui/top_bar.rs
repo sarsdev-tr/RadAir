@@ -545,16 +545,16 @@ fn show_help_menu(ui: &mut Ui, state: &mut RadAirState) {
 
 fn show_filter_box(ui: &mut Ui, state: &mut RadAirState) {
     let trailing_reserve =
-        28.0 + if state.filter_text.is_empty() {
+        30.0 + if state.filter_text.is_empty() {
             0.0
         } else {
-            24.0
+            28.0
         } + if state.filter_invalid_tokens.is_empty() {
             0.0
         } else {
-            16.0
+            18.0
         };
-    let filter_w = (ui.available_width() - trailing_reserve).clamp(110.0, 260.0);
+    let filter_w = (ui.available_width() - trailing_reserve).clamp(72.0, 260.0);
     let filter_resp = ui
         .scope(|ui| {
             if !state.filter_invalid_tokens.is_empty() {
