@@ -166,7 +166,7 @@ radair-sensor trend /var/lib/radair-sensor --period daily --format md
 
 Merge accepts up to 256 input captures and 2,000,000 input frames per run. It protects the source captures and their `.dwell.csv` files, including hard links and symbolic links to them. Above 64 MiB of input, it uses temporary disk space for packet bytes while keeping the sort index in memory. Split larger frame counts into time ranges before merging.
 
-The merge report includes the number of unique shared beacon timestamps for each source. The first capture serves as the reference. Other captures with zero matches keep their original timestamps and receive no clock correction.
+The merge report includes the number of unique shared beacon timestamps for each source. The first capture serves as the reference. Other captures with zero matches keep their original timestamps and receive no clock correction. The deduplication step compares complete 802.11 frames across adapters and keeps packets with different contents.
 
 Filtered PCAPNG exports preserve the original packet length for truncated frames. Exports preserve existing target file permissions and report an error if the chosen destination is a symbolic link with a missing target.
 
