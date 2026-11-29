@@ -454,6 +454,12 @@ User alice may run the following commands on pop-os:
 ";
     assert!(sudo_list_grants_nopass_for_exe(radair_nopass, radair_exe));
 
+    for rule in [
+        "(rootless) NOPASSWD: ALL",
+        "(root) NOPASSWD: /usr/local/bin/radair --capture-worker",
+    ] {
+        assert!(!sudo_list_grants_nopass_for_exe(rule, radair_exe));
+    }
     let all_nopass = "    (ALL) NOPASSWD: ALL\n";
     assert!(sudo_list_grants_nopass_for_exe(all_nopass, radair_exe));
 
