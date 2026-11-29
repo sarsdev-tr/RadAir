@@ -510,6 +510,14 @@ User alice may run the following commands on pop-os:
 #[test]
 fn channel_plan_user_arg_strictly_validates_fixed_prefixes() {
     assert_eq!(
+        LiveChannelPlan::parse_user_arg("40/40"),
+        Ok(LiveChannelPlan::FixedWithWidth(40, ChannelWidth::Ht40Minus))
+    );
+    assert_eq!(
+        LiveChannelPlan::parse_user_arg("fixed:36:40"),
+        Ok(LiveChannelPlan::FixedWithWidth(36, ChannelWidth::Ht40Plus))
+    );
+    assert_eq!(
         LiveChannelPlan::parse_user_arg("FIXED:36"),
         Ok(LiveChannelPlan::Fixed(36))
     );

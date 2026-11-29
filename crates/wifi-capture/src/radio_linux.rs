@@ -762,6 +762,15 @@ pub fn set_channel_with_width(
     channel: u32,
     width_iw_token: Option<&str>,
 ) -> Result<(), ActionableCaptureError> {
+    tune_channel(iface, channel, width_iw_token).map(|_| ())
+}
+
+/// Returns whether the requested width was accepted.
+pub(crate) fn tune_channel(
+    iface: &str,
+    channel: u32,
+    width_iw_token: Option<&str>,
+) -> Result<bool, ActionableCaptureError> {
     validate_adapter_ident(iface)?;
     let val_str = channel.to_string();
     let base_cmd = if channel >= 5955 { "freq" } else { "channel" };
@@ -774,14 +783,14 @@ pub fn set_channel_with_width(
     }) {
         let wide_res = run_priv_cmd_output("iw", &["dev", iface, "set", base_cmd, &val_str, w]);
         match wide_res {
-            Ok(o) if o.status.success() => Ok(o),
+            Ok(o) if o.status.success() => return Ok(true),
             _ => run_priv_cmd_output("iw", &["dev", iface, "set", base_cmd, &val_str]),
         }
     } else {
         run_priv_cmd_output("iw", &["dev", iface, "set", base_cmd, &val_str])
     };
     match out {
-        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) if o.status.success() => Ok(false),
         Ok(o) => {
             let err = String::from_utf8_lossy(&o.stderr).trim().to_owned();
             Err(ActionableCaptureError {

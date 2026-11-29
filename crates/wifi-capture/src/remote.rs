@@ -582,18 +582,13 @@ fn stream_live_pcap_reader_tracked<R: Read>(
 fn iw_channel_width_token(ch: u32, width_mhz: Option<u16>) -> &'static str {
     match width_mhz {
         Some(20) => " HT20",
-        Some(40) => {
-            if ch <= 7
-                || matches!(
-                    ch,
-                    36 | 44 | 52 | 60 | 100 | 108 | 116 | 124 | 132 | 140 | 149 | 157
-                )
-            {
-                " HT40+"
-            } else {
-                " HT40-"
-            }
+        Some(40)
+            if crate::live::ChannelWidth::default_ht40(ch)
+                == crate::live::ChannelWidth::Ht40Plus =>
+        {
+            " HT40+"
         }
+        Some(40) => " HT40-",
         Some(80) => " 80MHz",
         Some(160) => " 160MHz",
         Some(320) => " 320MHz",
@@ -608,29 +603,14 @@ pub(crate) fn build_ssh_remote_cmd(
     hop_band: Option<RemoteHopBand>,
 ) -> String {
     let tune_cmd = match channel {
-        Some(ch) if ch >= 5955 => {
-            let bw = match width_mhz {
-                Some(20) => " HT20",
-                Some(80) => " 80MHz",
-                Some(160) => " 160MHz",
-                Some(320) => " 320MHz",
-                _ => "",
-            };
-            if bw.is_empty() {
-                format!("iw dev {iface} set freq {ch} 2>/dev/null || true; ")
-            } else {
-                format!(
-                    "(iw dev {iface} set freq {ch}{bw} 2>/dev/null || iw dev {iface} set freq {ch} 2>/dev/null || true); "
-                )
-            }
-        }
         Some(ch) => {
+            let mode = if ch >= 5955 { "freq" } else { "channel" };
             let bw = iw_channel_width_token(ch, width_mhz);
             if bw.is_empty() {
-                format!("iw dev {iface} set channel {ch} 2>/dev/null || true; ")
+                format!("iw dev {iface} set {mode} {ch} 2>/dev/null || true; ")
             } else {
                 format!(
-                    "(iw dev {iface} set channel {ch}{bw} 2>/dev/null || iw dev {iface} set channel {ch} 2>/dev/null || true); "
+                    "(iw dev {iface} set {mode} {ch}{bw} 2>/dev/null || iw dev {iface} set {mode} {ch} 2>/dev/null || true); "
                 )
             }
         }
