@@ -264,61 +264,68 @@ def run_monitored_tree(
 ) -> dict[str, object]:
     """Run cmd in its own session and sample entire descendant tree via /proc every 0.25s."""
     t0 = time.monotonic()
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    peak_priv = 0.0
-    peak_pss = 0.0
-    peak_rss = 0.0
-    peak_procs = 1
-    cpu_hwm: dict[int, float] = {}
-    sent_stop = False
+    with (
+        tempfile.TemporaryFile(mode="w+", errors="replace") as stdout,
+        tempfile.TemporaryFile(mode="w+", errors="replace") as stderr,
+    ):
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=stdout,
+            stderr=stderr,
+            text=True,
+            start_new_session=True,
+        )
+        peak_priv = 0.0
+        peak_pss = 0.0
+        peak_rss = 0.0
+        peak_procs = 1
+        cpu_hwm: dict[int, float] = {}
+        sent_stop = False
 
-    def _update_tree_peaks() -> None:
-        nonlocal peak_priv, peak_pss, peak_rss, peak_procs
-        priv, pss, rss, nproc, cpu_map = sample_proc_tree(proc.pid)
-        if nproc > 0:
-            peak_priv = max(peak_priv, priv)
-            peak_pss = max(peak_pss, pss)
-            peak_rss = max(peak_rss, rss)
-            peak_procs = max(peak_procs, nproc)
-            for p_id, c_val in cpu_map.items():
-                cpu_hwm[p_id] = max(cpu_hwm.get(p_id, 0.0), c_val)
+        def _update_tree_peaks() -> None:
+            nonlocal peak_priv, peak_pss, peak_rss, peak_procs
+            priv, pss, rss, nproc, cpu_map = sample_proc_tree(proc.pid)
+            if nproc > 0:
+                peak_priv = max(peak_priv, priv)
+                peak_pss = max(peak_pss, pss)
+                peak_rss = max(peak_rss, rss)
+                peak_procs = max(peak_procs, nproc)
+                for p_id, c_val in cpu_map.items():
+                    cpu_hwm[p_id] = max(cpu_hwm.get(p_id, 0.0), c_val)
 
-    while proc.poll() is None:
-        _update_tree_peaks()
-        elapsed = time.monotonic() - t0
-        if stop_after_s is not None and not sent_stop and elapsed >= stop_after_s:
-            sent_stop = True
-            try:
-                os.killpg(proc.pid, stop_signal)
-            except ProcessLookupError:
-                pass
-            deadline = time.monotonic() + 6.0
-            while proc.poll() is None and time.monotonic() < deadline:
-                _update_tree_peaks()
-                time.sleep(0.2)
-            if proc.poll() is None:
+        while proc.poll() is None:
+            _update_tree_peaks()
+            elapsed = time.monotonic() - t0
+            if stop_after_s is not None and not sent_stop and elapsed >= stop_after_s:
+                sent_stop = True
+                try:
+                    os.killpg(proc.pid, stop_signal)
+                except ProcessLookupError:
+                    pass
+                deadline = time.monotonic() + 6.0
+                while proc.poll() is None and time.monotonic() < deadline:
+                    _update_tree_peaks()
+                    time.sleep(0.2)
+                if proc.poll() is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                break
+
+            if elapsed >= timeout_s:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-            break
+                break
+            time.sleep(0.25)
 
-        if elapsed >= timeout_s:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            break
-        time.sleep(0.25)
-
-    out, err = proc.communicate(timeout=10)
+        proc.wait(timeout=10)
+        stdout.seek(0)
+        stderr.seek(0)
+        out, err = stdout.read(), stderr.read()
     wall = time.monotonic() - t0
     return {
         "tool": tool_name,
