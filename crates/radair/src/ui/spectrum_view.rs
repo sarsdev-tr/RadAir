@@ -748,9 +748,22 @@ fn show_rssi_sparkline(ui: &mut Ui, state: &RadAirState) {
         }
     }
 
+    let chunk_len = samples.len().div_ceil(bin_count);
     let rssi_points: Vec<(Pos2, i8)> = samples
-        .iter()
+        .chunks(chunk_len)
         .enumerate()
+        .flat_map(|(bin, values)| {
+            let mut it = values
+                .iter()
+                .enumerate()
+                .filter(|(_, sample)| sample.1.is_some());
+            let first = it.next();
+            let last = it.next_back();
+            first
+                .into_iter()
+                .chain(last)
+                .map(move |(offset, sample)| (bin * chunk_len + offset, sample))
+        })
         .filter_map(|(i, &(_, rssi_opt, _))| {
             let rssi = rssi_opt?;
             let denom = (samples.len().saturating_sub(1)).max(1) as f32;
