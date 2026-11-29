@@ -708,11 +708,25 @@ impl PcapNgIfaceMeta {
     }
 }
 
+// Normalization may replace the link header, but cannot recover missing packet bytes.
+fn normalized_original_len(frame: &[u8], captured: usize, original: u32) -> u32 {
+    let missing = (original as usize).saturating_sub(captured);
+    frame.len().saturating_add(missing).min(u32::MAX as usize) as u32
+}
+
 /// Visitor callbacks and early-stop controls for [`visit_capture_reader_controlled`].
 pub trait CaptureVisitor {
     fn on_shb(&mut self, _shb: &SectionHeaderBlock<'_>) {}
     fn on_idb(&mut self, _idb: &InterfaceDescriptionBlock<'_>) {}
     fn on_frame(&mut self, ts_us: u64, data: &[u8]) -> std::ops::ControlFlow<()>;
+    fn on_frame_with_len(
+        &mut self,
+        ts_us: u64,
+        data: &[u8],
+        _original_len: u32,
+    ) -> std::ops::ControlFlow<()> {
+        self.on_frame(ts_us, data)
+    }
     fn should_stop(&self) -> bool {
         false
     }
@@ -861,6 +875,7 @@ pub fn visit_capture_reader_controlled<R: Read>(
         };
         visitor.on_shb(reader.section());
         let mut interfaces: Vec<PcapNgIfaceMeta> = Vec::new();
+        let mut first_snaplen = 0;
         let mut count = 0usize;
         let mut saw_supported_iface = false;
         let mut first_unsupported_link: Option<DataLink> = None;
@@ -883,12 +898,16 @@ pub fn visit_capture_reader_controlled<R: Read>(
                 Block::SectionHeader(shb) => {
                     visitor.on_shb(&shb);
                     interfaces.clear();
+                    first_snaplen = 0;
                 }
                 Block::InterfaceDescription(idb) => {
                     if interfaces.len() >= MAX_PCAPNG_INTERFACES {
                         return Err(CoreError::CaptureFormat(format!(
                             "PCAPNG exceeds maximum supported interfaces ({MAX_PCAPNG_INTERFACES})."
                         )));
+                    }
+                    if interfaces.is_empty() {
+                        first_snaplen = idb.snaplen;
                     }
                     visitor.on_idb(&idb);
                     if is_supported_80211_datalink(idb.linktype) {
@@ -924,7 +943,14 @@ pub fn visit_capture_reader_controlled<R: Read>(
                     let raw_ticks = epb.timestamp.as_nanos().min(u128::from(u64::MAX)) as u64;
                     let ts_us = iface.epb_ts_us(raw_ticks);
                     count += 1;
-                    if visitor.on_frame(ts_us, &frame).is_break() {
+                    if visitor
+                        .on_frame_with_len(
+                            ts_us,
+                            &frame,
+                            normalized_original_len(&frame, epb.data.len(), epb.original_len),
+                        )
+                        .is_break()
+                    {
                         return Ok((count, true));
                     }
                 }
@@ -937,11 +963,24 @@ pub fn visit_capture_reader_controlled<R: Read>(
                         first_unsupported_link.get_or_insert(link);
                         continue;
                     }
-                    let Some(frame) = normalize_frame_to_radiotap(link, &spb.data) else {
+                    let captured = if first_snaplen == 0 {
+                        spb.original_len
+                    } else {
+                        spb.original_len.min(first_snaplen)
+                    };
+                    let data = &spb.data[..spb.data.len().min(captured as usize)];
+                    let Some(frame) = normalize_frame_to_radiotap(link, data) else {
                         continue;
                     };
                     count += 1;
-                    if visitor.on_frame(0, &frame).is_break() {
+                    if visitor
+                        .on_frame_with_len(
+                            0,
+                            &frame,
+                            normalized_original_len(&frame, data.len(), spb.original_len),
+                        )
+                        .is_break()
+                    {
                         return Ok((count, true));
                     }
                 }
@@ -974,7 +1013,14 @@ pub fn visit_capture_reader_controlled<R: Read>(
             };
             let ts_us = pkt.timestamp.as_micros().min((u64::MAX / 2) as u128) as u64;
             count += 1;
-            if visitor.on_frame(ts_us, &frame).is_break() {
+            if visitor
+                .on_frame_with_len(
+                    ts_us,
+                    &frame,
+                    normalized_original_len(&frame, pkt.data.len(), pkt.orig_len),
+                )
+                .is_break()
+            {
                 return Ok((count, true));
             }
         }
@@ -988,10 +1034,25 @@ pub fn visit_capture_reader<R: Read>(
     raw_reader: R,
     mut on_frame: impl FnMut(u64, &[u8]),
 ) -> Result<usize, CoreError> {
+    visit_capture_reader_with_len(raw_reader, |ts, data, _| on_frame(ts, data))
+}
+
+fn visit_capture_reader_with_len<R: Read>(
+    raw_reader: R,
+    mut on_frame: impl FnMut(u64, &[u8], u32),
+) -> Result<usize, CoreError> {
     struct FnVisitor<F>(F);
-    impl<F: FnMut(u64, &[u8])> CaptureVisitor for FnVisitor<F> {
+    impl<F: FnMut(u64, &[u8], u32)> CaptureVisitor for FnVisitor<F> {
         fn on_frame(&mut self, ts_us: u64, data: &[u8]) -> std::ops::ControlFlow<()> {
-            (self.0)(ts_us, data);
+            self.on_frame_with_len(ts_us, data, data.len() as u32)
+        }
+        fn on_frame_with_len(
+            &mut self,
+            ts_us: u64,
+            data: &[u8],
+            original_len: u32,
+        ) -> std::ops::ControlFlow<()> {
+            (self.0)(ts_us, data, original_len);
             std::ops::ControlFlow::Continue(())
         }
     }
