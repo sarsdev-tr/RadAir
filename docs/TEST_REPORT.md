@@ -1,18 +1,18 @@
-# RadAir `v0.4.4` test report
+# RadAir `v0.4.6` test report
 
-All 210 workspace tests passed on Linux. The frames export regression checks an input path, a hard link, an invalid capture with an existing output file, and a successful replacement. The timeline test clicks Reset with an active selection. Scenario validation covers matching, missing and incorrect keys and a different `--keep-oui` setting. The dwell CSV test reads back both a known width and an unknown width.
+All 214 workspace tests passed on Linux. A hard link to either input of a diff leaves both captures intact. The replay fixture reports zero vendor mutations in the first interval and a positive count in the second. TShark reads an original length of 1,474 bytes and a captured length of 128 bytes after merging a truncated frame.
 
-Hardware measurements below retain their original versions. The Windows and macOS width change was checked without a new live radio run.
+Hardware measurements below retain their original versions. This release adds offline regression tests.
 
 > **Privacy & Reproducibility Guarantee:** All live residential captures (`86,591` frames on Linux `MT7612U`) were analyzed with `--anonymize-macs radair-field-2026 --keep-oui --deterministic`. No real household/neighbor SSIDs or un-anonymized individual MAC addresses appear anywhere in this document or repository.
 
 ---
 
-## 1. Executive Release Verification Scorecard
+## 1. Release verification summary
 
 | Verification Domain | Status | Primary Evidence |
 | :--- | :---: | :--- |
-| **Workspace Tests & Lints** | **PASS** | **`210 / 210`** unit, UI smoke (`1440x860`, `1024x640`, `1024x260`), seeded adversarial smoke, & golden CLI tests across workspace binaries (`0` failed, `0` ignored); `0` Clippy warnings (Linux + `x86_64-pc-windows-gnu`); `0` rustdoc warnings |
+| **Workspace Tests & Lints** | **PASS** | **`214 / 214`** unit, UI smoke (`1440x860`, `1024x640`, `1024x260`), seeded adversarial smoke, & golden CLI tests across workspace binaries (`0` failed, `0` ignored); `0` Clippy warnings (Linux + `x86_64-pc-windows-gnu`); `0` rustdoc warnings |
 | **License & Distribution Hygiene** | **PASS** | `GPL-3.0-or-later`, **`383`** workspace/third-party packages audited (`LICENSE AUDIT PASSED`), strict ASCII docs/scripts, `0` privacy leaks |
 | **Airtime Calibration (`tshark 4.2.2` & `4.6.10`)** | **PASS** | `sample_capture.pcapng` (`3,156` frames): Linux TShark 4.2.2 MAE of `0.00 us` for `11a` and `11b`, and `6.00 us` for `11n`; What-If **`0.01 pp`** error; Vendor-IE **`0.00%` static FPR** |
 | **Linux Live Monitor (`MT7612U`)** | **VERIFIED** | `v0.2.1` `wlx90de80b6a540` `pkexec` `--hop all` (`131` frames, `8` CHs) + `radair-sensor` `--hop 5g` (`2x4 s`, `403` frames); `CH 6`/`CH 36` `9.9-13.9 MiB` RSS, `<0.2 s` CPU; automatic `managed` restoration |
@@ -24,7 +24,7 @@ Hardware measurements below retain their original versions. The Windows and macO
 
 ---
 
-## 2. Test Environments & Release Binary Footprint
+## 2. Test environments and binary sizes
 
 | Platform | CPU / RAM | OS / Kernel | Release Binary Size | Reference Tools Installed |
 | :--- | :--- | :--- | ---: | :--- |
@@ -32,7 +32,7 @@ Hardware measurements below retain their original versions. The Windows and macO
 | **Windows 11 (`DESKTOP-DKLQGFT`)** | AMD Ryzen 5 6600H (12 threads) / `15.19 GiB` | Windows 11 IoT Enterprise LTSC (`10.0.26100`, `AMD64`) | `radair.exe`: **`9.49 MiB`** (`9,951,744 B`, standalone PE32+) | Npcap (`wpcap.dll` + `Packet.dll`); no Wireshark/TShark |
 | **macOS (`arm64`)** | Apple M2 (8 cores) / `8.0 GiB` | macOS Sequoia (`Darwin 24.0.0`, `arm64`) | **`8.68 MiB`** (`9,100,912 B`, native Mach-O) | `tshark 4.6.10`, `Wireshark 4.6.10`, `tcpdump 4.99.1` |
 
-### Release Profile Optimization Impact (Linux, `opt-level = 3`, `lto = "thin"`, `strip = "symbols"`)
+### Release profile optimization (Linux, `opt-level = 3`, `lto = "thin"`, `strip = "symbols"`)
 
 | Binary | Before LTO/Strip | After LTO/Strip | Delta | `1M analyze` Throughput |
 | :--- | ---: | ---: | ---: | :--- |
@@ -41,9 +41,9 @@ Hardware measurements below retain their original versions. The Windows and macO
 
 ---
 
-## 3. Automated Functional & Accuracy Verification
+## 3. Automated functionality and accuracy checks
 
-### A. Cross-Platform CLI Functional Checks
+### A. Cross-platform CLI checks
 Linux and macOS passed **`11 / 11` checks** (`tshark 4.2.2` / `4.6.10`). Windows 11 passed **`9 / 9` native checks** (TShark/Python cross-checks are omitted on the Windows test host where TShark is absent):
 
 | Test Case | Linux Wall | Windows 11 Wall | macOS M2 Wall | Verified Output |
@@ -60,7 +60,7 @@ Linux and macOS passed **`11 / 11` checks** (`tshark 4.2.2` / `4.6.10`). Windows
 | `Vendor-IE FP/TP baseline` | `0.020 s` | -- | `0.023 s` | `static_fp = 0`, `mutating_tp = 2` |
 | `tshark sample PHY MAE cross-check` | `0.257 s` | -- | `0.163-0.166 s` | Linux rerun with TShark 4.2.2 measured `0.00 us` MAE for 11a/11b and `6.00 us` for 11n |
 
-### B. Synthetic Multi-PHY, What-If & Vendor-IE Accuracy Summary ([ACCURACY.md](ACCURACY.md))
+### B. Synthetic multi-PHY, What-If and vendor IE accuracy ([ACCURACY.md](ACCURACY.md))
 
 - On Linux, the 3,156-frame sample yielded `0.00 us` MAE for 11a/11b and `6.00 us` for 11n against TShark 4.2.2. The separate six-PHY trace (`72` frames) aligns on `11a`/`11b` (`0.00 us`), `11g` (`+6.00 us` Clause 19 signal extension), `11n` (`0.00 us` payload and non-A-MPDU MAE), `11ac` (`2.00 us` payload MAE), and `11ax` (`16` HE frames vs. blank durations in `tshark 4.2.2`).
 - What-If Before/After validation (`760`-frame pair) achieves `0.01 pp` mean channel error across `4/4` entities (`+17.32 pp` predicted vs. `+17.33 pp` measured), and the Vendor-IE `0xDD` baseline records `0/5` static false positives and `2/2` mutating detections.
@@ -68,7 +68,7 @@ Linux and macOS passed **`11 / 11` checks** (`tshark 4.2.2` / `4.6.10`). Windows
 
 ---
 
-## 4. Cross-Platform Offline CLI & GUI Performance ([PERFORMANCE.md](PERFORMANCE.md))
+## 4. Cross-platform offline CLI and GUI performance ([PERFORMANCE.md](PERFORMANCE.md))
 
 Full `100k`, `300k`, and `1M` mixed-PHY `.pcapng` CLI benchmarks and desktop GUI (`Idle`, `100k`, `300k`) measurements across Linux, Windows 11, and macOS Apple M2 live in [PERFORMANCE.md](PERFORMANCE.md):
 
@@ -78,7 +78,7 @@ Full `100k`, `300k`, and `1M` mixed-PHY `.pcapng` CLI benchmarks and desktop GUI
 
 ---
 
-## 5. Live Monitor Capture & Kismet Benchmarks ([PERFORMANCE.md](PERFORMANCE.md))
+## 5. Live monitor capture and Kismet benchmarks ([PERFORMANCE.md](PERFORMANCE.md))
 
 Full per-channel (`CH 6`, `CH 36`, `All-Band Hopper`) process-tree measurements for `radair capture`, `radair-sensor`, `Kismet 2026.10.R1`, `tshark`, `tcpdump`, and `airodump-ng` on Linux `MT7612U` (`wlx90de80b6a540`) live in [PERFORMANCE.md](PERFORMANCE.md):
 
@@ -87,7 +87,7 @@ Full per-channel (`CH 6`, `CH 36`, `All-Band Hopper`) process-tree measurements 
 
 ---
 
-## 6. Real Residential Field Captures & QBSS Validation ([ACCURACY.md](ACCURACY.md))
+## 6. Residential field captures and QBSS validation ([ACCURACY.md](ACCURACY.md))
 
 Anonymized over-the-air residential captures on Linux `MT7612U` (`86,591` frames total across `45 s` `5 GHz CH 64/80` idle/load and a `60 s` 16-channel `2.4/5 GHz` survey; `0` parse errors, `0.0%` rate-estimated frames) are tabulated in [ACCURACY.md](ACCURACY.md):
 
@@ -98,6 +98,10 @@ Anonymized over-the-air residential captures on Linux `MT7612U` (`86,591` frames
 ---
 
 ## 7. Release fixes and unverified hardware scope
+
+### Fixes verified for `v0.4.4`
+
+All 210 workspace tests passed on Linux. The frames export regression checks an input path, a hard link, an invalid capture with an existing output file, and a successful replacement. The timeline test clicks Reset with an active selection. Scenario validation covers matching, missing and incorrect keys and a different `--keep-oui` setting. The dwell CSV test reads back both a known width and an unknown width.
 
 ### Fixes verified for `v0.4.3` (`208 / 208` workspace tests)
 1. Live, remote, and sensor capture (`wifi-capture`, `radair-sensor`): Evaluated exact worker `sudoers` rules in `live.rs`, added HT40 sideband selection and Linux width fallback reporting, drained buffered libpcap packets before `poll()`, preserved the `1200ms` SSH teardown wait and isolated remote `iw` hopper output, surfaced partial remote sensor failures in `run_multi_remote_sensor_capture`, rejected duplicate `capture-multi` interfaces, seeded fixed-channel sensor dwell from each interval boundary in `run_sensor_stream_from_receiver`, and skipped timestamp-less JSONL objects in `radair trend`.
@@ -114,8 +118,9 @@ Anonymized over-the-air residential captures on Linux `MT7612U` (`86,591` frames
 2. Live, remote, and headless capture (`wifi-capture`, `radair` CLI): Added SSH stdin-EOF watchdog teardown and `ip link set ... down` before managed restoration, tightened `sudoers` `NOPASSWD`/`PASSWD` negation rules, initialized `Notice` timers, checked `phy80211 || wireless`, fixed `radair frames` `sec:weak` and strict filter token errors, guarded regular-file metadata pre-reads for FIFO streaming, and subtracted `recorded_s` for live sensor interval start timestamps.
 3. Desktop UI and packaging (`radair`, `packaging/`): Fixed `show_remote_modal` close handling, preserved pending filter debounces during live polling, tracked `abs_pkt_idx` in `PacketDecryptCache`, tracked prior-frame focus for `Esc`, separated alert chips by band, pixel-binned sparkline airtime bars, fixed `1024x640` panel heights and QoS/`+HTC` dissector spans, cached network and Vendor-IE rows, and fixed `radair-sensor.service` (`/usr/bin/radair-sensor` + `${RADAIR_SENSOR_*}` defaults) and `.deb` `512x512` icon installation.
 
-### Unverified Hardware Items Remaining Out of Scope (Physical Hardware Unavailable)
-- **`6 GHz` / `802.11ax` (`MT7921AU`):** Implemented (`airtime.rs` unit-tested, `nl80211` 6 GHz PSC hopper); no physical `6 GHz` NIC owned.
-- **Multi-Adapter Arrays (`capture-multi` / `merge`):** Unit-tested with multi-IDB traces; only 1 physical Wi-Fi adapter (`MT7612U`) owned.
-- **Physical `OpenWrt` AP `iw survey` & Config Toggle Correlation:** `scripts/ap_survey_logger.sh`, `compare_reference.py`, and `scripts/scenarios/` verified on fixtures; no lab AP owned.
-- **Raspberry Pi `aarch64` Field Soak:** `radair-sensor`, `radair-sensor.service`, and `aarch64` cross-compilation instructions ready; no physical Raspberry Pi board owned.
+### Hardware checks awaiting equipment
+
+- The 6 GHz PSC hopper and 802.11ax airtime calculation have software coverage. Field verification requires a 6 GHz adapter.
+- Multi-adapter capture and merge tests use multi-interface traces. The field setup had one MT7612U adapter.
+- The OpenWrt survey and configuration-change checks ran on fixtures. A controlled access point is still needed for a field comparison.
+- The ARM64 sensor has cross-build and emulated replay coverage. Sustained capture on a physical Raspberry Pi remains untested.

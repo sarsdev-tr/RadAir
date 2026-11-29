@@ -38,17 +38,17 @@ Live Monitor Mode capture is verified on Linux for 2.4 GHz and 5 GHz (+DFS) usin
 
 ## Quickstart
 
-### Download Latest Release
+### Download the latest release
 
 Pre-built binaries with `SHA256SUMS.txt` and GitHub SLSA build provenance attestations are published on the [**Releases**](https://github.com/sarsdev-tr/RadAir/releases/latest) page (see [CHANGELOG.md](CHANGELOG.md) for per-version release notes):
 
-- **Windows (`x86_64`):** `RadAir.exe` / `radair-windows-x86_64.zip`
-- **Linux (`x86_64`):** `radair_*.deb` / `radair-linux-x86_64.tar.gz` (includes GUI-free `radair-sensor`)
-- **macOS (Universal `arm64` + `x86_64`):** `RadAir-macos-universal.dmg`
+- Windows x86_64 users can download `RadAir.exe` or `radair-windows-x86_64.zip`.
+- Linux x86_64 users can install the [Debian package](https://github.com/sarsdev-tr/RadAir/releases/download/v0.4.6/radair_0.4.6_amd64.deb) or unpack the [portable archive](https://github.com/sarsdev-tr/RadAir/releases/latest/download/radair-linux-x86_64.tar.gz). Both include the GUI-free sensor.
+- The macOS disk image, `RadAir-macos-universal.dmg`, runs on Intel and Apple Silicon.
 
-The `v0.4.4` Linux x86_64 desktop download requires glibc 2.43. On Ubuntu or Pop!_OS 24.04, build that version from source. Subsequent Linux packages target glibc 2.35. The release workflow runs the packaged desktop CLI on Ubuntu 22.04, 24.04, and 26.04 and replays the sample trace with the ARM64 sensor under emulation.
+Linux packages target glibc 2.35 or newer. The release workflow runs the packaged CLI on Ubuntu 22.04, 24.04, and 26.04 and checks the ARM64 sensor under emulation. If you need version 0.4.4 on Ubuntu or Pop!_OS 24.04, use its [glibc 2.35 compatibility package](https://github.com/sarsdev-tr/RadAir/releases/download/v0.4.4/radair_0.4.4_amd64-glibc2.35.deb).
 
-### Build from Source
+### Build from source
 
 You can test the desktop UI and CLI without a wireless adapter using the built-in 3,156-frame capture:
 

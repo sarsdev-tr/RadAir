@@ -4,6 +4,25 @@ All notable changes to RadAir are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Semantic Versioning](https://semver.org/spec/v2.0.0.html), and the RadAir release notes guide (`docs/RELEASE_NOTES_STYLE.md`).
 
+## [0.4.6] - 2026-11-30
+
+### Highlights
+
+- Report exports keep your original capture, scenario, or sensor log when the output points to the same file.
+- The replay sensor counts changes to vendor information elements in the interval where they occur. Later traffic can no longer change an earlier count.
+- A merged capture keeps the original packet length when a radio recorded only part of a frame.
+- Linux desktop packages run on systems with glibc 2.35 or newer. The download guide also links to the compatible build of version 0.4.4.
+
+### Fixed
+
+- The report writers check file identity for all inputs and replace regular output files after a successful write. A regression test checks hard links to both inputs of `diff`.
+- `sensor --replay` tracks vendor payloads per reporting interval. The regression trace puts an unchanged frame in the first interval and a mutation in the second.
+- `merge` preserves the missing byte count from PCAP and PCAPNG when converting link headers to Radiotap.
+
+### Security
+
+- GitHub Actions records build provenance for manual Linux builds on the main branch. Maintainers can also verify compatibility downloads against the original workflow artifact and attest the matching files.
+
 ## [0.4.4] - 2026-11-29
 
 ### Highlights
@@ -314,6 +333,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Se
 - Verified `127 / 127` workspace and golden tests, `383`-package `LICENSE AUDIT PASSED`, Linux `MT7612U` live monitor (`2.4 GHz` / `5 GHz` +DFS), `Kismet 2026.10.R1` process-tree benchmark, `86,591`-frame anonymized residential field traces with `tshark 4.2.2` calibration, macOS Apple M2 `11/11 PASS`, and Windows 11 `9/9 PASS` + passive fallback (`4,420` frames).
 - Physical `6 GHz` / `802.11ax` live capture (`MT7921AU`), multi-NIC concurrent arrays (`capture-multi`), physical OpenWrt `iw survey` correlation, and Raspberry Pi field deployment remain pending physical hardware availability.
 
+[0.4.6]: https://github.com/sarsdev-tr/RadAir/compare/v0.4.4...v0.4.6
 [0.4.4]: https://github.com/sarsdev-tr/RadAir/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/sarsdev-tr/RadAir/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/sarsdev-tr/RadAir/compare/v0.4.1...v0.4.2

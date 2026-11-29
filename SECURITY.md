@@ -1,13 +1,13 @@
-# Security Policy
+# Security policy
 
-## Supported Versions
+## Supported versions
 
 Security updates apply to the `0.4.x` release line:
 
 | Version | Supported |
 | :--- | :--- |
-| `0.4.4` | Yes |
-| `< 0.4.4` | Upgrade to latest |
+| `0.4.6` | Yes |
+| `< 0.4.6` | Upgrade to latest |
 
 ## Reporting a vulnerability
 
