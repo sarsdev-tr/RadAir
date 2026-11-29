@@ -1126,16 +1126,24 @@ pub fn execute_frames_to_writer<W: Write>(
 /// Runs headless `frames`, writing directly to `out_path` or stdout in O(1) memory.
 pub fn execute_frames_cli(args: &FramesCliArgs) -> Result<(), String> {
     if let Some(ref out_path) = args.out_path {
-        if let Some(parent) = out_path.parent()
-            && !parent.as_os_str().is_empty()
+        if args.input != "--sample"
+            && out_path.try_exists().map_err(|e| e.to_string())?
+            && same_file::is_same_file(&args.input, out_path).map_err(|e| e.to_string())?
         {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create output dir: {e}"))?;
+            return Err("The capture and frames output refer to the same file.".into());
         }
-        let file = std::fs::File::create(out_path)
-            .map_err(|e| format!("Failed creating '{}': {e}", out_path.display()))?;
-        let mut w = BufWriter::with_capacity(128 * 1024, file);
-        let _ = execute_frames_to_writer(args, &mut w)?;
+        let parent = out_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create output dir: {e}"))?;
+        let file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+        execute_frames_to_writer(
+            args,
+            &mut BufWriter::with_capacity(128 * 1024, file.as_file()),
+        )?;
+        file.persist(out_path)
+            .map_err(|e| format!("Failed replacing '{}': {e}", out_path.display()))?;
     } else {
         let stdout = std::io::stdout();
         let mut w = BufWriter::with_capacity(128 * 1024, stdout.lock());
@@ -1394,6 +1402,29 @@ pub fn execute_vendor_ie(args: &VendorIeCliArgs) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frames_preserves_capture_aliases_and_existing_output_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let capture = dir.path().join("invalid.pcap");
+        let alias = dir.path().join("alias.csv");
+        std::fs::write(&capture, b"invalid capture").unwrap();
+        std::fs::hard_link(&capture, &alias).unwrap();
+        let mut args = parse_frames_args(&[capture.to_str().unwrap().into()]).unwrap();
+        for path in [&capture, &alias] {
+            args.out_path = Some(path.clone());
+            assert!(execute_frames_cli(&args).unwrap_err().contains("same file"));
+            assert_eq!(std::fs::read(path).unwrap(), b"invalid capture");
+        }
+        let output = dir.path().join("frames.csv");
+        std::fs::write(&output, b"previous export").unwrap();
+        args.out_path = Some(output.clone());
+        assert!(execute_frames_cli(&args).is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), b"previous export");
+        args.input = "--sample".into();
+        execute_frames_cli(&args).unwrap();
+        assert!(std::fs::metadata(output).unwrap().len() > 1024);
+    }
 
     #[test]
     fn headless_analyze_produces_json_and_triggers_fail_on_wids_exit_code() {
