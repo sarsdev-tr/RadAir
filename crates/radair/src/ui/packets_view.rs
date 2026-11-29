@@ -722,7 +722,11 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
         None
     };
 
-    let sel_id = ui.make_persistent_id(("pkt_byte_sel", raw_idx));
+    let packet_key = (
+        state.trace_epoch,
+        state.dropped_raw_packets.saturating_add(raw_idx as u64),
+    );
+    let sel_id = ui.make_persistent_id(("pkt_byte_sel", packet_key));
     let mut selected_range = ui
         .data(|d| d.get_temp::<Option<(usize, usize)>>(sel_id))
         .flatten()
@@ -835,14 +839,14 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
                         left_ui.set_min_height(body_h);
                         left_ui.set_max_height(body_h);
                         egui::ScrollArea::vertical()
-                            .id_salt(("pkt_details_tree", raw_idx))
+                            .id_salt(("pkt_details_tree", packet_key))
                             .max_height(body_h)
                             .auto_shrink([false, false])
                             .show(left_ui, |ui| {
                                 let rel_s = ts_us.saturating_sub(first_ts) as f64 / 1_000_000.0;
                                 layer_node(
                                     ui,
-                                    ui.make_persistent_id(("tree_frame", raw_idx)),
+                                    ui.make_persistent_id(("tree_frame", packet_key)),
                                     &format!("Frame #{}: {} bytes on wire", raw_idx + 1, data.len()),
                                     spans.total,
                                     true,
@@ -876,7 +880,7 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
                                     let rt_len = spans.radiotap.1 - spans.radiotap.0;
                                     layer_node(
                                         ui,
-                                        ui.make_persistent_id(("tree_rt", raw_idx)),
+                                        ui.make_persistent_id(("tree_rt", packet_key)),
                                         &format!("Radiotap Header ({rt_len} bytes)"),
                                         spans.radiotap,
                                         false,
@@ -939,7 +943,7 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
                                     let mac_len = spans.mac_hdr.1 - spans.mac_hdr.0;
                                     layer_node(
                                         ui,
-                                        ui.make_persistent_id(("tree_mac", raw_idx)),
+                                        ui.make_persistent_id(("tree_mac", packet_key)),
                                         &format!(
                                             "IEEE 802.11 MAC Header ({mac_len} bytes): {}",
                                             f.subtype.label()
@@ -987,7 +991,7 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
                                         let fixed_len = fixed_span.1 - fixed_span.0;
                                         layer_node(
                                             ui,
-                                            ui.make_persistent_id(("tree_fixed", raw_idx)),
+                                            ui.make_persistent_id(("tree_fixed", packet_key)),
                                             &format!("Fixed Management Parameters ({fixed_len} bytes)"),
                                             fixed_span,
                                             true,
@@ -1044,7 +1048,7 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
                                     {
                                         layer_node(
                                             ui,
-                                            ui.make_persistent_id(("tree_ies", raw_idx)),
+                                            ui.make_persistent_id(("tree_ies", packet_key)),
                                             &format!(
                                                 "Tagged Information Elements ({})",
                                                 parsed_ies.ies.len()
@@ -1103,7 +1107,7 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
                                         };
                                         layer_node(
                                             ui,
-                                            ui.make_persistent_id(("tree_body", raw_idx)),
+                                            ui.make_persistent_id(("tree_body", packet_key)),
                                             &body_title,
                                             body_span,
                                             decrypted_payload.is_some(),
@@ -1160,7 +1164,7 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
                                         let fcs_status = if f.bad_fcs { "BAD" } else { "OK" };
                                         layer_node(
                                             ui,
-                                            ui.make_persistent_id(("tree_fcs", raw_idx)),
+                                            ui.make_persistent_id(("tree_fcs", packet_key)),
                                             &format!("Frame Check Sequence (4 bytes: {fcs_status})"),
                                             fcs_span,
                                             false,
@@ -1187,7 +1191,7 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
                         right_ui.set_max_height(body_h);
                         let row_count = data.len().div_ceil(16).max(1);
                         egui::ScrollArea::both()
-                            .id_salt(("packet_hex_scroll", raw_idx))
+                            .id_salt(("packet_hex_scroll", packet_key))
                             .max_height(body_h)
                             .auto_shrink([false, false])
                             .show_rows(right_ui, 18.0, row_count, |ui, row_range| {
