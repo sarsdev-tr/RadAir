@@ -136,6 +136,7 @@ struct LoadedPacket {
     seq_in_adapter: u64,
     host_ts_us: u64,
     aligned_ts_us: u64,
+    original_len: u32,
     data: Vec<u8>,
     bssid_tsf: Option<(MacAddr, u64)>,
     dedup_key: Option<MergeDedupKey>,
@@ -149,7 +150,7 @@ fn read_source_packets(
         .map_err(|e| format!("Failed to open merge source '{}': {e}", spec.path.display()))?;
     let mut out = Vec::new();
     let mut loss = SequenceLossTracker::default();
-    crate::visit_capture_reader(BufReader::new(file), |ts_us, raw| {
+    crate::visit_capture_reader_with_len(BufReader::new(file), |ts_us, raw, original_len| {
         let data = raw.to_vec();
         let seq_in_adapter = out.len() as u64;
         let parsed = parse_80211_frame(&data, ts_us, None)
@@ -181,6 +182,7 @@ fn read_source_packets(
             seq_in_adapter,
             host_ts_us: ts_us,
             aligned_ts_us: ts_us,
+            original_len,
             data,
             bssid_tsf,
             dedup_key,
@@ -375,7 +377,7 @@ pub fn merge_pcapng_files(
         let epb = EnhancedPacketBlock {
             interface_id: pkt.adapter_idx as u32,
             timestamp: Duration::from_micros(pkt.aligned_ts_us),
-            original_len: pkt.data.len().min(u32::MAX as usize) as u32,
+            original_len: pkt.original_len,
             data: Cow::Borrowed(&pkt.data),
             options: vec![],
         };
@@ -452,6 +454,44 @@ mod tests {
             };
             w.write_block(&epb.into_block()).expect("epb");
         }
+    }
+
+    #[test]
+    fn merge_preserves_truncated_packet_length() {
+        use pcap_file::pcap::{PcapHeader, PcapPacket, PcapWriter};
+        let dir =
+            std::env::temp_dir().join(format!("radair_merge_truncated_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("source.pcap");
+        let mut writer = PcapWriter::with_header(
+            File::create(&path).unwrap(),
+            PcapHeader {
+                datalink: DataLink::IEEE802_11_RADIOTAP,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        writer
+            .write_packet(&PcapPacket::new(Duration::from_secs(1), 1474, &[0; 128]))
+            .unwrap();
+        drop(writer);
+        let out = dir.join("result.pcapng");
+        merge_pcapng_files(
+            &[MergeSourceSpec {
+                path,
+                adapter_name: "radio".into(),
+            }],
+            &out,
+            0,
+        )
+        .unwrap();
+        let mut lengths = Vec::new();
+        crate::visit_capture_reader_with_len(File::open(out).unwrap(), |_, data, len| {
+            lengths.push((data.len(), len))
+        })
+        .unwrap();
+        assert_eq!(lengths, [(128, 1474)]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
