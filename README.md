@@ -125,6 +125,8 @@ Filter DSL v2 (`space` = AND, `OR`/`||` = OR, `!`/`-` = NOT, quotes for spaces) 
 - `sec:open|wep|wpa2|wpa3|weak`, `rssi>-65`, `rssi<-80`, `retry>40`, `airtime>10`
 - `ie:0xdd`, `oui:0050f2`, `warn:any`, `wids:any`, `type:mgmt|data|ctrl`, `subtype:deauth`, `decrypted:true`
 
+For packet-level filters such as `type:mgmt`, `subtype:deauth`, `sta:<mac>`, or `decrypted:true`, use the Packets view or `radair frames --filter`. Summary commands reject these filters. To validate a What-If scenario that filters by MAC address, save the scenario with the original addresses and anonymize the validation output when sharing it.
+
 ## Headless CLI and unattended sensor
 
 Every measurement workflow runs from the terminal without opening a window (`radair <COMMAND>`):
