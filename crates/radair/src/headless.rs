@@ -306,14 +306,51 @@ fn parse_csv_json_md_format(raw: &str, cmd_name: &str) -> Result<HeadlessFormat,
     }
 }
 
-fn write_output_file(path: &Path, body: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create output dir: {e}"))?;
-    }
-    std::fs::write(path, body)
-        .map_err(|e| format!("Failed to write output '{}': {e}", path.display()))
+fn write_capture_output(
+    out_path: &Path,
+    inputs: &[&Path],
+    write: impl FnOnce(&std::fs::File) -> Result<(), String>,
+) -> Result<(), String> {
+    let destination;
+    let out_path = if out_path.try_exists().map_err(|e| e.to_string())? {
+        for input in inputs {
+            if *input == Path::new("--sample") && !input.exists() {
+                continue;
+            }
+            if same_file::is_same_file(input, out_path).map_err(|e| e.to_string())? {
+                return Err("The input and output refer to the same file.".into());
+            }
+        }
+        destination = out_path.canonicalize().map_err(|e| e.to_string())?;
+        if !destination.is_file() {
+            // Devices and named pipes must keep their identity for streaming consumers.
+            let stream = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&destination)
+                .map_err(|e| format!("Failed opening '{}': {e}", out_path.display()))?;
+            return write(&stream);
+        }
+        &destination
+    } else {
+        out_path
+    };
+    let parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create output dir: {e}"))?;
+    let file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    write(file.as_file())?;
+    file.persist(out_path)
+        .map_err(|e| format!("Failed replacing '{}': {e}", out_path.display()))?;
+    Ok(())
+}
+
+fn write_output_file(path: &Path, body: &str, inputs: &[&Path]) -> Result<(), String> {
+    write_capture_output(path, inputs, |mut file| {
+        file.write_all(body.as_bytes())
+            .map_err(|e| format!("Failed writing '{}': {e}", path.display()))
+    })
 }
 
 /// Parses arguments following `radair analyze ...`.
@@ -819,7 +856,7 @@ pub fn execute_analyze(args: &AnalyzeCliArgs) -> Result<(i32, String), String> {
         HeadlessFormat::PrescriptionJson => state.build_prescription_report(&opts).to_json(),
     };
     if let Some(ref out_path) = args.out_path {
-        write_output_file(out_path, &report)?;
+        write_output_file(out_path, &report, &[Path::new(&args.input)])?;
     }
 
     let has_wids = state.snapshot.observations.iter().any(|o| o.kind.is_wids());
@@ -870,7 +907,11 @@ pub fn execute_diff(args: &DiffCliArgs) -> Result<(i32, String), String> {
         _ => diff.to_markdown_with_opts(&args.before, &args.after, Some(&prov), pseudo.as_ref()),
     };
     if let Some(ref out_path) = args.out_path {
-        write_output_file(out_path, &report)?;
+        write_output_file(
+            out_path,
+            &report,
+            &[Path::new(&args.before), Path::new(&args.after)],
+        )?;
     }
     Ok((0, report))
 }
@@ -1126,39 +1167,10 @@ pub fn execute_frames_to_writer<W: Write>(
 /// Runs headless `frames`, writing directly to `out_path` or stdout in O(1) memory.
 pub fn execute_frames_cli(args: &FramesCliArgs) -> Result<(), String> {
     if let Some(ref out_path) = args.out_path {
-        let destination;
-        let out_path = if out_path.try_exists().map_err(|e| e.to_string())? {
-            if args.input != "--sample"
-                && same_file::is_same_file(&args.input, out_path).map_err(|e| e.to_string())?
-            {
-                return Err("The capture and frames output refer to the same file.".into());
-            }
-            destination = out_path.canonicalize().map_err(|e| e.to_string())?;
-            if !destination.is_file() {
-                // Devices and named pipes must keep their identity for streaming consumers.
-                let stream = std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&destination)
-                    .map_err(|e| format!("Failed opening '{}': {e}", out_path.display()))?;
-                execute_frames_to_writer(args, &mut BufWriter::with_capacity(128 * 1024, stream))?;
-                return Ok(());
-            }
-            &destination
-        } else {
-            out_path
-        };
-        let parent = out_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create output dir: {e}"))?;
-        let file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-        execute_frames_to_writer(
-            args,
-            &mut BufWriter::with_capacity(128 * 1024, file.as_file()),
-        )?;
-        file.persist(out_path)
-            .map_err(|e| format!("Failed replacing '{}': {e}", out_path.display()))?;
+        write_capture_output(out_path, &[Path::new(&args.input)], |file| {
+            execute_frames_to_writer(args, &mut BufWriter::with_capacity(128 * 1024, file))
+                .map(|_| ())
+        })?;
     } else {
         let stdout = std::io::stdout();
         let mut w = BufWriter::with_capacity(128 * 1024, stdout.lock());
@@ -1199,7 +1211,7 @@ pub fn execute_qbss(args: &QbssCliArgs) -> Result<String, String> {
     }
     let out_str = String::from_utf8(buf).map_err(|e| e.to_string())?;
     if let Some(ref p) = args.out_path {
-        write_output_file(p, &out_str)?;
+        write_output_file(p, &out_str, &[Path::new(&args.input)])?;
     }
     Ok(out_str)
 }
@@ -1257,7 +1269,7 @@ pub fn execute_timeline(args: &TimelineCliArgs) -> Result<String, String> {
     }
     let out_str = String::from_utf8(buf).map_err(|e| e.to_string())?;
     if let Some(ref p) = args.out_path {
-        write_output_file(p, &out_str)?;
+        write_output_file(p, &out_str, &[Path::new(&args.input)])?;
     }
     Ok(out_str)
 }
@@ -1290,7 +1302,7 @@ pub fn execute_unexplained(args: &UnexplainedCliArgs) -> Result<String, String> 
         }
     };
     if let Some(ref p) = args.out_path {
-        write_output_file(p, &out_str)?;
+        write_output_file(p, &out_str, &[Path::new(&args.input)])?;
     }
     Ok(out_str)
 }
@@ -1317,7 +1329,7 @@ pub fn execute_whatif(args: &WhatIfCliArgs) -> Result<String, String> {
     };
     let json = state.build_what_if_scenario_json(&opts);
     if let Some(ref p) = args.out_path {
-        write_output_file(p, &json)?;
+        write_output_file(p, &json, &[Path::new(&args.input)])?;
     }
     Ok(json)
 }
@@ -1377,7 +1389,15 @@ pub fn execute_validate(args: &ValidateCliArgs) -> Result<String, String> {
         _ => report.to_markdown(),
     };
     if let Some(ref p) = args.out_path {
-        write_output_file(p, &out_str)?;
+        write_output_file(
+            p,
+            &out_str,
+            &[
+                &args.scenario_path,
+                Path::new(&args.before),
+                Path::new(&args.after),
+            ],
+        )?;
     }
     Ok(out_str)
 }
@@ -1409,7 +1429,7 @@ pub fn execute_vendor_ie(args: &VendorIeCliArgs) -> Result<String, String> {
     }
     let out_str = String::from_utf8(buf).map_err(|e| e.to_string())?;
     if let Some(ref p) = args.out_path {
-        write_output_file(p, &out_str)?;
+        write_output_file(p, &out_str, &[Path::new(&args.input)])?;
     }
     Ok(out_str)
 }
@@ -1417,6 +1437,30 @@ pub fn execute_vendor_ie(args: &VendorIeCliArgs) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_keeps_both_inputs_when_output_is_an_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let capture = dir.path().join("capture.pcapng");
+        let output = dir.path().join("report.json");
+        let bytes = synth_pcap::generate_sample_pcapng_bytes();
+        std::fs::write(&capture, &bytes).unwrap();
+        std::fs::hard_link(&capture, &output).unwrap();
+        for inputs in [
+            [capture.to_str().unwrap(), "--sample"],
+            ["--sample", capture.to_str().unwrap()],
+        ] {
+            let args = parse_diff_args(&[
+                inputs[0].into(),
+                inputs[1].into(),
+                "--out".into(),
+                output.to_str().unwrap().into(),
+            ])
+            .unwrap();
+            assert!(execute_diff(&args).unwrap_err().contains("same file"));
+            assert_eq!(std::fs::read(&capture).unwrap(), bytes);
+        }
+    }
 
     #[test]
     fn frames_preserves_capture_aliases_and_existing_output_on_failure() {
