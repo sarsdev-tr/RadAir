@@ -152,7 +152,9 @@ fn read_source_packets(
     crate::visit_capture_reader(BufReader::new(file), |ts_us, raw| {
         let data = raw.to_vec();
         let seq_in_adapter = out.len() as u64;
-        let parsed = parse_80211_frame(&data, ts_us, None).ok();
+        let parsed = parse_80211_frame(&data, ts_us, None)
+            .ok()
+            .filter(|f| !f.bad_fcs);
         if let Some(ref frame) = parsed {
             loss.observe_frame(frame, None);
         }
@@ -288,7 +290,7 @@ pub fn merge_pcapng_files(
         for pkt in &mut all_pkts {
             let off = offsets[pkt.adapter_idx];
             let shifted = i128::from(pkt.host_ts_us) + i128::from(off) + global_shift;
-            pkt.aligned_ts_us = shifted.clamp(0, i128::from(u64::MAX / 2)) as u64;
+            pkt.aligned_ts_us = shifted.clamp(0, i128::from(u64::MAX / 1_000)) as u64;
         }
     }
 
