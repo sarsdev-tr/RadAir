@@ -380,7 +380,7 @@ impl RadAirState {
             return;
         }
 
-        self.shutdown_worker_async();
+        self.shutdown_worker_for_capture();
         self.reset_capture_buffers();
         self.arm_ring_writer_if_enabled();
         self.rebuild_snapshot();
@@ -439,7 +439,7 @@ impl RadAirState {
 
         self.config.record_remote_sensor(&spec_str);
         self.config.save_default_best_effort();
-        self.shutdown_worker_async();
+        self.shutdown_worker_for_capture();
         self.reset_capture_buffers();
         self.arm_ring_writer_if_enabled();
         self.show_remote_modal = false;
@@ -490,6 +490,13 @@ impl RadAirState {
         }
     }
 
+    fn shutdown_worker_for_capture(&mut self) {
+        self.shutdown_worker_async();
+        if let Some(reaper) = self.pending_live_reaper.take() {
+            let _ = reaper.join();
+        }
+    }
+
     /// Stops any active capture/file worker and joins its thread cleanly (e.g. on exit or live start).
     pub fn shutdown_worker(&mut self) {
         self.stop_live_capture();
@@ -524,12 +531,7 @@ impl RadAirState {
                 let _ = prev.join();
             }
             drop(detached_rx);
-            self.pending_live_reaper = std::thread::Builder::new()
-                .name("radair-worker-reaper".into())
-                .spawn(move || {
-                    let _ = handle.join();
-                })
-                .ok();
+            self.pending_live_reaper = Some(handle);
         }
         self.flush_capture_writers();
         self.is_live_capturing = false;
