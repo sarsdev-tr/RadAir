@@ -503,17 +503,43 @@ pub fn execute_sensor(args: &SensorCliArgs) -> Result<String, String> {
     if let Some(ref src) = args.replay_trace {
         let mut analyzer = CaptureAnalyzer::new(FcsFilterMode::AcceptValidOnly);
         analyzer.policy = ObservationPolicy::from_profile(args.policy);
+        let interval_us = args.interval_s.saturating_mul(1_000_000).max(1);
+        let mut windows = BTreeMap::<u64, wifi_core::VendorIeMutationTracker>::new();
+        let mut ingest = |ts_us: u64, data: &[u8]| {
+            let origin = analyzer.store.first_ts_us.unwrap_or(ts_us);
+            let idx = ts_us.saturating_sub(origin) / interval_us;
+            if idx < limit {
+                let tracker = windows.entry(idx).or_default();
+                std::mem::swap(tracker, &mut analyzer.vendor_tracker);
+                analyzer.ingest_radiotap_packet(data, ts_us);
+                std::mem::swap(tracker, &mut analyzer.vendor_tracker);
+            } else {
+                analyzer.ingest_radiotap_packet(data, ts_us);
+            }
+            // Match the retention horizon of the snapshot used for the other metrics.
+            if let Some((&oldest, _)) = analyzer.store.buckets().first_key_value() {
+                let first_window =
+                    oldest.saturating_mul(analyzer.store.bucket_duration_us) / interval_us;
+                while windows
+                    .first_key_value()
+                    .is_some_and(|(&i, _)| i < first_window)
+                {
+                    windows.pop_first();
+                }
+            }
+        };
         if src == "--sample" {
-            let bytes = generate_sample_pcapng_bytes();
-            let _ = analyzer
-                .ingest_capture_bytes(&bytes)
-                .map_err(|e| format!("Failed loading sample capture: {e}"))?;
+            wifi_core::visit_capture_reader(
+                std::io::Cursor::new(generate_sample_pcapng_bytes()),
+                ingest,
+            )
+            .map_err(|e| format!("Failed loading sample capture: {e}"))?;
         } else {
             let path = Path::new(src);
             offline::read_file_packets(
                 path,
                 |ts_us, data| {
-                    let _ = analyzer.ingest_radiotap_packet(&data, ts_us);
+                    ingest(ts_us, &data);
                     true
                 },
                 |_| {},
@@ -524,8 +550,8 @@ pub fn execute_sensor(args: &SensorCliArgs) -> Result<String, String> {
             }
         }
         let mut last_pruned_day: Option<(i64, u32, u32)> = None;
-        let interval_us = args.interval_s.saturating_mul(1_000_000).max(1);
         for idx in 0..limit {
+            analyzer.vendor_tracker = windows.remove(&idx).unwrap_or_default();
             let win_s = base_ts.saturating_add(idx.saturating_mul(args.interval_s));
             let start_us = idx.saturating_mul(interval_us);
             let end_us = (idx + 1).saturating_mul(interval_us).saturating_sub(1);
@@ -1204,6 +1230,53 @@ pub(crate) fn write_stdout_graceful(bin_name: &str, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_reports_vendor_changes_only_in_their_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let trace = dir.path().join("mutating.pcapng");
+        write_vendor_ie_fp_pair(&dir.path().join("static.pcapng"), &trace).unwrap();
+        let packets =
+            wifi_core::extract_raw_packets_from_bytes(&std::fs::read(&trace).unwrap()).unwrap();
+        let input = dir.path().join("windows.pcapng");
+        offline::export_packet_slices_to_pcapng(
+            &input,
+            [
+                (0, packets[0].1.as_slice()),
+                (1_000_000, packets[0].1.as_slice()),
+                (1_200_000, packets[1].1.as_slice()),
+            ],
+        )
+        .unwrap();
+        let args = parse_sensor_args(&[
+            "--replay".into(),
+            input.to_str().unwrap().into(),
+            "--interval".into(),
+            "1".into(),
+            "--max-intervals".into(),
+            "2".into(),
+            "--deterministic".into(),
+            "--out".into(),
+            dir.path().to_str().unwrap().into(),
+        ])
+        .unwrap();
+        execute_sensor(&args).unwrap();
+        let log =
+            std::fs::read_to_string(dir.path().join("radair_sensor_1970-01-01.jsonl")).unwrap();
+        let counts: Vec<_> = log
+            .lines()
+            .map(|line| {
+                json_num(
+                    parse_json(line).unwrap().as_obj().unwrap(),
+                    "vendor_ie_anomaly_count",
+                )
+                .unwrap() as u64
+            })
+            .collect();
+        assert_eq!(counts.len(), 2);
+        assert_eq!(counts[0], 0);
+        assert!(counts[1] > 0);
+    }
 
     #[test]
     fn sensor_replay_and_trend_aggregation_produce_deterministic_reports() {
