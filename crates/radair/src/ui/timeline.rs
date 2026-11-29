@@ -13,7 +13,6 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     if bucket_count == 0 {
         return;
     }
-    state.cached_alert_buckets();
 
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
@@ -66,7 +65,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                             .color(ThemeTokens::TEXT_MUTED)
                     };
                 ui.add(egui::Label::new(range_text).truncate());
-                let alert_buckets = &state.cached_alert_buckets.as_ref().unwrap().buckets;
+                let alert_buckets = state.cached_alert_buckets();
                 if !alert_buckets.is_empty() {
                     let has_crit = alert_buckets
                         .values()

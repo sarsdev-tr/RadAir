@@ -423,3 +423,45 @@ fn esc_preserves_selected_entity_when_text_input_has_focus() {
     run_single_frame_with_mods(&ctx, &mut state, ev, md);
     assert_eq!(state.selected, SelectedEntity::None);
 }
+
+#[test]
+fn clicking_timeline_reset_clears_the_range() {
+    let ctx = egui::Context::default();
+    let mut state = RadAirState::new_headless(wifi_core::RfPolicyProfile::Default);
+    state.load_sample_capture();
+    state.time_range_start_us = Some(0);
+    state.time_range_end_us = Some(999_999);
+    let mut frame = |events| {
+        ctx.run(
+            make_raw_input_with_size(events, Modifiers::NONE, egui::vec2(800.0, 100.0)),
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| ui::timeline::show(ui, &mut state));
+            },
+        )
+    };
+    let pos = frame(vec![])
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Reset" => {
+                Some(t.pos + t.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+        .expect("reset button visible");
+    for pressed in [true, false] {
+        frame(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+    assert_eq!(
+        (state.time_range_start_us, state.time_range_end_us),
+        (None, None)
+    );
+}
