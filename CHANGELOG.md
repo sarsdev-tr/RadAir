@@ -4,6 +4,35 @@ All notable changes to RadAir are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Semantic Versioning](https://semver.org/spec/v2.0.0.html), and the RadAir release notes guide (`docs/RELEASE_NOTES_STYLE.md`).
 
+## [Unreleased]
+
+### Highlights
+
+- Stopping an SSH capture gives the remote adapter time to return to normal operation. Starting another live capture waits for the previous adapter to finish closing.
+- Excluding networks with warnings or intrusion alerts now removes their packets from filtered exports. Packet selections stay with the same frame when the live buffer fills.
+- The sensor counts quiet time between packets on a fixed channel. Trend reports skip unrelated records in the log directory.
+- Large captures draw fewer timeline bars and RSSI line segments. Opening another view no longer scans every buffered packet.
+
+### Changed
+
+- Summary commands reject frame-only filters. Use `radair frames --filter` for frame type, subtype, station, and decrypted-payload queries.
+- `radair validate` reports an error for anonymized scenarios that need a MAC address filter to match the original captures.
+
+### Fixed
+
+- `wifi-capture` checks the worker's sudo rule, selects the extension channel for 40 MHz captures, records Linux width fallback, and drains buffered libpcap packets before polling again.
+- Multi-adapter capture rejects repeated interfaces. Multi-sensor capture reports individual errors while the remaining streams continue.
+- `wifi-core` retains counts for unknown channels, excludes invalid dwell intervals from coverage calculations, and caps simulated retries against the remaining packet count.
+- WPA session analysis accepts key renewal on established connections and skips repeated group-key attempts. The Wi-Fi 6 airtime estimate no longer treats padding as a packet extension duration.
+- The loss tracker admits new transmitters after reaching its capacity. Capture merging excludes corrupt frames from clock alignment and bounds output timestamps.
+- The desktop limits the height of packet details and station clusters, clears deferred treemap selections, and keeps packet highlights within their original trace.
+- Enterprise networks with virtual access points from a known radio prefix avoid false rogue-AP alerts. OUI imports accept full-length addresses with /24, /28, or /36 masks.
+- CSV exports include capture hardware and interface metadata when available. Field survey logs keep the primary channel busy time, and benchmark processes can write output beyond the pipe buffer size.
+
+### Security
+
+- The release workflow pins GitHub Actions to commit hashes.
+
 ## [0.4.2] - 2026-11-29
 
 ### Highlights
@@ -252,6 +281,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Se
 - Verified `127 / 127` workspace and golden tests, `383`-package `LICENSE AUDIT PASSED`, Linux `MT7612U` live monitor (`2.4 GHz` / `5 GHz` +DFS), `Kismet 2026.10.R1` process-tree benchmark, `86,591`-frame anonymized residential field traces with `tshark 4.2.2` calibration, macOS Apple M2 `11/11 PASS`, and Windows 11 `9/9 PASS` + passive fallback (`4,420` frames).
 - Physical `6 GHz` / `802.11ax` live capture (`MT7921AU`), multi-NIC concurrent arrays (`capture-multi`), physical OpenWrt `iw survey` correlation, and Raspberry Pi field deployment remain pending physical hardware availability.
 
+[Unreleased]: https://github.com/sarsdev-tr/RadAir/compare/v0.4.2...main
 [0.4.2]: https://github.com/sarsdev-tr/RadAir/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/sarsdev-tr/RadAir/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/sarsdev-tr/RadAir/compare/v0.3.0...v0.4.0
