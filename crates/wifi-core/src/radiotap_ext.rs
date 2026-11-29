@@ -642,3 +642,35 @@ fn parse_radiotap_tlvs(rt_slice: &[u8], cursor: usize, info: &mut RadiotapInfo) 
         he.bw_mhz = he.bw_mhz.max(bw);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn he_pre_fec_pad_does_not_fabricate_packet_extension_duration() {
+        // Radiotap v0 header (8B) with bit 23 (HE, align 2, 12B) -> total 20B
+        let mut rt = Vec::with_capacity(20);
+        rt.extend_from_slice(&[0u8, 0u8]); // version, pad
+        rt.extend_from_slice(&20u16.to_le_bytes()); // it_len
+        rt.extend_from_slice(&(1u32 << 23).to_le_bytes()); // present: HE (bit 23)
+        // data1: SU (0), MCS known (0x0020), BW known (0x4000)
+        rt.extend_from_slice(&(0x4020u16).to_le_bytes());
+        // data2: num_ltf known (0x0004), PRE_FEC_PAD known (0x0008), PE_DISAMBIG known (0x0020)
+        rt.extend_from_slice(&(0x002Cu16).to_le_bytes());
+        // data3: MCS=7 (bits 8..11)
+        rt.extend_from_slice(&(7u16 << 8).to_le_bytes());
+        // data4
+        rt.extend_from_slice(&0u16.to_le_bytes());
+        // data5: BW=20MHz (0), PRE_FEC_PAD=3 (bits 12..13), PE_DISAMBIG=1 (bit 15)
+        rt.extend_from_slice(&((3u16 << 12) | 0x8000).to_le_bytes());
+        // data6: NSS=2
+        rt.extend_from_slice(&2u16.to_le_bytes());
+
+        let parsed = parse_radiotap(&rt).expect("valid HE radiotap");
+        let he = parsed.he.expect("HE info decoded");
+        assert_eq!(he.mcs_index, 7);
+        assert_eq!(he.nss, 2);
+        assert_eq!(he.pe_us, 0);
+    }
+}

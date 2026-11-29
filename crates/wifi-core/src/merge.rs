@@ -563,4 +563,89 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn merge_ignores_bad_fcs_beacons_for_alignment_and_clamps_extreme_timestamps() {
+        let dir =
+            std::env::temp_dir().join(format!("radair_merge_fcs_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let p0 = dir.join("wlan0.pcapng");
+        let p1 = dir.join("wlan1.pcapng");
+        let out = dir.join("merged.pcapng");
+
+        let bssid = [0x02, 0xAA, 0xBB, 0x00, 0x00, 0x09];
+        let good = make_test_beacon_raw(bssid, 1, 100_000, 2412);
+        let mut corrupt_mpdu = Vec::new();
+        corrupt_mpdu.extend_from_slice(&0x0080u16.to_le_bytes());
+        corrupt_mpdu.extend_from_slice(&0u16.to_le_bytes());
+        corrupt_mpdu.extend_from_slice(&[0xFF; 6]);
+        corrupt_mpdu.extend_from_slice(&bssid);
+        corrupt_mpdu.extend_from_slice(&bssid);
+        corrupt_mpdu.extend_from_slice(&(1u16 << 4).to_le_bytes());
+        corrupt_mpdu.extend_from_slice(&102_400u64.to_le_bytes()); // matching TSF, but bad FCS
+        corrupt_mpdu.extend_from_slice(&100u16.to_le_bytes());
+        corrupt_mpdu.extend_from_slice(&0x0411u16.to_le_bytes());
+        corrupt_mpdu.extend_from_slice(&[0x00, 4, b'M', b'E', b'R', b'G']);
+        let corrupt_beacon = build_radiotap_frame(
+            SynthRadio {
+                tsft_us: 900_000,
+                freq_mhz: 2412,
+                rssi_dbm: -50,
+                bad_fcs: true,
+                ampdu_ref: None,
+                phy: SynthPhy::Legacy { rate_500kbps: 12 },
+            },
+            &corrupt_mpdu,
+        );
+
+        write_pcapng_pkts(&p0, &[(100_000, good)]);
+        // Write adapter 1 with microsecond IDB so an extreme u64::MAX / 2 input timestamp fits on disk.
+        {
+            let f = File::create(&p1).expect("create");
+            let mut w = PcapNgWriter::new(f).expect("writer");
+            let idb = InterfaceDescriptionBlock {
+                linktype: DataLink::IEEE802_11_RADIOTAP,
+                snaplen: 65535,
+                options: vec![InterfaceDescriptionOption::IfTsResol(6)],
+            };
+            w.write_block(&idb.into_block()).expect("idb");
+            let epb = EnhancedPacketBlock {
+                interface_id: 0,
+                timestamp: Duration::from_micros(u64::MAX / 2),
+                original_len: corrupt_beacon.len() as u32,
+                data: Cow::Borrowed(&corrupt_beacon),
+                options: vec![],
+            };
+            w.write_block(&epb.into_block()).expect("epb");
+        }
+
+        let report = merge_pcapng_files(
+            &[
+                MergeSourceSpec {
+                    path: p0,
+                    adapter_name: "wlan0".into(),
+                },
+                MergeSourceSpec {
+                    path: p1,
+                    adapter_name: "wlan1".into(),
+                },
+            ],
+            &out,
+            DEFAULT_MERGE_DEDUP_WINDOW_US,
+        )
+        .expect("merge with bad FCS and extreme timestamp succeeds");
+        assert_eq!(report.adapters[1].tsf_offset_us, 0);
+        assert_eq!(report.deduped_frames, 0);
+
+        let mut reader = PcapNgReader::new(File::open(&out).expect("open merged")).expect("ng");
+        let mut max_ts_us = 0u64;
+        while let Some(b) = reader.next_block() {
+            if let Block::EnhancedPacket(epb) = b.expect("block") {
+                max_ts_us = max_ts_us.max(epb.timestamp.as_micros() as u64);
+            }
+        }
+        assert!(max_ts_us <= u64::MAX / 1_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
