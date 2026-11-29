@@ -1,4 +1,4 @@
-# radair_provenance: version=0.4.3 git_commit=untracked policy=frames-stream deterministic=true anonymized_macs=false keep_oui=false
+# radair_provenance: version=0.4.4 git_commit=untracked policy=frames-stream deterministic=true anonymized_macs=false keep_oui=false
 # radair_input: source=--sample bytes=4476228 sha256=ad131ab3c87abeda48c3b6d54896a18d91259e9d303c4c54a595c32b4594352c
 # radair_params: filter=None args=frames --sample
 frame_no,parse_ok,ts_us,rel_ts_us,band,channel,freq_mhz,phy,rate_kbps,mcs,nss,bw_mhz,gi_ns,on_air_bytes,airtime_us,preamble_us,payload_us,ampdu_ref,ampdu_subframe,rate_estimated,retry,bad_fcs,kind,subtype,seq,qos_tid,transmitter,receiver,bssid,rssi_dbm
