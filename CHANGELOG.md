@@ -4,6 +4,25 @@ All notable changes to RadAir are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Semantic Versioning](https://semver.org/spec/v2.0.0.html), and the RadAir release notes guide (`docs/RELEASE_NOTES_STYLE.md`).
 
+## [0.4.4] - 2026-11-29
+
+### Highlights
+
+- A frames export leaves your capture intact if you select it as the output. A failed export also keeps the previous output file.
+- Clicking Reset on the timeline returns to the full trace without closing the desktop app.
+- When you validate an anonymized What-If scenario, RadAir checks that the network and station addresses match the before capture. A mismatched key now produces an error.
+- On Windows and macOS, dwell logs mark the channel width as unknown when the driver only sets the channel.
+
+### Changed
+
+- The dwell CSV column `width_mhz` uses `0` for an unknown width. Readers can still use the channel and dwell duration.
+
+### Fixed
+
+- `frames --out` checks file identity, including hard links, and replaces the destination after the CSV or JSONL export finishes.
+- The timeline rebuilds its alert cache after Reset changes the time range. A desktop smoke test clicks the button on the sample trace.
+- `validate` checks the scenario's anonymization settings and matches its addresses against the before capture before calculating per-network or per-station savings.
+
 ## [0.4.3] - 2026-11-29
 
 ### Highlights
@@ -295,6 +314,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Se
 - Verified `127 / 127` workspace and golden tests, `383`-package `LICENSE AUDIT PASSED`, Linux `MT7612U` live monitor (`2.4 GHz` / `5 GHz` +DFS), `Kismet 2026.10.R1` process-tree benchmark, `86,591`-frame anonymized residential field traces with `tshark 4.2.2` calibration, macOS Apple M2 `11/11 PASS`, and Windows 11 `9/9 PASS` + passive fallback (`4,420` frames).
 - Physical `6 GHz` / `802.11ax` live capture (`MT7921AU`), multi-NIC concurrent arrays (`capture-multi`), physical OpenWrt `iw survey` correlation, and Raspberry Pi field deployment remain pending physical hardware availability.
 
+[0.4.4]: https://github.com/sarsdev-tr/RadAir/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/sarsdev-tr/RadAir/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/sarsdev-tr/RadAir/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/sarsdev-tr/RadAir/compare/v0.4.0...v0.4.1
