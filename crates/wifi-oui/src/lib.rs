@@ -153,6 +153,14 @@ mod tests {
             parse_oui_prefix_hex("8C:1F:64:2A:BF/36"),
             Some(OuiPrefix::Mas([0x8C, 0x1F, 0x64, 0x2A, 0xB0]))
         );
+        assert_eq!(
+            parse_oui_prefix_hex("70:B3:D5:10:00:00/28"),
+            parse_oui_prefix_hex("70:B3:D5:1")
+        );
+        assert_eq!(
+            parse_oui_prefix_hex("8C:1F:64:2A:B0:00/36"),
+            parse_oui_prefix_hex("8C:1F:64:2A:B")
+        );
         assert_eq!(parse_oui_prefix_hex("70:B3:D5:12"), None);
         assert_eq!(parse_oui_prefix_hex("70:B3:D5:1/36"), None);
 

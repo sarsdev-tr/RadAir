@@ -122,11 +122,11 @@ fn resolve_override_ids<K: Ord>(
 }
 
 fn merge_sorted_entries<const N: usize>(
-    existing: &[([u8; N], u16)],
+    existing: &Arc<[([u8; N], u16)]>,
     overrides: &[([u8; N], u16)],
 ) -> Arc<[([u8; N], u16)]> {
     if overrides.is_empty() {
-        return Arc::from(existing.to_vec());
+        return Arc::clone(existing);
     }
     let mut merged = Vec::with_capacity(existing.len() + overrides.len());
     let (mut i, mut j) = (0usize, 0usize);
@@ -392,7 +392,7 @@ pub fn parse_oui_prefix_hex(s: &str) -> Option<OuiPrefix> {
     };
 
     match (cleaned.len(), bits_opt) {
-        (6, None | Some("24")) => Some(OuiPrefix::Mal([
+        (6, None | Some("24")) | (12, Some("24")) => Some(OuiPrefix::Mal([
             parse_byte(0)?,
             parse_byte(2)?,
             parse_byte(4)?,
@@ -403,7 +403,7 @@ pub fn parse_oui_prefix_hex(s: &str) -> Option<OuiPrefix> {
             parse_byte(4)?,
             parse_hi_nibble(6)?,
         ])),
-        (8, Some("28")) => Some(OuiPrefix::Mam([
+        (8 | 12, Some("28")) => Some(OuiPrefix::Mam([
             parse_byte(0)?,
             parse_byte(2)?,
             parse_byte(4)?,
@@ -416,7 +416,7 @@ pub fn parse_oui_prefix_hex(s: &str) -> Option<OuiPrefix> {
             parse_byte(6)?,
             parse_hi_nibble(8)?,
         ])),
-        (10, Some("36")) => Some(OuiPrefix::Mas([
+        (10 | 12, Some("36")) => Some(OuiPrefix::Mas([
             parse_byte(0)?,
             parse_byte(2)?,
             parse_byte(4)?,
