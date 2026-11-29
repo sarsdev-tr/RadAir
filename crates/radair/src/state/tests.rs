@@ -25,6 +25,7 @@ fn loads_sample_switches_views_filters_and_steps_selection() {
         wifi_core::synth_pcap::SAMPLE_PACKET_COUNT
     );
     assert!(!state.snapshot.tree.all_bssids().is_empty());
+    state.ensure_packet_indices();
     assert!(!state.cached_packet_indices.is_empty());
 
     state.step_selection(1);
@@ -189,6 +190,7 @@ fn builds_html_and_markdown_audit_reports_and_tracks_invalid_filter_tokens() {
         state.filter_invalid_tokens,
         vec!["band:99", "unknown:token"]
     );
+    state.ensure_packet_indices();
     assert!(state.cached_packet_indices.iter().all(|&idx| {
         state
             .raw_packet_meta
