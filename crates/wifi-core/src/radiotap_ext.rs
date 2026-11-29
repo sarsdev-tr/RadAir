@@ -135,7 +135,6 @@ pub fn parse_radiotap(raw: &[u8]) -> Result<RadiotapInfo, CoreError> {
     }
 
     let rt_slice = &raw[..header_len];
-    let mut present_words = Vec::with_capacity(2);
     let mut cursor = 4usize;
     loop {
         if cursor + 4 > rt_slice.len() {
@@ -150,11 +149,10 @@ pub fn parse_radiotap(raw: &[u8]) -> Result<RadiotapInfo, CoreError> {
             rt_slice[cursor + 3],
         ]);
         cursor += 4;
-        present_words.push(word);
         if (word & 0x8000_0000) == 0 {
             break;
         }
-        if present_words.len() >= 64 {
+        if (cursor - 4) / 4 >= 64 {
             return Err(CoreError::TruncatedFrame(
                 "radiotap present bitmap exceeds limit",
             ));
@@ -171,7 +169,8 @@ pub fn parse_radiotap(raw: &[u8]) -> Result<RadiotapInfo, CoreError> {
     let mut bit_base: u32 = 0;
     let mut has_tlv = false;
 
-    for &word in &present_words {
+    for bytes in rt_slice[4..cursor].chunks_exact(4) {
+        let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         if in_radiotap_ns {
             if bit_base == 0 {
                 // Standard IEEE Radiotap fields live in bit indices 0..=27 of word 0.
