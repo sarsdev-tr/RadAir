@@ -812,8 +812,9 @@ impl Wpa2Decryptor {
                 let summary = format_summary(&pt);
                 return Some((pt, summary, cipher));
             }
-            for ((b, _kid), gtk) in &self.active_gtks {
+            for ((b, kid), gtk) in &self.active_gtks {
                 if *b == bss
+                    && Some(*kid) != mpdu_key_id
                     && let Some((pt, cipher)) = gtk.try_decrypt_mpdu_with_cipher(mpdu)
                 {
                     let summary = format_summary(&pt);
@@ -841,11 +842,9 @@ impl Wpa2Decryptor {
                 }
             }
         }
-        if is_group_frame && frame.kind == crate::model::FrameKind::Data {
-            for ((bss, _kid), gtk) in &self.active_gtks {
-                if frame.bssid.is_none_or(|fb| fb == *bss)
-                    && let Some((pt, cipher)) = gtk.try_decrypt_mpdu_with_cipher(mpdu)
-                {
+        if is_group_frame && frame.kind == crate::model::FrameKind::Data && frame.bssid.is_none() {
+            for gtk in self.active_gtks.values() {
+                if let Some((pt, cipher)) = gtk.try_decrypt_mpdu_with_cipher(mpdu) {
                     let summary = format_summary(&pt);
                     return Some((pt, summary, cipher));
                 }
