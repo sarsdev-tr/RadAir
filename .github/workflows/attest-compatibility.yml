@@ -45,20 +45,22 @@ jobs:
           done
           test "$(find subjects -type f | wc -l)" -eq 4
           (cd subjects && sha256sum *.deb *.tar.gz | LC_ALL=C sort -k2 | cmp - SHA256SUMS-linux-glibc2.35.txt)
-          jq -n --slurpfile run run.json --arg digest "$digest" --arg id "$id" '
-            $run[0] as $r | {
-              buildDefinition: {
-                buildType: "https://actions.github.io/buildtypes/workflow/v1",
-                externalParameters: {workflow: {repository: $r.repository.html_url, path: $r.path, ref: "refs/heads/main"}},
-                internalParameters: {},
-                resolvedDependencies: [{uri: ("git+" + $r.repository.html_url + "@refs/heads/main"), digest: {gitCommit: $r.head_sha}}]
-              },
-              runDetails: {
-                builder: {id: "https://github.com/actions/runner/github-hosted"},
-                metadata: {invocationId: ($r.html_url + "/attempts/" + ($r.run_attempt|tostring))},
-                byproducts: [{uri: ($r.repository.html_url + "/actions/runs/" + ($r.id|tostring) + "/artifacts/" + $id), digest: {sha256: $digest}}]
-              }
-            }' > provenance.json
+      - name: Identify the verification workflow
+        id: verification
+        uses: actions/attest-build-provenance/predicate@1176ef556905f349f669722abf30bce1a6e16e01 # v1.1.5
+
+      - name: Attach the verified build inputs
+        env:
+          PREDICATE: ${{ steps.verification.outputs.predicate }}
+        run: |
+          jq --slurpfile run run.json --slurpfile artifact artifact.json '
+            $run[0] as $r | $artifact[0] as $a |
+            .buildDefinition.resolvedDependencies += [
+              {uri: ("git+" + $r.repository.html_url + "@refs/heads/main"), digest: {gitCommit: $r.head_sha}},
+              {uri: ($r.html_url + "/artifacts/" + ($a.id|tostring)), digest: {sha256: ($a.digest|ltrimstr("sha256:"))}}
+            ] |
+            .buildDefinition.externalParameters.originalBuild = ($r.html_url + "/attempts/" + ($r.run_attempt|tostring))
+          ' <<< "$PREDICATE" > provenance.json
 
       - name: Sign the verified original build record
         uses: actions/attest@ce27ba3b4a9a139d9a20a4a07d69fabb52f1e5bc # v2.4.0
