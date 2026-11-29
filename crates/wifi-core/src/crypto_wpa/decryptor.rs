@@ -628,7 +628,7 @@ impl Wpa2Decryptor {
         } else if key_pairwise
             && !key_ack
             && key_mic
-            && !key_secure
+            && (!key_secure || self.active_tks.contains_key(&(ap_mac, sta_mac)))
             && nonce != [0u8; 32]
             && !self.psks.is_empty()
             && let Some((anonce, m1_key_len)) =
