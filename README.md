@@ -164,6 +164,12 @@ radair-sensor sensor --iface wlan1 --hop 5g --interval 60 --out /var/lib/radair-
 radair-sensor trend /var/lib/radair-sensor --period daily --format md
 ```
 
+Merge accepts up to 256 input captures and 2,000,000 input frames per run. It protects the source captures and their `.dwell.csv` files, including hard links and symbolic links to them. Above 64 MiB of input, it uses temporary disk space for packet bytes while keeping the sort index in memory. Split larger frame counts into time ranges before merging.
+
+The merge report includes the number of unique shared beacon timestamps for each source. The first capture serves as the reference. Other captures with zero matches keep their original timestamps and receive no clock correction.
+
+Filtered PCAPNG exports preserve the original packet length for truncated frames. Exports preserve existing target file permissions and report an error if the chosen destination is a symbolic link with a missing target.
+
 ## Confidence thresholds and validation docs
 
 Confidence badges (`High`, `Medium`, `Low`) use fixed thresholds in `crates/wifi-core/src/quality.rs`. A channel or trace gets `High` when it has at least 50 frames, 80.0% dwell coverage, at most 5.0% sequence-gap loss, and at most 5.0% rate-estimated frames. `Medium` requires at least 10 frames, 35.0% coverage, at most 20.0% sequence-gap loss, and at most 20.0% rate-estimated frames. Anything below that is marked `Low`.
