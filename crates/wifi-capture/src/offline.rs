@@ -1040,7 +1040,7 @@ pub fn read_dwell_csv(
         let Ok(channel) = cols[3].trim().parse::<u8>() else {
             continue;
         };
-        let width_mhz = cols[4].trim().parse::<u16>().unwrap_or(20);
+        let width_mhz = cols[4].trim().parse::<u16>().unwrap_or(0);
         let ok = cols[5].trim() == "true" || cols[5].trim() == "1";
         out.push(wifi_core::ChannelDwellSegment {
             start_ts_us,
@@ -1520,8 +1520,8 @@ mod tests {
                 end_ts_us: 501_000,
                 band: wifi_core::Band::Band24Ghz,
                 channel: 6,
-                width_mhz: 20,
-                ok: false,
+                width_mhz: 0,
+                ok: true,
             },
         ];
         write_dwell_csv(&dwell_path, &segs).expect("write dwell csv");

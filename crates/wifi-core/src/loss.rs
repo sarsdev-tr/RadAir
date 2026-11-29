@@ -50,6 +50,7 @@ pub struct ChannelDwellSegment {
     pub end_ts_us: u64,
     pub band: Band,
     pub channel: u8,
+    /// Channel width in MHz, or zero when the capture backend cannot confirm it.
     pub width_mhz: u16,
     pub ok: bool,
 }

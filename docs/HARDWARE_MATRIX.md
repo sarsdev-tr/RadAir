@@ -50,3 +50,5 @@ Aggregate daily or weekly long-term trends from accumulated JSONL logs:
 radair-sensor trend /var/lib/radair-sensor --period daily --format md
 radair-sensor trend /var/lib/radair-sensor --period weekly --format csv --out weekly_rf.csv
 ```
+
+Dwell CSV files use `width_mhz=0` when the backend cannot confirm the channel width. Windows and macOS can record a successful channel switch without confirming the width.
