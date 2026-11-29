@@ -63,21 +63,9 @@ def run_tshark(trace_path):
         "-e",
         "frame.number",
         "-e",
-        "wlan_radio.phy",
-        "-e",
-        "wlan_radio.data_rate",
-        "-e",
         "wlan_radio.duration",
         "-e",
         "wlan_radio.preamble",
-        "-e",
-        "frame.len",
-        "-e",
-        "wlan_radio.11n.mcs_index",
-        "-e",
-        "wlan_radio.11ac.mcs",
-        "-e",
-        "radiotap.ampdu.reference",
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
@@ -91,12 +79,8 @@ def run_tshark(trace_path):
         if fno is None:
             continue
         rows[int(fno)] = {
-            "phy": (row.get("wlan_radio.phy") or "").strip(),
-            "rate": parse_opt_float(row.get("wlan_radio.data_rate")),
             "duration_us": parse_opt_float(row.get("wlan_radio.duration")),
             "preamble_us": parse_opt_float(row.get("wlan_radio.preamble")),
-            "frame_len": parse_opt_float(row.get("frame.len")),
-            "ampdu_ref": (row.get("radiotap.ampdu.reference") or "").strip(),
         }
     return rows
 
@@ -175,7 +159,6 @@ def main():
     by_phy = {}
     ampdu_ra_sum = {}
     ampdu_ts_sum = {}
-    ampdu_phy = {}
 
     for fno, ra in sorted(ra_rows.items()):
         ts = ts_rows.get(fno)
@@ -214,7 +197,6 @@ def main():
             ref = ra["ampdu_ref"]
             ampdu_ra_sum[ref] = ampdu_ra_sum.get(ref, 0.0) + r_dur
             ampdu_ts_sum[ref] = ampdu_ts_sum.get(ref, 0.0) + t_dur
-            ampdu_phy[ref] = phy
 
     print(f"# RadAir vs Wireshark (tshark) Airtime Comparison: `{args.trace}`\n")
     print(
