@@ -1355,7 +1355,7 @@ pub fn execute_validate(args: &ValidateCliArgs) -> Result<String, String> {
         &after_state.snapshot,
         prov,
         pseudo.as_ref(),
-    );
+    )?;
     let out_str = match args.format {
         HeadlessFormat::Json => report.to_json(),
         HeadlessFormat::Csv => report.to_csv_with_comments(!args.no_header_comments),
@@ -1922,6 +1922,20 @@ mod tests {
         let err = execute_validate(&validate_args)
             .expect_err("validate must reject anonymized scenario with MAC filter");
         assert!(err.contains("anonymized MAC"));
+        execute_whatif(&WhatIfCliArgs {
+            filter: None,
+            ..whatif_args
+        })
+        .unwrap();
+        let mut args = validate_args;
+        execute_validate(&args).expect("matching key pairs the sample captures");
+        args.keep_oui = true;
+        assert!(execute_validate(&args).is_err());
+        args.keep_oui = false;
+        for key in [None, Some("another-key".into())] {
+            args.anonymize_key = key;
+            assert!(execute_validate(&args).is_err());
+        }
         let _ = std::fs::remove_file(&scen_path);
     }
 }
