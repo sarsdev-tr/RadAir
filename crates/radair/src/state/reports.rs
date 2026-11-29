@@ -7,9 +7,8 @@ use std::fmt::Write as _;
 use wifi_capture::{ActionableCaptureError, offline};
 use wifi_core::{
     MacPseudonymizer, ProvenanceMetadata, VendorIeTimelineRecord, WhatIfScenarioReport,
-    anonymize_macs_in_text, build_prescription_report, compute_unexplained_occupancy,
-    confidence_for_channel, confidence_for_trace, escape_csv_cell, escape_json_string,
-    format_mac_opt,
+    anonymize_macs_in_text, build_prescription_report, confidence_for_channel,
+    confidence_for_trace, escape_csv_cell, escape_json_string, format_mac_opt,
     json_min::finite_f32,
     provenance::{md_code_span, sanitize_md_inline},
 };
@@ -41,8 +40,6 @@ struct AuditReportData<'a> {
     vendor_anomalies: Vec<(String, String, String)>,
     clusters: Vec<wifi_core::FingerprintCluster>,
     trace_conf: wifi_core::ConfidenceBadgeInfo,
-    unexplained: wifi_core::UnexplainedOccupancyReport,
-    prescriptions: wifi_core::PrescriptionReport,
     filter_label: String,
 }
 
@@ -337,21 +334,6 @@ impl RadAirState {
         let vendor_anomalies = self.vendor_ie_anomaly_rows_with_pseudo(pseudo.as_ref());
         let clusters = self.matching_fingerprint_clusters();
         let trace_conf = confidence_for_trace(&self.snapshot.quality);
-        let unexplained = compute_unexplained_occupancy(
-            &self.snapshot,
-            &self.analyzer.store,
-            self.time_range_start_us,
-            self.time_range_end_us,
-            &self.analyzer.effective_dwell_segments(),
-        );
-        let prescriptions = build_prescription_report(
-            &self.snapshot,
-            &self.analyzer.store,
-            self.time_range_start_us,
-            self.time_range_end_us,
-            prov.clone(),
-            pseudo.as_ref(),
-        );
         let filter_label = prov.filter_dsl.clone().unwrap_or_else(|| "None".into());
         AuditReportData {
             pseudo,
@@ -361,8 +343,6 @@ impl RadAirState {
             vendor_anomalies,
             clusters,
             trace_conf,
-            unexplained,
-            prescriptions,
             filter_label,
         }
     }
@@ -392,8 +372,8 @@ impl RadAirState {
             &data.vendor_anomalies,
             &data.clusters,
             data.trace_conf,
-            &data.unexplained,
-            &data.prescriptions,
+            &self.unexplained,
+            self.build_prescription_report(opts),
         );
 
         let mut channels_html = String::new();
@@ -607,8 +587,8 @@ impl RadAirState {
             &data.vendor_anomalies,
             &data.clusters,
             data.trace_conf,
-            &data.unexplained,
-            &data.prescriptions,
+            &self.unexplained,
+            self.build_prescription_report(opts),
         );
 
         let mut md = String::new();
@@ -827,8 +807,8 @@ impl RadAirState {
             &data.vendor_anomalies,
             &data.clusters,
             data.trace_conf,
-            &data.unexplained,
-            &data.prescriptions,
+            &self.unexplained,
+            self.build_prescription_report(opts),
         );
 
         let mut out = String::new();
@@ -965,7 +945,7 @@ impl RadAirState {
             &data.vendor_anomalies,
             &data.clusters,
             data.trace_conf,
-            &data.unexplained,
+            &self.unexplained,
         );
         let q = &self.snapshot.quality;
 
