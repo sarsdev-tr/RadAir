@@ -39,17 +39,8 @@ struct CellMeta {
 
 pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     let _ = state.ensure_what_if_cache();
-    let active_sim = state
-        .what_if_enabled
-        .then_some(state.what_if_cache.as_ref())
-        .flatten()
-        .filter(|_| state.what_if_config.is_active());
-    let active_tree: &NodeTree = active_sim
-        .map(|entry| &entry.result.simulated_tree)
-        .unwrap_or(&state.snapshot.tree);
-    let active_observations: &[Observation] = active_sim
-        .and_then(|entry| entry.observations.as_deref())
-        .unwrap_or(&state.snapshot.observations);
+    let active_tree = state.active_tree();
+    let active_observations = state.active_observations();
 
     // 1. Compact 5-card KPI Strip (Progressive Disclosure Level 0 metrics)
     explain_banner(ui, state.config.explain_mode, MetricHelpKey::ViewTreemap);
@@ -537,13 +528,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         ui.add_space(4.0);
         let mut clicked_chip: Option<SelectedEntity> = None;
         {
-            let active_obs: &[Observation] = state
-                .what_if_enabled
-                .then_some(state.what_if_cache.as_ref())
-                .flatten()
-                .filter(|_| state.what_if_config.is_active())
-                .and_then(|entry| entry.observations.as_deref())
-                .unwrap_or(&state.snapshot.observations);
+            let active_obs = state.active_observations();
 
             let mut crit_count = 0usize;
             let mut warn_count = 0usize;
@@ -790,13 +775,7 @@ fn first_physical_ap_bssid(
     channel: u8,
     key: PhysicalApKey,
 ) -> Option<MacAddr> {
-    let active_ap_tree = state
-        .what_if_enabled
-        .then_some(state.what_if_cache.as_ref())
-        .flatten()
-        .filter(|_| state.what_if_config.is_active())
-        .map(|entry| &entry.result.simulated_tree)
-        .unwrap_or(&state.snapshot.tree);
+    let active_ap_tree = state.active_tree();
     active_ap_tree
         .channels
         .iter()

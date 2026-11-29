@@ -749,6 +749,29 @@ impl RadAirState {
         }
     }
 
+    pub(crate) fn active_tree(&self) -> &wifi_core::NodeTree {
+        if self.what_if_enabled
+            && self.what_if_config.is_active()
+            && let Some(ref cache) = self.what_if_cache
+        {
+            &cache.result.simulated_tree
+        } else {
+            &self.snapshot.tree
+        }
+    }
+
+    pub(crate) fn active_observations(&self) -> &[wifi_core::Observation] {
+        if self.what_if_enabled
+            && self.what_if_config.is_active()
+            && let Some(ref cache) = self.what_if_cache
+            && let Some(ref obs) = cache.observations
+        {
+            obs.as_slice()
+        } else {
+            &self.snapshot.observations
+        }
+    }
+
     /// Computes or reuses the cached What-If simulation output for the current snapshot and config.
     pub fn ensure_what_if_cache(&mut self) -> Option<&WhatIfCacheEntry> {
         if !self.what_if_enabled {

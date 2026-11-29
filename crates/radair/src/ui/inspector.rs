@@ -12,29 +12,6 @@ use crate::ui::widgets::{
     industrial_button, status_dot_label, truncate_label,
 };
 
-fn active_tree(state: &RadAirState) -> &wifi_core::NodeTree {
-    if state.what_if_enabled
-        && state.what_if_config.is_active()
-        && let Some(ref cache) = state.what_if_cache
-    {
-        &cache.result.simulated_tree
-    } else {
-        &state.snapshot.tree
-    }
-}
-
-fn active_observations(state: &RadAirState) -> &[wifi_core::Observation] {
-    if state.what_if_enabled
-        && state.what_if_config.is_active()
-        && let Some(ref cache) = state.what_if_cache
-        && let Some(ref obs) = cache.observations
-    {
-        obs.as_slice()
-    } else {
-        &state.snapshot.observations
-    }
-}
-
 pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     let selected = state.selected.clone();
     if selected == SelectedEntity::None {
@@ -148,7 +125,8 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
 }
 
 fn show_channel_inspector(ui: &mut Ui, state: &mut RadAirState, band: wifi_core::Band, ch_num: u8) {
-    let Some(ch) = active_tree(state)
+    let Some(ch) = state
+        .active_tree()
         .channels
         .iter()
         .find(|c| c.band == band && c.channel == ch_num)
@@ -279,7 +257,7 @@ fn find_bssid_node(tree: &wifi_core::NodeTree, bssid: MacAddr) -> Option<&wifi_c
 }
 
 fn show_bssid_inspector(ui: &mut Ui, state: &mut RadAirState, bssid: MacAddr) {
-    let Some(node) = find_bssid_node(active_tree(state), bssid).cloned() else {
+    let Some(node) = find_bssid_node(state.active_tree(), bssid).cloned() else {
         ui.label("Selected BSSID has no frames in this time slice.");
         return;
     };
@@ -396,7 +374,8 @@ fn show_bssid_inspector(ui: &mut Ui, state: &mut RadAirState, bssid: MacAddr) {
             }
 
             // Multi-BSSID siblings sharing the same 10-nibble PhysicalApKey in the active view
-            let siblings: Vec<(MacAddr, String)> = active_tree(state)
+            let siblings: Vec<(MacAddr, String)> = state
+                .active_tree()
                 .channels
                 .iter()
                 .flat_map(|ch| ch.physical_aps.iter())
@@ -529,7 +508,7 @@ fn show_client_inspector(
     bssid: MacAddr,
     client_mac: MacAddr,
 ) {
-    let (ap_ssid, cl) = match find_bssid_node(active_tree(state), bssid) {
+    let (ap_ssid, cl) = match find_bssid_node(state.active_tree(), bssid) {
         Some(ap) => (
             Some(ap.meta.ssid.clone()),
             ap.clients.iter().find(|c| c.mac == client_mac).cloned(),
@@ -1186,7 +1165,8 @@ fn show_matching_observations(
     bssid: Option<MacAddr>,
     sta: Option<MacAddr>,
 ) {
-    let matches: Vec<_> = active_observations(state)
+    let matches: Vec<_> = state
+        .active_observations()
         .iter()
         .filter(|o| {
             ch.is_some_and(|(b, c)| o.band == b && o.channel == c)
