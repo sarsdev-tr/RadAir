@@ -1,0 +1,67 @@
+name: Verify and attest a published Linux compatibility build
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful release.yml build on main
+        required: true
+      tag:
+        description: Release containing the glibc2.35 packages
+        required: true
+permissions:
+  contents: read
+  actions: read
+  attestations: write
+  id-token: write
+
+jobs:
+  attest:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Match published bytes to the original build artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ && "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          api="repos/$GITHUB_REPOSITORY"
+          gh api "$api/actions/runs/$RUN_ID" > run.json
+          jq -e --arg repo "$GITHUB_REPOSITORY" '
+            .path == ".github/workflows/release.yml" and .event == "workflow_dispatch" and
+            .head_repository.full_name == $repo and .head_branch == "main" and .conclusion == "success"
+          ' run.json
+          gh api "$api/actions/runs/$RUN_ID/artifacts" --jq '.artifacts[] | select(.name == "radair-linux-x86_64")' > artifact.json
+          id=$(jq -er '.id' artifact.json)
+          digest=$(jq -er '.digest | select(startswith("sha256:")) | ltrimstr("sha256:")' artifact.json)
+          gh api "$api/actions/artifacts/$id/zip" > build.zip
+          echo "$digest  build.zip" | sha256sum -c -
+          mkdir subjects
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" --pattern '*-glibc2.35.*' -D subjects
+          for asset in "radair_${TAG#v}_amd64-glibc2.35.deb" radair-linux-x86_64-glibc2.35.tar.gz radair-sensor-linux-aarch64-glibc2.35.tar.gz; do
+            unzip -p build.zip "linux/${asset/-glibc2.35/}" | cmp - "subjects/$asset"
+          done
+          test "$(find subjects -type f | wc -l)" -eq 3
+          jq -n --slurpfile run run.json --arg digest "$digest" --arg id "$id" '
+            $run[0] as $r | {
+              buildDefinition: {
+                buildType: "https://actions.github.io/buildtypes/workflow/v1",
+                externalParameters: {workflow: {repository: $r.repository.html_url, path: $r.path, ref: "refs/heads/main"}},
+                internalParameters: {},
+                resolvedDependencies: [{uri: ("git+" + $r.repository.html_url + "@refs/heads/main"), digest: {gitCommit: $r.head_sha}}]
+              },
+              runDetails: {
+                builder: {id: "https://github.com/actions/runner/github-hosted"},
+                metadata: {invocationId: ($r.html_url + "/attempts/" + ($r.run_attempt|tostring))},
+                byproducts: [{uri: ($r.repository.html_url + "/actions/runs/" + ($r.id|tostring) + "/artifacts/" + $id), digest: {sha256: $digest}}]
+              }
+            }' > provenance.json
+
+      - name: Sign the verified original build record
+        uses: actions/attest@ce27ba3b4a9a139d9a20a4a07d69fabb52f1e5bc # v2.4.0
+        with:
+          subject-path: subjects/*
+          predicate-type: https://slsa.dev/provenance/v1
+          predicate-path: provenance.json

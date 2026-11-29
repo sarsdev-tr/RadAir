@@ -318,6 +318,25 @@ jobs:
           name: ${{ matrix.artifact_name }}
           path: dist/
 
+  attest-manual-linux:
+    needs: bundle
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: radair-linux-x86_64
+          path: packages
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            packages/linux/*.deb
+            packages/linux/*.tar.gz
+
   release:
     name: Publish GitHub Release
     needs: bundle
