@@ -274,7 +274,12 @@ fn parse_sensor_jsonl_ymd(file_name: &str) -> Option<(i64, u32, u32)> {
     Some((y, m, d))
 }
 
-pub(crate) fn prune_old_sensor_logs(out_dir: &Path, ref_unix_s: u64, max_days: u64) {
+pub(crate) fn prune_old_sensor_logs(
+    out_dir: &Path,
+    ref_unix_s: u64,
+    max_days: u64,
+    inputs: &[&Path],
+) {
     if max_days == 0 {
         return;
     }
@@ -290,6 +295,7 @@ pub(crate) fn prune_old_sensor_logs(out_dir: &Path, ref_unix_s: u64, max_days: u
         };
         if let Some((y, m, d)) = parse_sensor_jsonl_ymd(name)
             && days_since_unix_epoch(y, m, d) < cutoff_days
+            && wifi_core::output::check_output_inputs(&path, inputs).is_ok()
         {
             let _ = std::fs::remove_file(&path);
         }
@@ -359,6 +365,7 @@ fn append_sensor_summary_jsonl(
     interval_s: u64,
     analyzer: &CaptureAnalyzer,
     slice_range: Option<(u64, u64)>,
+    inputs: &[&Path],
 ) -> Result<PathBuf, String> {
     std::fs::create_dir_all(out_dir).map_err(|e| {
         format!(
@@ -368,6 +375,7 @@ fn append_sensor_summary_jsonl(
     })?;
     let (y, m, d) = unix_to_utc_ymd(win_start_s);
     let log_path = out_dir.join(format!("radair_sensor_{y:04}-{m:02}-{d:02}.jsonl"));
+    wifi_core::output::check_output_inputs(&log_path, inputs)?;
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -486,10 +494,11 @@ fn maybe_prune_sensor_logs(
     win_start_s: u64,
     max_days: u64,
     last_pruned_day: &mut Option<(i64, u32, u32)>,
+    inputs: &[&Path],
 ) {
     let ymd = unix_to_utc_ymd(win_start_s);
     if *last_pruned_day != Some(ymd) {
-        prune_old_sensor_logs(out_dir, win_start_s, max_days);
+        prune_old_sensor_logs(out_dir, win_start_s, max_days, inputs);
         *last_pruned_day = Some(ymd);
     }
 }
@@ -549,6 +558,13 @@ pub fn execute_sensor(args: &SensorCliArgs) -> Result<String, String> {
                 analyzer.set_dwell_segments(segs);
             }
         }
+        let replay = Path::new(src);
+        let sidecar = offline::dwell_sidecar_path(replay);
+        let inputs: &[&Path] = if src == "--sample" {
+            &[]
+        } else {
+            &[replay, &sidecar]
+        };
         let mut last_pruned_day: Option<(i64, u32, u32)> = None;
         for idx in 0..limit {
             analyzer.vendor_tracker = windows.remove(&idx).unwrap_or_default();
@@ -561,8 +577,15 @@ pub fn execute_sensor(args: &SensorCliArgs) -> Result<String, String> {
                 args.interval_s,
                 &analyzer,
                 Some((start_us, end_us)),
+                inputs,
             )?;
-            maybe_prune_sensor_logs(&args.out_dir, win_s, args.max_days, &mut last_pruned_day);
+            maybe_prune_sensor_logs(
+                &args.out_dir,
+                win_s,
+                args.max_days,
+                &mut last_pruned_day,
+                inputs,
+            );
             windows_written += 1;
         }
         return Ok(format!(
@@ -591,13 +614,20 @@ pub fn execute_sensor(args: &SensorCliArgs) -> Result<String, String> {
             } else {
                 current_unix_s(false).saturating_sub(recorded_s)
             };
-            let _ =
-                append_sensor_summary_jsonl(&args.out_dir, win_start, recorded_s, analyzer, None)?;
+            let _ = append_sensor_summary_jsonl(
+                &args.out_dir,
+                win_start,
+                recorded_s,
+                analyzer,
+                None,
+                &[],
+            )?;
             maybe_prune_sensor_logs(
                 &args.out_dir,
                 win_start,
                 args.max_days,
                 &mut last_pruned_day,
+                &[],
             );
             windows_written += 1;
             Ok(true)
@@ -865,7 +895,7 @@ pub fn execute_trend(args: &TrendCliArgs) -> Result<String, String> {
 
     if let Some(ref p) = args.out_path {
         let inputs: Vec<_> = files.iter().map(PathBuf::as_path).collect();
-        crate::output::write_output_file(p, &out_text, &inputs)?;
+        wifi_core::output::write_output_file(p, &out_text, &inputs)?;
     }
     Ok(out_text)
 }
@@ -1279,6 +1309,29 @@ mod tests {
     }
 
     #[test]
+    fn replay_preserves_capture_linked_to_daily_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let capture = dir.path().join("source.pcapng");
+        let bytes = generate_sample_pcapng_bytes();
+        std::fs::write(&capture, &bytes).unwrap();
+        let (y, m, d) = unix_to_utc_ymd(current_unix_s(true));
+        let log = dir
+            .path()
+            .join(format!("radair_sensor_{y:04}-{m:02}-{d:02}.jsonl"));
+        std::fs::hard_link(&capture, log).unwrap();
+        let args = parse_sensor_args(&[
+            "--replay".into(),
+            capture.to_string_lossy().into_owned(),
+            "--out".into(),
+            dir.path().to_string_lossy().into_owned(),
+            "--deterministic".into(),
+        ])
+        .unwrap();
+        assert!(execute_sensor(&args).unwrap_err().contains("same file"));
+        assert_eq!(std::fs::read(capture).unwrap(), bytes);
+    }
+
+    #[test]
     fn sensor_replay_and_trend_aggregation_produce_deterministic_reports() {
         let dir = std::env::temp_dir().join(format!("radair_sensor_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1370,7 +1423,7 @@ mod tests {
         std::fs::write(&keep_other, "keep\n").unwrap();
 
         // Reference date: 2026-11-27 12:00:00 UTC -> cutoff 30 days back = 2026-10-28.
-        prune_old_sensor_logs(&dir, 1_795_780_800, 30);
+        prune_old_sensor_logs(&dir, 1_795_780_800, 30, &[]);
         assert!(!old_file.exists(), "expired sensor JSONL must be removed");
         assert!(recent_file.exists(), "recent sensor JSONL must remain");
         assert!(keep_other.exists(), "unrelated files must never be pruned");

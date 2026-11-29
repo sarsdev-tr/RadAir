@@ -536,7 +536,6 @@ pub fn export_packet_slices_to_pcapng_with_meta<'a>(
     packets: impl IntoIterator<Item = (u64, &'a [u8])>,
     meta: &PcapNgWriteMetadata,
 ) -> Result<usize, ActionableCaptureError> {
-    use std::io::Write;
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -548,6 +547,16 @@ pub fn export_packet_slices_to_pcapng_with_meta<'a>(
         requires_elevation: false,
     })?;
 
+    write_packet_slices_to_pcapng(&file, packets, meta)
+}
+
+/// Serializes packets to an open output file.
+pub fn write_packet_slices_to_pcapng<'a>(
+    file: &File,
+    packets: impl IntoIterator<Item = (u64, &'a [u8])>,
+    meta: &PcapNgWriteMetadata,
+) -> Result<usize, ActionableCaptureError> {
+    use std::io::Write;
     let mut writer =
         PcapNgWriter::with_section_header(BufWriter::new(file), make_section_header(meta))
             .map_err(|e| ActionableCaptureError {
@@ -956,52 +965,41 @@ pub fn write_dwell_csv(
     path: &Path,
     segments: &[wifi_core::ChannelDwellSegment],
 ) -> Result<(), ActionableCaptureError> {
+    write_dwell_csv_with_inputs(path, segments, &[])
+}
+
+pub(crate) fn write_dwell_csv_with_inputs(
+    path: &Path,
+    segments: &[wifi_core::ChannelDwellSegment],
+    inputs: &[&Path],
+) -> Result<(), ActionableCaptureError> {
     use std::io::Write;
-    let file = File::create(path).map_err(|e| ActionableCaptureError {
-        what_happened: format!("Failed to create dwell log: {}", path.display()),
-        why_it_happened: e.to_string(),
-        what_to_do_next: "Verify directory write permissions.".into(),
-        can_fallback_to_offline: false,
-        requires_elevation: false,
-    })?;
-    let mut w = BufWriter::new(file);
-    if let Err(e) = writeln!(w, "start_ts_us,end_ts_us,band,channel,width_mhz,ok") {
-        return Err(ActionableCaptureError {
-            what_happened: "Failed writing dwell CSV header.".into(),
-            why_it_happened: e.to_string(),
-            what_to_do_next: "Check available disk space.".into(),
-            can_fallback_to_offline: false,
-            requires_elevation: false,
-        });
-    }
-    for s in segments {
-        if let Err(e) = writeln!(
-            w,
-            "{},{},{},{},{},{}",
-            s.start_ts_us,
-            s.end_ts_us,
-            s.band.label(),
-            s.channel,
-            s.width_mhz,
-            s.ok
-        ) {
-            return Err(ActionableCaptureError {
-                what_happened: "Failed writing dwell segment row.".into(),
-                why_it_happened: e.to_string(),
-                what_to_do_next: "Check available disk space.".into(),
-                can_fallback_to_offline: false,
-                requires_elevation: false,
-            });
+    wifi_core::output::write_capture_output(path, inputs, |file| {
+        let mut writer = BufWriter::new(file);
+        writeln!(writer, "start_ts_us,end_ts_us,band,channel,width_mhz,ok")
+            .map_err(|e| e.to_string())?;
+        for s in segments {
+            writeln!(
+                writer,
+                "{},{},{},{},{},{}",
+                s.start_ts_us,
+                s.end_ts_us,
+                s.band.label(),
+                s.channel,
+                s.width_mhz,
+                s.ok
+            )
+            .map_err(|e| e.to_string())?;
         }
-    }
-    w.flush().map_err(|e| ActionableCaptureError {
-        what_happened: "Failed flushing dwell log CSV.".into(),
-        why_it_happened: e.to_string(),
-        what_to_do_next: "Check available disk space.".into(),
+        writer.flush().map_err(|e| e.to_string())
+    })
+    .map_err(|why| ActionableCaptureError {
+        what_happened: format!("Failed writing dwell log: {}", path.display()),
+        why_it_happened: why,
+        what_to_do_next: "Choose a writable sidecar separate from the capture.".into(),
         can_fallback_to_offline: false,
         requires_elevation: false,
-    })?;
-    Ok(())
+    })
 }
 
 /// Reads a `.dwell.csv` sidecar written by RadAir live/headless capture.
@@ -1194,7 +1192,7 @@ pub(crate) fn run_headless_capture_to_file_internal(
     }
     let dwells = analyzer.effective_dwell_segments();
     if !dwells.is_empty() {
-        write_dwell_csv(&dwell_sidecar_path(out_path), &dwells)?;
+        write_dwell_csv_with_inputs(&dwell_sidecar_path(out_path), &dwells, &[out_path])?;
     }
     if let Some(err) = write_err {
         return Err(err);

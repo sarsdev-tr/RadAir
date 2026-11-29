@@ -5,7 +5,6 @@
 
 mod config;
 mod headless;
-mod output;
 mod sensor;
 mod state;
 mod theme;

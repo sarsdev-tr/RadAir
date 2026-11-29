@@ -175,6 +175,8 @@ impl RadAirState {
         self.diff_target_label = None;
         self.diff_error = None;
         self.wpa_modal_error = None;
+        self.source_path = None;
+        self.diff_target_path = None;
         self.last_file_metadata = None;
         self.status_notice = None;
         self.dropped_raw_packets = 0;
@@ -311,6 +313,7 @@ impl RadAirState {
     pub fn start_loading_file(&mut self, path: PathBuf) {
         self.shutdown_worker_async();
         self.reset_capture_buffers();
+        self.source_path = Some(path.clone());
         let dwell_path = offline::dwell_sidecar_path(&path);
         if dwell_path.is_file()
             && let Ok(segs) = offline::read_dwell_csv(&dwell_path)
