@@ -4,6 +4,32 @@ All notable changes to RadAir are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Semantic Versioning](https://semver.org/spec/v2.0.0.html), and the RadAir release notes guide (`docs/RELEASE_NOTES_STYLE.md`).
 
+## [0.4.7] - 2026-11-30
+
+### Highlights
+
+- Merging recordings keeps packets with different contents, even when their headers match.
+- Export, merge, and sensor replay protect source files and their channel dwell logs.
+- Large merges use temporary disk space to reduce peak memory.
+- Filtered PCAPNG exports preserve the original length of truncated packets.
+
+### Changed
+
+- `merge` accepts up to 256 captures and 2,000,000 frames. Inputs larger than 64 MiB use disk-backed packet storage.
+- Merge reports include `tsf_matches` in JSON and a TSF Matches column in Markdown. Sources with no unique match receive no clock correction.
+
+### Fixed
+
+- `wifi-core` compares 802.11 frame contents before dropping a duplicate and skips repeated clock markers when calculating offsets.
+- The shared output writer preserves existing permissions and rejects symbolic links whose targets are missing.
+- Capture events carry the original frame length through desktop export, live recording, and the capture worker.
+- The WIDS screenshot shows the 16 deauthentication frames in the sample trace.
+
+### Security
+
+- Updated the transitive `url` dependency to 2.5.9 for RUSTSEC-2026-0592.
+- Tied compatibility package verification to signatures from the issuing workflow.
+
 ## [0.4.6] - 2026-11-30
 
 ### Highlights
@@ -333,6 +359,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Se
 - Verified `127 / 127` workspace and golden tests, `383`-package `LICENSE AUDIT PASSED`, Linux `MT7612U` live monitor (`2.4 GHz` / `5 GHz` +DFS), `Kismet 2026.10.R1` process-tree benchmark, `86,591`-frame anonymized residential field traces with `tshark 4.2.2` calibration, macOS Apple M2 `11/11 PASS`, and Windows 11 `9/9 PASS` + passive fallback (`4,420` frames).
 - Physical `6 GHz` / `802.11ax` live capture (`MT7921AU`), multi-NIC concurrent arrays (`capture-multi`), physical OpenWrt `iw survey` correlation, and Raspberry Pi field deployment remain pending physical hardware availability.
 
+[0.4.7]: https://github.com/sarsdev-tr/RadAir/compare/v0.4.6...v0.4.7
 [0.4.6]: https://github.com/sarsdev-tr/RadAir/compare/v0.4.4...v0.4.6
 [0.4.4]: https://github.com/sarsdev-tr/RadAir/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/sarsdev-tr/RadAir/compare/v0.4.2...v0.4.3
