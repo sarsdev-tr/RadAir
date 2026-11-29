@@ -441,14 +441,6 @@ pub fn parse_radiotap(raw: &[u8]) -> Result<RadiotapInfo, CoreError> {
                             } else {
                                 0
                             };
-                            let pe_us = if (data2 & 0x0020) != 0
-                                && (data5 & 0x8000) != 0
-                                && (data2 & 0x0008) != 0
-                            {
-                                (((data5 >> 12) & 0x0003) as u8).saturating_mul(4)
-                            } else {
-                                0
-                            };
                             if mcs_known || bw_known {
                                 info.he = Some(HeInfo {
                                     mcs_index,
@@ -459,7 +451,8 @@ pub fn parse_radiotap(raw: &[u8]) -> Result<RadiotapInfo, CoreError> {
                                     ldpc,
                                     ltf_sym_ns,
                                     num_ltf_symbols,
-                                    pe_us,
+                                    // PRE_FEC_PAD describes padding, not the packet extension duration.
+                                    pe_us: 0,
                                 });
                             }
                         }
