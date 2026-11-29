@@ -28,7 +28,7 @@ use libloading::{
 use crate::CaptureProgress;
 use crate::{
     ActionableCaptureError, CaptureEvent, CaptureMode, set_adapter_channel,
-    set_adapter_channel_with_width, set_adapter_monitor_mode,
+    set_adapter_monitor_mode,
 };
 
 /// Monitor-mode channel bandwidth for wide 802.11n/ac/ax/be captures.
@@ -42,6 +42,20 @@ pub enum ChannelWidth {
 }
 
 impl ChannelWidth {
+    pub(crate) fn default_ht40(ch: u32) -> Self {
+        if (ch >= 5955 && (ch - 5955).is_multiple_of(40))
+            || ch <= 7
+            || matches!(
+                ch,
+                36 | 44 | 52 | 60 | 100 | 108 | 116 | 124 | 132 | 140 | 149 | 157
+            )
+        {
+            Self::Ht40Plus
+        } else {
+            Self::Ht40Minus
+        }
+    }
+
     pub fn mhz(self) -> u16 {
         match self {
             Self::Ht20 => 20,
@@ -171,7 +185,7 @@ impl LiveChannelPlan {
             }
             if let Some(bw_s) = bw_opt {
                 let bw = ChannelWidth::from_token(bw_s)
-                    .or_else(|| (bw_s.trim() == "40").then_some(ChannelWidth::Ht40Plus))
+                    .or_else(|| (bw_s.trim() == "40").then(|| ChannelWidth::default_ht40(ch)))
                     .ok_or_else(|| {
                         format!(
                             "Unsupported width '{bw_s}' in '{raw}'. Expected 20, 40+, 40-, 80, or 160."
@@ -191,7 +205,7 @@ impl LiveChannelPlan {
                 return Err(format!("Channel must be > 0 in '{raw}'."));
             }
             let bw = ChannelWidth::from_token(bw_s)
-                .or_else(|| (bw_s.trim() == "40").then_some(ChannelWidth::Ht40Plus))
+                .or_else(|| (bw_s.trim() == "40").then(|| ChannelWidth::default_ht40(ch)))
                 .ok_or_else(|| {
                     format!(
                         "Unsupported width '{bw_s}' in '{raw}'. Expected 20, 40+, 40-, 80, or 160."
@@ -826,22 +840,43 @@ fn apply_initial_channel_plan(
             None,
         ),
     };
-    let mut res = set_adapter_channel_with_width(adapter_guid, target_ch, width);
-    if retry_once_on_windows
-        && cfg!(windows)
-        && res.is_err()
-        && !should_suppress_error_50_switch(true, &res)
-    {
-        std::thread::sleep(Duration::from_millis(50));
-        res = set_adapter_channel_with_width(adapter_guid, target_ch, width);
-    }
+    let requested_width = width.map_or(20, ChannelWidth::mhz);
+    #[cfg(target_os = "linux")]
+    let (res, width_mhz) = {
+        let result = crate::radio_linux::tune_channel(
+            adapter_guid,
+            target_ch,
+            width.map(ChannelWidth::iw_token),
+        );
+        let width_mhz = if matches!(result, Ok(false)) {
+            20
+        } else {
+            requested_width
+        };
+        (result.map(|_| ()), width_mhz)
+    };
+    #[cfg(target_os = "linux")]
+    let _ = retry_once_on_windows;
+    #[cfg(not(target_os = "linux"))]
+    let (res, width_mhz) = {
+        let mut res = crate::set_adapter_channel_with_width(adapter_guid, target_ch, width);
+        if retry_once_on_windows
+            && cfg!(windows)
+            && res.is_err()
+            && !should_suppress_error_50_switch(true, &res)
+        {
+            std::thread::sleep(Duration::from_millis(50));
+            res = crate::set_adapter_channel_with_width(adapter_guid, target_ch, width);
+        }
+        (res, requested_width)
+    };
     if !should_suppress_error_50_switch(cfg!(windows), &res)
         && let Some(sender) = tx
     {
         let _ = sender.send(CaptureEvent::ChannelSwitch {
             ts_us: crate::now_us(),
             channel: target_ch,
-            width_mhz: width.map_or(20, ChannelWidth::mhz),
+            width_mhz,
             ok: res.is_ok(),
         });
     }
