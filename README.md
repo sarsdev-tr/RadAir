@@ -43,7 +43,7 @@ Live Monitor Mode capture is verified on Linux for 2.4 GHz and 5 GHz (+DFS) usin
 Pre-built binaries with `SHA256SUMS.txt` and GitHub SLSA build provenance attestations are published on the [**Releases**](https://github.com/sarsdev-tr/RadAir/releases/latest) page (see [CHANGELOG.md](CHANGELOG.md) for per-version release notes):
 
 - Windows x86_64 users can download `RadAir.exe` or `radair-windows-x86_64.zip`.
-- Linux x86_64 users can install the [Debian package](https://github.com/sarsdev-tr/RadAir/releases/download/v0.4.6/radair_0.4.6_amd64.deb) or unpack the [portable archive](https://github.com/sarsdev-tr/RadAir/releases/latest/download/radair-linux-x86_64.tar.gz). Both include the GUI-free sensor.
+- Linux x86_64 users can install the [Debian package](https://github.com/sarsdev-tr/RadAir/releases/download/v0.4.7/radair_0.4.7_amd64.deb) or unpack the [portable archive](https://github.com/sarsdev-tr/RadAir/releases/latest/download/radair-linux-x86_64.tar.gz). Both include the GUI-free sensor.
 - The macOS disk image, `RadAir-macos-universal.dmg`, runs on Intel and Apple Silicon.
 
 Linux packages target glibc 2.35 or newer. The release workflow runs the packaged CLI on Ubuntu 22.04, 24.04, and 26.04 and checks the ARM64 sensor under emulation. If you need version 0.4.4 on Ubuntu or Pop!_OS 24.04, use its [glibc 2.35 compatibility package](https://github.com/sarsdev-tr/RadAir/releases/download/v0.4.4/radair_0.4.4_amd64-glibc2.35.deb).
