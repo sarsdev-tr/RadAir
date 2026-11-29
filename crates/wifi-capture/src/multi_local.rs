@@ -116,6 +116,23 @@ pub fn run_multi_local_capture(
         });
     }
 
+    let mut interfaces = std::collections::BTreeSet::new();
+    for spec in specs {
+        let name = if cfg!(windows) {
+            spec.iface.to_ascii_lowercase()
+        } else {
+            spec.iface.clone()
+        };
+        if !interfaces.insert(name) {
+            return Err(ActionableCaptureError {
+                what_happened: format!("Repeated capture interface: {}", spec.iface),
+                why_it_happened: "Each adapter can run only one channel plan.".into(),
+                what_to_do_next: "Pass each interface once.".into(),
+                can_fallback_to_offline: false,
+                requires_elevation: false,
+            });
+        }
+    }
     crate::live::reset_signal_stop();
     let tmp_dir = create_exclusive_temp_dir()?;
     let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -230,6 +247,15 @@ mod tests {
     #[test]
     fn parses_multi_adapter_specs_and_rejects_malformed() {
         let s = MultiAdapterSpec::parse("wlan1:5g").expect("valid");
+        let duplicate = MultiAdapterSpec::parse("wlan1:ch6").unwrap();
+        let err = run_multi_local_capture(
+            &[duplicate, s.clone()],
+            Duration::ZERO,
+            Path::new("unused"),
+            0,
+        )
+        .unwrap_err();
+        assert!(err.what_happened.contains("Repeated capture interface"));
         assert_eq!(s.iface, "wlan1");
         assert_eq!(s.plan, LiveChannelPlan::Hopper5Ghz);
         assert!(MultiAdapterSpec::parse("wlan1").is_err());
