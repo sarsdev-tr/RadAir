@@ -1454,4 +1454,79 @@ mod tests {
         assert!(parse_multi_sensor_specs("").is_err());
         assert!(parse_multi_sensor_specs("  \n ;  ").is_err());
     }
+
+    #[test]
+    fn multi_remote_sensor_reports_partial_failure_while_keeping_live_stream() {
+        use pcap_file::DataLink;
+        use pcap_file::pcapng::PcapNgWriter;
+        use pcap_file::pcapng::blocks::enhanced_packet::EnhancedPacketBlock;
+        use pcap_file::pcapng::blocks::interface_description::InterfaceDescriptionBlock;
+        use std::borrow::Cow;
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback tcp");
+        let port = listener.local_addr().expect("local addr").port();
+        let rt_ack = vec![0u8, 0, 8, 0, 0, 0, 0, 0, 0xD4, 0, 0, 0, 1, 2, 3, 4, 5, 6];
+        let mut bytes = Vec::new();
+        {
+            let mut w = PcapNgWriter::new(&mut bytes).expect("pcapng writer");
+            let idb = InterfaceDescriptionBlock {
+                linktype: DataLink::IEEE802_11_RADIOTAP,
+                snaplen: 65535,
+                options: vec![],
+            };
+            w.write_block(&idb.into_block()).expect("idb");
+            for ts in [1_000u64, 2_000] {
+                let epb = EnhancedPacketBlock {
+                    interface_id: 0,
+                    timestamp: Duration::from_micros(ts),
+                    original_len: rt_ack.len() as u32,
+                    data: Cow::Borrowed(&rt_ack),
+                    options: vec![],
+                };
+                w.write_block(&epb.into_block()).expect("epb");
+            }
+        }
+
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept tcp client");
+            sock.write_all(&bytes).unwrap();
+            sock.flush().unwrap();
+        });
+
+        let missing = std::env::temp_dir().join(format!(
+            "radair_missing_sensor_fifo_{}.pcapng",
+            std::process::id()
+        ));
+        let specs = vec![
+            format!("tcp://127.0.0.1:{port}"),
+            format!("fifo://{}", missing.display()),
+        ];
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = crossbeam_channel::unbounded();
+        run_multi_remote_sensor_capture(&specs, &stop, &tx);
+        let _ = server.join();
+
+        let events: Vec<CaptureEvent> = rx.try_iter().collect();
+        let pkt_count = events
+            .iter()
+            .filter(|e| matches!(e, CaptureEvent::Packet { .. }))
+            .count();
+        assert_eq!(pkt_count, 2);
+        assert!(
+            events.iter().any(
+                |e| matches!(e, CaptureEvent::Notice(msg) if msg.contains("Remote sensor stopped:"))
+            ),
+            "expected partial failure Notice in {events:?}"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(CaptureEvent::Completed {
+                total_packets: 2,
+                ..
+            })
+        ));
+    }
 }

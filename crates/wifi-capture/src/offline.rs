@@ -1682,4 +1682,69 @@ mod tests {
         let err = res.expect_err("interval 1 error must propagate instead of returning Ok(())");
         assert!(err.what_happened.contains("USB adapter unplugged"));
     }
+
+    #[test]
+    fn sensor_stream_seeds_quiet_dwell_from_interval_start() {
+        use std::sync::atomic::AtomicBool;
+
+        crate::live::reset_signal_stop();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let stop = AtomicBool::new(false);
+        let rt_ack = vec![0u8, 0, 8, 0, 0, 0, 0, 0, 0xD4, 0, 0, 0, 1, 2, 3, 4, 5, 6];
+        let t0 = crate::now_us();
+        tx.send(CaptureEvent::ChannelSwitch {
+            ts_us: t0,
+            channel: 36,
+            width_mhz: 20,
+            ok: true,
+        })
+        .unwrap();
+        tx.send(CaptureEvent::Packet {
+            ts_us: t0 + 1_000,
+            data: rt_ack.clone(),
+        })
+        .unwrap();
+
+        // Interval 1 gets no switch and only one late packet after 140 ms of silence.
+        let late_sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(340));
+            let _ = tx.send(CaptureEvent::Packet {
+                ts_us: crate::now_us(),
+                data: rt_ack,
+            });
+            std::thread::sleep(Duration::from_millis(80));
+            let _ = tx.send(CaptureEvent::Completed {
+                total_packets: 2,
+                duration_ms: 420,
+            });
+        });
+
+        let mut interval_dwells = Vec::new();
+        run_sensor_stream_from_receiver(
+            &rx,
+            &stop,
+            Duration::from_millis(200),
+            Some(2),
+            wifi_core::FcsFilterMode::AcceptValidOnly,
+            |idx, az, _| {
+                let total_dwell_us: u64 = az
+                    .dwell_segments
+                    .iter()
+                    .filter(|s| s.ok && s.channel == 36)
+                    .map(|s| s.end_ts_us.saturating_sub(s.start_ts_us))
+                    .sum();
+                interval_dwells.push((idx, total_dwell_us));
+                Ok(true)
+            },
+        )
+        .expect("two intervals succeed");
+        let _ = late_sender.join();
+
+        assert_eq!(interval_dwells.len(), 2);
+        assert!(
+            interval_dwells[1].1 >= 120_000,
+            "interval 1 should include quiet time before the late packet, got {} us",
+            interval_dwells[1].1
+        );
+    }
 }
