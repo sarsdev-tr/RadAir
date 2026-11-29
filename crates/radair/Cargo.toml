@@ -41,6 +41,7 @@ copyright = "Copyright (C) 2026 Mustafa Semih Arslan"
 icon = ["../../assets/radair_icon.png"]
 resources = ["../../assets/sample_capture.pcapng"]
 deb_depends = [
+    "libc6 (>= 2.35)",
     "libpcap0.8 | libpcap0.8t64",
     "libgtk-3-0 | libgtk-3-0t64",
     "libxkbcommon0",
