@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs::File;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -17,11 +18,12 @@ use pcap_file::pcapng::blocks::interface_description::{
 use pcap_file::pcapng::blocks::section_header::{SectionHeaderBlock, SectionHeaderOption};
 use pcap_file::pcapng::{PcapNgBlock, PcapNgWriter};
 
-use crate::ieee80211::parse_80211_frame;
+use crate::ieee80211::{parse_80211_frame_with_radiotap, strip_mpdu_datapad};
 use crate::json_min::{escape_json_string, finite_f32};
 use crate::loss::SequenceLossTracker;
-use crate::model::{Band, FrameKind, MacAddr};
+use crate::model::{Band, MacAddr};
 use crate::provenance::ProvenanceMetadata;
+use crate::radiotap_ext::{RadiotapInfo, parse_radiotap};
 
 /// Default deduplication window when merging simultaneous capture streams from multiple adapters.
 pub const DEFAULT_MERGE_DEDUP_WINDOW_US: u64 = 5_000;
@@ -129,19 +131,17 @@ impl MergeReport {
     }
 }
 
-type MergeDedupKey = (
-    MacAddr,
-    Option<MacAddr>,
-    u16,
-    u8,
-    Option<u8>,
-    FrameKind,
-    crate::model::FrameSubtype,
-    Band,
-    u8,
-    bool,
-    usize,
-);
+type MergeDedupKey = (Band, u8, u64);
+
+fn mpdu_bytes<'a>(raw: &'a [u8], rt: &RadiotapInfo) -> Option<Cow<'a, [u8]>> {
+    let frame = raw.get(rt.header_len..)?;
+    let frame = if rt.has_fcs_at_end {
+        frame.get(..frame.len().checked_sub(4)?)?
+    } else {
+        frame
+    };
+    Some(strip_mpdu_datapad(frame, rt.has_datapad))
+}
 
 struct LoadedPacket {
     adapter_idx: usize,
@@ -159,6 +159,46 @@ enum PacketPayload {
     Disk { offset: u64, len: usize },
 }
 
+impl LoadedPacket {
+    fn bytes<'a>(
+        &'a self,
+        spools: &mut [Option<BufReader<File>>],
+        positions: &mut [u64],
+        scratch: &'a mut Vec<u8>,
+    ) -> Result<&'a [u8], String> {
+        match &self.payload {
+            PacketPayload::Memory(data) => Ok(data),
+            PacketPayload::Disk { offset, len } => {
+                let spool = spools[self.adapter_idx]
+                    .as_mut()
+                    .expect("disk payload has a scratch file");
+                let position = &mut positions[self.adapter_idx];
+                if *offset != *position {
+                    spool
+                        .seek_relative(*offset as i64 - *position as i64)
+                        .map_err(|e| format!("Could not seek in merge scratch file: {e}"))?;
+                }
+                scratch.resize(*len, 0);
+                spool
+                    .read_exact(scratch)
+                    .map_err(|e| format!("Could not read merge scratch file: {e}"))?;
+                *position = *offset + *len as u64;
+                Ok(scratch)
+            }
+        }
+    }
+}
+
+fn same_mpdu(first: &[u8], second: &[u8]) -> bool {
+    let first = parse_radiotap(first)
+        .ok()
+        .and_then(|rt| mpdu_bytes(first, &rt));
+    let second = parse_radiotap(second)
+        .ok()
+        .and_then(|rt| mpdu_bytes(second, &rt));
+    matches!((first, second), (Some(a), Some(b)) if a == b)
+}
+
 struct LoadedSource {
     packets: Vec<LoadedPacket>,
     loss: SequenceLossTracker,
@@ -170,6 +210,7 @@ fn read_source_packets(
     adapter_idx: usize,
     remaining_frames: usize,
     spill: bool,
+    dedup: bool,
 ) -> Result<LoadedSource, String> {
     let file = File::open(&spec.path)
         .map_err(|e| format!("Failed to open merge source '{}': {e}", spec.path.display()))?;
@@ -201,8 +242,10 @@ fn read_source_packets(
             PacketPayload::Memory(raw.to_vec())
         };
         let seq_in_adapter = out.len() as u64;
-        let parsed = parse_80211_frame(raw, ts_us, None)
-            .ok()
+        let rt = parse_radiotap(raw).ok();
+        let parsed = rt
+            .as_ref()
+            .and_then(|rt| parse_80211_frame_with_radiotap(raw, rt.clone(), ts_us, None).ok())
             .filter(|f| !f.bad_fcs);
         if let Some(ref frame) = parsed {
             loss.observe_frame(frame, None);
@@ -210,21 +253,20 @@ fn read_source_packets(
         let bssid_tsf = parsed
             .as_ref()
             .and_then(|f| Some((f.bssid?, f.beacon_tsf_us?)));
-        let dedup_key = parsed.as_ref().and_then(|f| {
-            Some((
-                f.transmitter?,
-                f.receiver,
-                f.sequence_number?,
-                f.fragment_number.unwrap_or(0),
-                f.qos_tid,
-                f.kind,
-                f.subtype,
-                f.band,
-                f.channel,
-                f.retry,
-                f.on_air_bytes,
-            ))
-        });
+        let dedup_key = parsed
+            .as_ref()
+            .filter(|f| {
+                dedup
+                    && original_len as usize == raw.len()
+                    && f.transmitter.is_some()
+                    && f.sequence_number.is_some()
+            })
+            .and_then(|f| {
+                let mpdu = mpdu_bytes(raw, rt.as_ref()?)?;
+                let mut hasher = DefaultHasher::new();
+                mpdu.hash(&mut hasher);
+                Some((f.band, f.channel, hasher.finish()))
+            });
         out.push(LoadedPacket {
             adapter_idx,
             seq_in_adapter,
@@ -344,7 +386,7 @@ fn merge_into(
             packets,
             loss,
             spool,
-        } = read_source_packets(spec, idx, remaining_frames, spill)?;
+        } = read_source_packets(spec, idx, remaining_frames, spill, sources.len() > 1)?;
         remaining_frames -= packets.len();
         per_adapter_pkts.push(packets);
         per_adapter_loss.push(loss);
@@ -442,67 +484,50 @@ fn merge_into(
 
     // O(1) recent window map + bounded time-expiry queue for cross-adapter deduplication.
     const MAX_MERGE_RECENT_KEYS: usize = 65_536;
-    let mut recent_queue: VecDeque<(u64, MergeDedupKey)> = VecDeque::new();
-    let mut recent_index: HashMap<MergeDedupKey, (u64, usize)> = HashMap::new();
+    let mut recent_queue: VecDeque<(usize, MergeDedupKey)> = VecDeque::new();
+    let mut recent_index: HashMap<MergeDedupKey, usize> = HashMap::new();
     let mut output_frames = 0u64;
     let mut deduped_frames = 0u64;
 
     let mut scratch = Vec::new();
+    let mut candidate_scratch = Vec::new();
     let mut spool_positions = vec![0u64; sources.len()];
-    for pkt in all_pkts {
-        while let Some((ts_front, old_key)) = recent_queue.front().copied() {
-            if pkt.aligned_ts_us.saturating_sub(ts_front) > dedup_window_us
+    for (packet_idx, pkt) in all_pkts.iter().enumerate() {
+        while let Some((old_idx, old_key)) = recent_queue.front().copied() {
+            if pkt.aligned_ts_us - all_pkts[old_idx].aligned_ts_us > dedup_window_us
                 || recent_queue.len() > MAX_MERGE_RECENT_KEYS
             {
                 recent_queue.pop_front();
-                if recent_index
-                    .get(&old_key)
-                    .is_some_and(|&(stored_ts, _)| stored_ts == ts_front)
-                {
+                if recent_index.get(&old_key) == Some(&old_idx) {
                     recent_index.remove(&old_key);
                 }
             } else {
                 break;
             }
         }
-        let is_dup = if let Some(key) = pkt.dedup_key {
-            recent_index.get(&key).is_some_and(|&(r_ts, r_ad)| {
-                r_ad != pkt.adapter_idx && pkt.aligned_ts_us.saturating_sub(r_ts) <= dedup_window_us
-            })
-        } else {
-            false
-        };
 
-        if is_dup {
-            stats[pkt.adapter_idx].deduped_frames += 1;
-            deduped_frames += 1;
-            continue;
-        }
-
+        let data = pkt.bytes(&mut spool_readers, &mut spool_positions, &mut scratch)?;
         if let Some(key) = pkt.dedup_key {
-            recent_queue.push_back((pkt.aligned_ts_us, key));
-            recent_index.insert(key, (pkt.aligned_ts_us, pkt.adapter_idx));
-        }
-        let data = match &pkt.payload {
-            PacketPayload::Memory(data) => data.as_slice(),
-            PacketPayload::Disk { offset, len } => {
-                let spool = spool_readers[pkt.adapter_idx]
-                    .as_mut()
-                    .expect("disk payload has a scratch file");
-                let position = &mut spool_positions[pkt.adapter_idx];
-                if *offset != *position {
-                    spool
-                        .seek_relative(*offset as i64 - *position as i64)
-                        .map_err(|e| e.to_string())?;
+            if let Some(&candidate_idx) = recent_index.get(&key) {
+                let candidate = &all_pkts[candidate_idx];
+                if candidate.adapter_idx != pkt.adapter_idx
+                    && same_mpdu(
+                        data,
+                        candidate.bytes(
+                            &mut spool_readers,
+                            &mut spool_positions,
+                            &mut candidate_scratch,
+                        )?,
+                    )
+                {
+                    stats[pkt.adapter_idx].deduped_frames += 1;
+                    deduped_frames += 1;
+                    continue;
                 }
-                scratch.resize(*len, 0);
-                spool
-                    .read_exact(&mut scratch)
-                    .map_err(|e| format!("Could not read merge scratch file: {e}"))?;
-                *position = *offset + *len as u64;
-                &scratch
             }
-        };
+            recent_queue.push_back((packet_idx, key));
+            recent_index.insert(key, packet_idx);
+        }
         let epb = EnhancedPacketBlock {
             interface_id: pkt.adapter_idx as u32,
             timestamp: Duration::from_micros(pkt.aligned_ts_us),
@@ -581,6 +606,61 @@ mod tests {
                 options: vec![],
             };
             w.write_block(&epb.into_block()).expect("epb");
+        }
+    }
+
+    #[test]
+    fn merge_keeps_distinct_payloads_and_dedups_identical_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let sources = ["first", "second", "third"].map(|name| MergeSourceSpec {
+            path: dir.path().join(name),
+            adapter_name: name.into(),
+        });
+        let bssid = [2, 0, 0, 0, 0, 1];
+        let mut mpdu = vec![0x08, 0, 0, 0];
+        mpdu.extend_from_slice(&[2, 0, 0, 0, 0, 2]);
+        mpdu.extend_from_slice(&bssid);
+        mpdu.extend_from_slice(&bssid);
+        mpdu.extend_from_slice(&[0x10, 0, 0]);
+        for (i, spec) in sources.iter().enumerate() {
+            let time = 1000 + i as u64 * 200;
+            mpdu[24] = u8::from(i == 1);
+            let data = build_radiotap_frame(
+                SynthRadio {
+                    tsft_us: time,
+                    freq_mhz: 2412,
+                    rssi_dbm: -45 - i as i8,
+                    bad_fcs: false,
+                    ampdu_ref: None,
+                    phy: SynthPhy::Legacy { rate_500kbps: 12 },
+                },
+                &mpdu,
+            );
+            write_pcapng_pkts(
+                &spec.path,
+                &[
+                    (time, make_test_beacon_raw(bssid, 1, time, 2412)),
+                    (time + 100, data),
+                ],
+            );
+        }
+
+        for spill in [false, true] {
+            let mut output = tempfile::tempfile().unwrap();
+            let report = merge_into(&sources, &output, 0, spill).unwrap();
+            assert_eq!(report.output_frames, 3);
+            assert_eq!(report.deduped_frames, 3);
+            output.rewind().unwrap();
+            let mut bodies = Vec::new();
+            crate::visit_capture_reader(output, |_, raw| {
+                let rt = parse_radiotap(raw).unwrap();
+                let frame = mpdu_bytes(raw, &rt).unwrap();
+                if frame[0] == 0x08 {
+                    bodies.push(frame[24]);
+                }
+            })
+            .unwrap();
+            assert_eq!(bodies, [0, 1]);
         }
     }
 
@@ -697,7 +777,7 @@ mod tests {
         };
         assert_eq!(read_packets(memory), read_packets(disk));
         assert!(
-            read_source_packets(&sources[0], 0, 1, true)
+            read_source_packets(&sources[0], 0, 1, true, true)
                 .err()
                 .unwrap()
                 .contains("input frames")
