@@ -516,7 +516,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             .ctx()
             .data_mut(|d| d.get_temp::<(std::time::Instant, u64, SelectedEntity)>(pending_id))
         {
-            if epoch != state.trace_epoch {
+            if epoch != state.trace_epoch || state.selected != SelectedEntity::None {
                 ui.ctx().data_mut(|d| {
                     d.remove::<(std::time::Instant, u64, SelectedEntity)>(pending_id)
                 });

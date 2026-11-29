@@ -422,6 +422,13 @@ impl eframe::App for RadAirApp {
                     ui.add_space(6.0);
                 }
 
+                if self.state.view_mode != ViewMode::Treemap {
+                    ui.ctx().data_mut(|d| {
+                        d.remove::<(std::time::Instant, u64, state::SelectedEntity)>(egui::Id::new(
+                            "treemap_pending_click",
+                        ))
+                    });
+                }
                 match &self.state.product_state {
                     ProductState::Loading(prog) => {
                         let p = *prog;
