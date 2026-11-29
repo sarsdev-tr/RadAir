@@ -329,7 +329,11 @@ impl RoamingTracker {
                 });
             }
             _ if frame.kind == FrameKind::Data => {
-                if let Some(bss) = frame.bssid {
+                if let Some(bss) = frame.bssid
+                    && !self.stations.get(&sta).is_some_and(|s| {
+                        s.current_bssid.is_some() && seq.saturating_sub(s.last_seen_seq) < 256
+                    })
+                {
                     let st = self.touch_station(sta, seq);
                     if st.current_bssid.is_none() {
                         st.current_bssid = Some(bss);
