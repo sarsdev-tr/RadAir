@@ -820,7 +820,7 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
 
             ui.separator();
 
-            let body_h = ui.available_height().max(90.0);
+            let body_h = ui.available_height().max(0.0);
             let total_w = ui.available_width().max(293.0);
             let max_left = (total_w - 153.0).clamp(140.0, 560.0);
             let left_w = (total_w * 0.46).clamp(140.0, max_left);
