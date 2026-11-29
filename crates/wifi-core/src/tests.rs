@@ -2655,6 +2655,10 @@ fn enterprise_laa_multibssid_with_matching_security_does_not_trigger_evil_twin()
         &make_rsn_beacon([0x16, 0x18, 0xD6, 0x33, 0x44, 0x02], "Corp-WLAN-2", false),
         30_000,
     );
+    corp.ingest_radiotap_packet(
+        &make_rsn_beacon([0x00, 0x22, 0x33, 0x44, 0x55, 0x01], "Corp-WLAN-2", false),
+        40_000,
+    );
     let clean = corp.snapshot(None, None, &FilterQuery::default());
     assert!(
         !clean
