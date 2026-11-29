@@ -344,6 +344,8 @@ type FnPcapGetErr = unsafe extern "C" fn(*mut c_void) -> *const c_char;
 type FnPcapStatusToStr = unsafe extern "C" fn(c_int) -> *const c_char;
 type FnPcapBreakloop = unsafe extern "C" fn(*mut c_void);
 #[cfg(unix)]
+type FnPcapSetNonblock = unsafe extern "C" fn(*mut c_void, c_int, *mut c_char) -> c_int;
+#[cfg(unix)]
 type FnPcapGetSelectableFd = unsafe extern "C" fn(*mut c_void) -> c_int;
 
 struct DynPcap {
@@ -362,6 +364,8 @@ struct DynPcap {
     geterr: Option<FnPcapGetErr>,
     statustostr: Option<FnPcapStatusToStr>,
     breakloop: Option<FnPcapBreakloop>,
+    #[cfg(unix)]
+    set_nonblock: Option<FnPcapSetNonblock>,
     #[cfg(unix)]
     get_selectable_fd: Option<FnPcapGetSelectableFd>,
 }
@@ -460,6 +464,11 @@ impl DynPcap {
                     .map(|sym| *sym),
                 breakloop: lib
                     .get::<FnPcapBreakloop>(b"pcap_breakloop\0")
+                    .ok()
+                    .map(|sym| *sym),
+                #[cfg(unix)]
+                set_nonblock: lib
+                    .get::<FnPcapSetNonblock>(b"pcap_setnonblock\0")
                     .ok()
                     .map(|sym| *sym),
                 #[cfg(unix)]
@@ -1098,6 +1107,16 @@ fn pump_live_packets(
     #[cfg(not(unix))]
     let poll_fd: Option<c_int> = None;
 
+    #[cfg(unix)]
+    let nonblocking = poll_fd.is_some()
+        && pcap.set_nonblock.is_some_and(|set| {
+            let mut errbuf = [0; 256];
+            // SAFETY: the active handle and PCAP_ERRBUF_SIZE buffer are valid for this call.
+            unsafe { set(handle, 1, errbuf.as_mut_ptr()) == 0 }
+        });
+    #[cfg(unix)]
+    let mut needs_poll = !nonblocking;
+
     struct ActiveSlot {
         handle_addr: AtomicUsize,
         lock: Mutex<()>,
@@ -1136,7 +1155,7 @@ fn pump_live_packets(
     let mut disconnect_err = None;
     while !stop_flag.load(Ordering::Relaxed) {
         #[cfg(unix)]
-        if let Some(fd) = poll_fd {
+        if needs_poll && let Some(fd) = poll_fd {
             let mut pfd = PollFd {
                 fd,
                 events: 1, // POLLIN
@@ -1144,7 +1163,7 @@ fn pump_live_packets(
             };
             // SAFETY: stack `PollFd` is valid for 1 descriptor with 50ms timeout.
             let ready = unsafe { poll(&mut pfd, 1, 50) };
-            if ready == 0 {
+            if ready == 0 && !nonblocking {
                 continue;
             }
             if ready < 0
@@ -1158,6 +1177,10 @@ fn pump_live_packets(
         let mut data_ptr: *const u8 = null();
         // SAFETY: `handle` is active and `hdr_ptr`/`data_ptr` are valid stack out-pointers.
         let rc = unsafe { (pcap.next_ex)(handle, &mut hdr_ptr, &mut data_ptr) };
+        #[cfg(unix)]
+        {
+            needs_poll = !nonblocking || rc == 0;
+        }
         if rc == 1 && !hdr_ptr.is_null() && !data_ptr.is_null() {
             // SAFETY: `rc == 1` guarantees non-null `hdr_ptr` and `data_ptr` valid until the next pcap call.
             let Some((ts_us, slice)) = (unsafe { extract_pcap_packet(hdr_ptr, data_ptr) }) else {
