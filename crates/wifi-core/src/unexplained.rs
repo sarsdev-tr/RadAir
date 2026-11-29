@@ -289,8 +289,15 @@ pub fn compute_unexplained_occupancy(
         } else {
             ch.active_window_us.max(1)
         };
-        let computed_util_pct =
-            ((ch.counters.total_airtime_us as f64 / listened_us as f64) * 100.0).min(100.0) as f32;
+        let computed_util_pct = ((snap
+            .slice
+            .by_channel
+            .get(&(ch.band, ch.channel))
+            .unwrap_or(&ch.counters)
+            .total_airtime_us as f64
+            / listened_us as f64)
+            * 100.0)
+            .min(100.0) as f32;
         let signed_gap_pct = qbss_med - computed_util_pct;
         let unexplained_pct = signed_gap_pct.max(0.0);
         let conf = confidence_for_channel(&snap.quality, ch.band, ch.channel);
