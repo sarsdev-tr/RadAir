@@ -1047,10 +1047,26 @@ pub fn validate_what_if_before_after(
     after: &AnalysisSnapshot,
     provenance: ProvenanceMetadata,
     pseudo: Option<&MacPseudonymizer>,
-) -> WhatIfValidationReport {
+) -> Result<WhatIfValidationReport, String> {
     let before_maps = extract_util_maps(before, pseudo);
-    let after_maps = extract_util_maps(after, pseudo);
     let pred_pseudo = if scenario.provenance.anonymized_macs {
+        if pseudo.is_none_or(|p| p.keep_oui != scenario.provenance.keep_oui) {
+            return Err("Use the scenario's --anonymize-macs key and --keep-oui setting.".into());
+        }
+        if scenario.bssids.iter().any(|b| {
+            !before_maps
+                .bssid
+                .contains_key(&(b.band, b.channel, b.bssid.clone()))
+        }) || scenario.clients.iter().any(|c| {
+            !before_maps.client.contains_key(&(
+                c.band,
+                c.channel,
+                c.bssid.clone(),
+                c.client_mac.clone(),
+            ))
+        }) {
+            return Err("Scenario addresses do not match the before capture. Check the capture and the --anonymize-macs key.".into());
+        }
         None
     } else {
         pseudo
@@ -1061,6 +1077,7 @@ pub fn validate_what_if_before_after(
         before_maps.bssid,
         before_maps.client,
     );
+    let after_maps = extract_util_maps(after, pseudo);
     let (a_ch, a_bssid, a_cl) = (after_maps.ch, after_maps.bssid, after_maps.client);
     let mut rows = Vec::new();
     let mut ch_err_sum = 0.0f32;
@@ -1180,14 +1197,14 @@ pub fn validate_what_if_before_after(
         0.0
     };
 
-    WhatIfValidationReport {
+    Ok(WhatIfValidationReport {
         provenance,
         config: scenario.config,
         ci_low_pct: scenario.ci_low_pct,
         ci_high_pct: scenario.ci_high_pct,
         mean_channel_abs_error_pp,
         rows,
-    }
+    })
 }
 
 impl WhatIfValidationReport {
@@ -1457,7 +1474,8 @@ mod tests {
             &after_snap,
             ProvenanceMetadata::new("validate", "default", true),
             None,
-        );
+        )
+        .unwrap();
         assert!(
             report.mean_channel_abs_error_pp < 2.0,
             "expected <2.0 pp error across unequal trace lengths, got {:.2} pp",
@@ -1508,7 +1526,8 @@ mod tests {
             &after_snap,
             ProvenanceMetadata::new("validate", "default", true),
             Some(&pseudo),
-        );
+        )
+        .unwrap();
         assert!(report.mean_channel_abs_error_pp < 0.25);
         assert!(
             report
