@@ -15,6 +15,7 @@ use crate::ui::widgets::{
 const PKT_COL_WEIGHTS: [f32; 9] = [0.45, 0.75, 0.95, 1.15, 2.35, 1.05, 0.65, 1.35, 0.45];
 
 pub fn show(ui: &mut Ui, state: &mut RadAirState) {
+    state.ensure_packet_indices();
     explain_banner(ui, state.config.explain_mode, MetricHelpKey::ViewPackets);
     let total_raw = state.raw_packets.len();
     let visible_count = state.cached_packet_indices.len();

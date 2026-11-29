@@ -578,6 +578,7 @@ impl RadAirState {
             self.cached_packet_decrypt = None;
             self.raw_buffer_bytes = self.raw_buffer_bytes.saturating_sub(ev_data.len());
             self.raw_packet_meta.pop_front();
+            self.packet_indices_current = false;
             self.dropped_raw_packets = self.dropped_raw_packets.saturating_add(1);
         }
         self.raw_buffer_bytes = self.raw_buffer_bytes.saturating_add(data.len());

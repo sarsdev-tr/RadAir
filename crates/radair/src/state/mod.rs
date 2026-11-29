@@ -261,6 +261,7 @@ pub struct RadAirState {
     pub sort_column: NetworkSortColumn,
     pub sort_descending: bool,
     pub selected_packet_idx: Option<usize>,
+    packet_indices_current: bool,
     pub cached_packet_indices: Vec<usize>,
 
     pub filter_text: String,
@@ -400,6 +401,7 @@ impl RadAirState {
             sort_column: NetworkSortColumn::Airtime,
             sort_descending: true,
             selected_packet_idx: None,
+            packet_indices_current: false,
             cached_packet_indices: Vec::new(),
             filter_text: String::new(),
             filter_dirty: false,
@@ -729,6 +731,14 @@ impl RadAirState {
         self.cached_network_rows = None;
         self.filter_dirty = false;
         self.filter_dirty_since = None;
+        self.packet_indices_current = false;
+    }
+
+    pub(crate) fn ensure_packet_indices(&mut self) {
+        if self.packet_indices_current {
+            return;
+        }
+        self.packet_indices_current = true;
         self.cached_packet_indices = self.matching_packet_indices();
         if let Some(sel) = self.selected_packet_idx {
             if !self.cached_packet_indices.contains(&sel) {
@@ -1070,6 +1080,7 @@ impl RadAirState {
     /// Moves selection forward or backward across the active view's entity list.
     pub fn step_selection(&mut self, delta: isize) {
         if self.view_mode == ViewMode::Packets {
+            self.ensure_packet_indices();
             if self.cached_packet_indices.is_empty() {
                 return;
             }
