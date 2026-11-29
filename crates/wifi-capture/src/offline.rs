@@ -1652,17 +1652,6 @@ mod tests {
         })
         .unwrap();
 
-        let err_sender = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(260));
-            let _ = tx.send(CaptureEvent::Error(ActionableCaptureError {
-                what_happened: "USB adapter unplugged.".into(),
-                why_it_happened: "Simulated disconnect on interval 1.".into(),
-                what_to_do_next: "Reconnect adapter.".into(),
-                can_fallback_to_offline: false,
-                requires_elevation: false,
-            }));
-        });
-
         let mut seen_intervals = Vec::new();
         let res = run_sensor_stream_from_receiver(
             &rx,
@@ -1672,10 +1661,17 @@ mod tests {
             wifi_core::FcsFilterMode::AcceptValidOnly,
             |idx, az, _| {
                 seen_intervals.push((idx, az.store.total_seen_packets));
+                tx.send(CaptureEvent::Error(ActionableCaptureError {
+                    what_happened: "USB adapter unplugged.".into(),
+                    why_it_happened: "Simulated disconnect on interval 1.".into(),
+                    what_to_do_next: "Reconnect adapter.".into(),
+                    can_fallback_to_offline: false,
+                    requires_elevation: false,
+                }))
+                .unwrap();
                 Ok(true)
             },
         );
-        let _ = err_sender.join();
         assert_eq!(seen_intervals, vec![(0, 1)]);
         let err = res.expect_err("interval 1 error must propagate instead of returning Ok(())");
         assert!(err.what_happened.contains("USB adapter unplugged"));
@@ -1703,21 +1699,9 @@ mod tests {
         })
         .unwrap();
 
-        // Interval 1 gets no switch and only one late packet after 140 ms of silence.
-        let late_sender = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(340));
-            let _ = tx.send(CaptureEvent::Packet {
-                ts_us: crate::now_us(),
-                data: rt_ack,
-            });
-            std::thread::sleep(Duration::from_millis(80));
-            let _ = tx.send(CaptureEvent::Completed {
-                total_packets: 2,
-                duration_ms: 420,
-            });
-        });
-
-        let mut interval_dwells = Vec::new();
+        // Queue the second interval's events only after the first interval closes.
+        let mut late_packet_us = 0;
+        let mut intervals = 0;
         run_sensor_stream_from_receiver(
             &rx,
             &stop,
@@ -1725,24 +1709,33 @@ mod tests {
             Some(2),
             wifi_core::FcsFilterMode::AcceptValidOnly,
             |idx, az, _| {
-                let total_dwell_us: u64 = az
-                    .dwell_segments
-                    .iter()
-                    .filter(|s| s.ok && s.channel == 36)
-                    .map(|s| s.end_ts_us.saturating_sub(s.start_ts_us))
-                    .sum();
-                interval_dwells.push((idx, total_dwell_us));
+                intervals += 1;
+                if idx == 0 {
+                    late_packet_us = crate::now_us() + 60_000_000;
+                    tx.send(CaptureEvent::Packet {
+                        ts_us: late_packet_us,
+                        data: rt_ack.clone(),
+                    })
+                    .unwrap();
+                    tx.send(CaptureEvent::Completed {
+                        total_packets: 2,
+                        duration_ms: 0,
+                    })
+                    .unwrap();
+                } else {
+                    assert_eq!(az.store.total_seen_packets, 1);
+                    let dwell = az
+                        .dwell_segments
+                        .iter()
+                        .find(|s| s.ok && s.channel == 36)
+                        .unwrap();
+                    assert!(dwell.start_ts_us < late_packet_us);
+                    assert_eq!(dwell.end_ts_us, late_packet_us);
+                }
                 Ok(true)
             },
         )
         .expect("two intervals succeed");
-        let _ = late_sender.join();
-
-        assert_eq!(interval_dwells.len(), 2);
-        assert!(
-            interval_dwells[1].1 >= 120_000,
-            "interval 1 should include quiet time before the late packet, got {} us",
-            interval_dwells[1].1
-        );
+        assert_eq!(intervals, 2);
     }
 }
