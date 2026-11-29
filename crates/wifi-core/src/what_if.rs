@@ -107,9 +107,6 @@ pub struct WhatIfResult {
 /// double-counting beacon, 802.11b, or retry reductions and without integer underflow.
 fn apply_counter_savings(c: &mut AirtimeCounters, cfg: &WhatIfConfig) -> u64 {
     let original_total = c.total_airtime_us;
-    if original_total == 0 {
-        return 0;
-    }
 
     // 1. Beacon interval multiplier savings (separated cleanly between OFDM/HT and 11b beacons)
     let mult = u64::from(cfg.beacon_interval_multiplier.max(1));
@@ -234,7 +231,13 @@ fn apply_counter_savings(c: &mut AirtimeCounters, cfg: &WhatIfConfig) -> u64 {
         let cap = cap.clamp(0.0, 100.0);
         let cur_retry = c.retry_pct();
         if cur_retry > cap && cur_retry > 0.0 {
-            let frac = f64::from((cur_retry - cap) / cur_retry).clamp(0.0, 1.0);
+            let non_retries = c.packet_count.saturating_sub(c.retry_count);
+            let cap = f64::from(cap);
+            let retained = (non_retries as f64 * cap / (100.0 - cap)).floor() as u64;
+            let count_cut = c.retry_count.saturating_sub(retained).min(c.packet_count);
+            let frac = count_cut as f64 / c.retry_count as f64;
+            c.retry_count -= count_cut;
+            c.packet_count -= count_cut;
             let eligible_retry = c.retry_airtime_us.min(c.total_airtime_us);
             let saved_retry = ((eligible_retry as f64) * frac).round() as u64;
             let saved_retry = saved_retry.min(c.total_airtime_us).min(c.retry_airtime_us);
@@ -255,11 +258,6 @@ fn apply_counter_savings(c: &mut AirtimeCounters, cfg: &WhatIfConfig) -> u64 {
                     .min(c.data_airtime_us);
 
                 let actual_cut = mgmt_r_cut + ctrl_r_cut + data_r_cut;
-                let count_cut = (((c.retry_count as f64) * frac).round() as u64)
-                    .min(c.retry_count)
-                    .min(c.packet_count);
-                c.retry_count = c.retry_count.saturating_sub(count_cut);
-                c.packet_count = c.packet_count.saturating_sub(count_cut);
                 c.mgmt_retry_airtime_us = c.mgmt_retry_airtime_us.saturating_sub(mgmt_r_cut);
                 c.ctrl_retry_airtime_us = c.ctrl_retry_airtime_us.saturating_sub(ctrl_r_cut);
                 c.retry_airtime_us = c.retry_airtime_us.saturating_sub(actual_cut);
@@ -1360,6 +1358,23 @@ mod tests {
     use crate::model::{FcsFilterMode, MacAddr};
     use crate::synth_pcap::{SynthPhy, SynthRadio, build_radiotap_frame};
     use crate::{CaptureAnalyzer, FilterQuery};
+
+    #[test]
+    fn retry_cap_uses_remaining_packet_count() {
+        let mut counters = AirtimeCounters {
+            packet_count: 100,
+            retry_count: 50,
+            ..Default::default()
+        };
+        apply_counter_savings(
+            &mut counters,
+            &WhatIfConfig {
+                retry_cap_pct: Some(10.0),
+                ..Default::default()
+            },
+        );
+        assert_eq!((counters.retry_count, counters.packet_count), (5, 55));
+    }
 
     fn build_11b_trace(duration_s: u64, beacons_per_sec: u64, use_ofdm: bool) -> CaptureAnalyzer {
         let mut az = CaptureAnalyzer::new(FcsFilterMode::AcceptValidOnly);
