@@ -1,6 +1,6 @@
-# RadAir `v0.4.2` consolidated cross-platform and field test report
+# RadAir `v0.4.3` consolidated cross-platform and field test report
 
-This standalone, GitHub-ready verification report consolidates **all offline, desktop GUI, live monitor-mode, competitor benchmark, and residential over-the-air field tests** executed across **Linux (`x86_64`)**, **Windows 11 (`AMD64`)**, and **macOS Sequoia (`arm64`, Apple M2)**. (Platform GUI/field hardware runs below retain their verified `v0.1.0-beta.1` measurements alongside updated `v0.4.2` workspace, UI smoke, CI gates, and Linux `MT7612U` live runs.)
+This standalone, GitHub-ready verification report consolidates **all offline, desktop GUI, live monitor-mode, competitor benchmark, and residential over-the-air field tests** executed across **Linux (`x86_64`)**, **Windows 11 (`AMD64`)**, and **macOS Sequoia (`arm64`, Apple M2)**. (Platform GUI/field hardware runs below retain their verified `v0.1.0-beta.1` measurements alongside updated `v0.4.3` workspace, UI smoke, CI gates, and Linux `MT7612U` live runs.)
 
 > **Privacy & Reproducibility Guarantee:** All live residential captures (`86,591` frames on Linux `MT7612U`) were analyzed with `--anonymize-macs radair-field-2026 --keep-oui --deterministic`. No real household/neighbor SSIDs or un-anonymized individual MAC addresses appear anywhere in this document or repository.
 
@@ -10,7 +10,7 @@ This standalone, GitHub-ready verification report consolidates **all offline, de
 
 | Verification Domain | Status | Primary Evidence |
 | :--- | :---: | :--- |
-| **Workspace Tests & Lints** | **PASS** | **`199 / 199`** unit, UI smoke (`1440x860`, `1024x640`, `1024x260`), seeded adversarial smoke, & golden CLI tests across workspace binaries (`0` failed, `0` ignored); `0` Clippy warnings (Linux + `x86_64-pc-windows-gnu`); `0` rustdoc warnings |
+| **Workspace Tests & Lints** | **PASS** | **`208 / 208`** unit, UI smoke (`1440x860`, `1024x640`, `1024x260`), seeded adversarial smoke, & golden CLI tests across workspace binaries (`0` failed, `0` ignored); `0` Clippy warnings (Linux + `x86_64-pc-windows-gnu`); `0` rustdoc warnings |
 | **License & Distribution Hygiene** | **PASS** | `GPL-3.0-or-later`, **`383`** workspace/third-party packages audited (`LICENSE AUDIT PASSED`), strict ASCII docs/scripts, `0` privacy leaks |
 | **Airtime Calibration (`tshark 4.2.2` & `4.6.10`)** | **PASS** | `sample_capture.pcapng` (`3,156` frames): Linux TShark 4.2.2 MAE of `0.00 us` for `11a` and `11b`, and `6.00 us` for `11n`; What-If **`0.01 pp`** error; Vendor-IE **`0.00%` static FPR** |
 | **Linux Live Monitor (`MT7612U`)** | **VERIFIED** | `v0.2.1` `wlx90de80b6a540` `pkexec` `--hop all` (`131` frames, `8` CHs) + `radair-sensor` `--hop 5g` (`2x4 s`, `403` frames); `CH 6`/`CH 36` `9.9-13.9 MiB` RSS, `<0.2 s` CPU; automatic `managed` restoration |
@@ -96,6 +96,11 @@ Anonymized over-the-air residential captures on Linux `MT7612U` (`86,591` frames
 ---
 
 ## 7. Release fixes and unverified hardware scope
+
+### Fixes verified for `v0.4.3` (`208 / 208` workspace tests)
+1. Live, remote, and sensor capture (`wifi-capture`, `radair-sensor`): Evaluated exact worker `sudoers` rules in `live.rs`, added HT40 sideband selection and Linux width fallback reporting, drained buffered libpcap packets before `poll()`, preserved the `1200ms` SSH teardown wait and isolated remote `iw` hopper output, surfaced partial remote sensor failures in `run_multi_remote_sensor_capture`, rejected duplicate `capture-multi` interfaces, seeded fixed-channel sensor dwell from each interval boundary in `run_sensor_stream_from_receiver`, and skipped timestamp-less JSONL objects in `radair trend`.
+2. Core PHY, decryption, and analytics (`wifi-core`, `wifi-oui`): Retained counters for channel-less captures, matched virtual AP prefixes against each burned-in physical radio, computed `--retry-cap` against remaining frames, ignored invalid dwell intervals and compared QBSS against channel-wide airtime in `compute_unexplained_occupancy`, accepted `Secure=1` EAPOL M2 key renewals and deduplicated multicast GTK attempts, stopped mapping `PRE_FEC_PAD` to HE packet extension duration while reading Radiotap bitmaps as fixed-size words without per-packet `Vec` allocations, evicted oldest baselines at `MAX_SEQ_TRACKERS`, excluded bad-FCS beacons from merge alignment while clamping output timestamps to `u64::MAX / 1_000`, preserved capture host CSV headers, and accepted full-length CIDR OUI overrides.
+3. Desktop UI, headless CLI, scripts, and CI (`radair`, `scripts/`, `.github/`): Waited for live adapter teardown before restart, rebuilt packet indices on demand, aligned `!warn:any` and `!wids:any` across views and exports, bounded packet detail, station cluster, timeline, and RSSI widgets, cleared deferred treemap clicks, rejected frame-level filters on summary commands and anonymized MAC filters in `radair validate`, isolated primary-channel busy time in `scripts/ap_survey_logger.sh`, drained verbose benchmark output in `scripts/bench_competitors.py`, and pinned GitHub Actions by commit SHA in `.github/workflows/release.yml`.
 
 ### Fixes verified for `v0.4.2` (`199 / 199` workspace tests)
 1. Remote SSH watchdog and `sudoers` precedence (`wifi-capture`): Duplicated SSH stdin onto descriptor `3` (`exec 3<&0`), closed descriptor `3` in `tcpdump` and hopper subshells (`3<&-`), switched watchdog reads to `cat <&3`, cleared traps inside `cleanup()`, passed `ssh -T`, increased teardown timeout to `1200ms`, added a live Unix shell watchdog regression test, and fixed `sudo_list_grants_nopass_for_exe` to apply `sudoers` last-match-wins semantics.
