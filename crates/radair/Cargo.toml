@@ -23,6 +23,8 @@ name = "radair-sensor"
 path = "src/sensor_bin.rs"
 
 [dependencies]
+same-file = "1"
+tempfile = "3"
 wifi-oui = { path = "../wifi-oui" }
 wifi-core = { path = "../wifi-core" }
 wifi-capture = { path = "../wifi-capture" }
