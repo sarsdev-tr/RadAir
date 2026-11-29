@@ -39,6 +39,23 @@ Key takeaways:
 
 ---
 
+### Merge memory and runtime on Linux (2026-11-30)
+
+The table shows medians from three runs on Linux x86_64 with Rust 1.100.0 release builds. Each merge run rewrote one `bench-gen` capture to PCAPNG. The before and after RadAir outputs matched byte for byte.
+
+| Workload | RadAir before (`01450c6`) | RadAir after | Mergecap 4.2.2 |
+| --- | ---: | ---: | ---: |
+| 100,000 frames, 102.0 MiB | 0.36 s / 133.8 MiB | 0.27 s / 38.4 MiB | |
+| 1,000,000 frames, 1020.4 MiB | 3.42 s / 1259.9 MiB | 3.08 s / 257.9 MiB | 1.54 s / 7.2 MiB |
+
+Each cell gives wall time and peak RSS from `/usr/bin/time`. To repeat the test, generate an input with `radair bench-gen --frames 1000000 --out input.pcapng`, then time `radair merge input.pcapng --out output.pcapng` and `mergecap -F pcapng -w mergecap.pcapng input.pcapng`.
+
+Mergecap was faster in this file rewrite. RadAir also parses each frame to produce adapter statistics. For multiple inputs, RadAir supports beacon-based clock alignment and cross-adapter deduplication. The rewrite timings cover one input.
+
+On the 100,000-frame trace, `radair frames --format csv --deterministic` took 0.76 s and 23.9 MiB peak RSS. The eight-field TShark export configured in the benchmark script took 4.07 s and 153.9 MiB. The CSV schemas differ.
+
+---
+
 ## 2. Live Desktop GUI Benchmark (Linux Wayland, Windows 11, macOS M2)
 
 | Scenario | App | Linux RSS (Priv) / CPU / Idle | Windows 11 WS (Priv) / CPU / Idle | macOS M2 RSS / CPU / Idle |
