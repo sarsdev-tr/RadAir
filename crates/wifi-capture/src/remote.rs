@@ -10,9 +10,9 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
@@ -793,46 +793,24 @@ fn run_single_remote_session(
             let child_stdin = child.stdin.take();
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
-            let stdin_slot: Arc<Mutex<Option<std::process::ChildStdin>>> =
-                Arc::new(Mutex::new(child_stdin));
-            let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(Some(child)));
             let done = Arc::new(AtomicBool::new(false));
-
-            let watcher_stdin = Arc::clone(&stdin_slot);
-            let watcher_child = Arc::clone(&child_slot);
-            let watcher_stop = Arc::clone(stop_flag);
             let watcher_done = Arc::clone(&done);
+            let watcher_stop = Arc::clone(stop_flag);
             let watcher = std::thread::spawn(move || {
-                while !watcher_done.load(Ordering::Relaxed) {
-                    if watcher_stop.load(Ordering::Relaxed) {
-                        drop(
-                            watcher_stdin
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .take(),
-                        );
-                        let deadline = Instant::now() + Duration::from_millis(1200);
-                        let mut exited = false;
-                        while Instant::now() < deadline {
-                            if let Some(ref mut c) =
-                                *watcher_child.lock().unwrap_or_else(|e| e.into_inner())
-                                && c.try_wait().ok().flatten().is_some()
-                            {
-                                exited = true;
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(25));
-                        }
-                        if !exited
-                            && let Some(ref mut c) =
-                                *watcher_child.lock().unwrap_or_else(|e| e.into_inner())
-                        {
-                            let _ = c.kill();
-                        }
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
+                while !watcher_done.load(Ordering::Relaxed) && !watcher_stop.load(Ordering::Relaxed)
+                {
+                    std::thread::sleep(Duration::from_millis(25));
                 }
+                drop(child_stdin);
+                let deadline = Instant::now() + Duration::from_millis(1200);
+                while Instant::now() < deadline {
+                    if child.try_wait().ok().flatten().is_some() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                let _ = child.kill();
+                let _ = child.wait();
             });
 
             let stderr_handle = crate::spawn_bounded_stderr_reader(stderr);
@@ -856,14 +834,7 @@ fn run_single_remote_session(
             };
 
             done.store(true, Ordering::Relaxed);
-            drop(stdin_slot.lock().unwrap_or_else(|e| e.into_inner()).take());
             let _ = watcher.join();
-            if let Some(ref mut c) = *child_slot.lock().unwrap_or_else(|e| e.into_inner()) {
-                if c.try_wait().ok().flatten().is_none() {
-                    let _ = c.kill();
-                }
-                let _ = c.wait();
-            }
             let stderr_text = stderr_handle
                 .and_then(|h| h.join().ok())
                 .unwrap_or_default()
