@@ -543,39 +543,47 @@ fn show_stations_and_clusters(ui: &mut Ui, state: &mut RadAirState) {
                     );
                 });
                 ui.add_space(4.0);
-                for cl in clusters {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "[{}] {} MACs ({} LAA)",
-                                cl.fingerprint,
-                                cl.macs.len(),
-                                cl.randomized_count
-                            ))
-                            .monospace()
-                            .size(11.0)
-                            .color(ThemeTokens::ACCENT_PRIMARY),
-                        );
-                        if !cl.shared_probed_ssids.is_empty() {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Probed: {}",
-                                    cl.shared_probed_ssids.join(", ")
-                                ))
-                                .monospace()
-                                .size(11.0)
-                                .color(ThemeTokens::TEXT_PRIMARY),
-                            );
-                        }
-                        for &mac in &cl.macs {
-                            if industrial_button(ui, &mac.to_string(), selected_mac == Some(mac))
-                                .clicked()
-                            {
-                                clicked_cluster_mac = Some(mac);
-                            }
+                egui::ScrollArea::vertical()
+                    .id_salt("ie_clusters_scroll")
+                    .max_height(130.0)
+                    .show(ui, |ui| {
+                        for cl in clusters {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "[{}] {} MACs ({} LAA)",
+                                        cl.fingerprint,
+                                        cl.macs.len(),
+                                        cl.randomized_count
+                                    ))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(ThemeTokens::ACCENT_PRIMARY),
+                                );
+                                if !cl.shared_probed_ssids.is_empty() {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Probed: {}",
+                                            cl.shared_probed_ssids.join(", ")
+                                        ))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(ThemeTokens::TEXT_PRIMARY),
+                                    );
+                                }
+                                for &mac in cl.macs.iter().take(8) {
+                                    if industrial_button(ui, &mac.to_string(), selected_mac == Some(mac))
+                                        .clicked()
+                                    {
+                                        clicked_cluster_mac = Some(mac);
+                                    }
+                                }
+                                if cl.macs.len() > 8 {
+                                    ui.label(format!("+{} more in Stations", cl.macs.len() - 8));
+                                }
+                            });
                         }
                     });
-                }
             });
         ui.add_space(6.0);
     }
