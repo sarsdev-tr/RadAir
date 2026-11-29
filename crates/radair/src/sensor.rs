@@ -81,16 +81,6 @@ fn parse_md_or_json(val: &str, cmd: &str) -> Result<bool, String> {
     }
 }
 
-fn write_text_output_file(path: &Path, label: &str, content: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| format!("Failed creating output dir: {e}"))?;
-    }
-    std::fs::write(path, content)
-        .map_err(|e| format!("Failed writing {label} '{}': {e}", path.display()))
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SensorCliArgs {
     pub iface: String,
@@ -848,7 +838,8 @@ pub fn execute_trend(args: &TrendCliArgs) -> Result<String, String> {
     };
 
     if let Some(ref p) = args.out_path {
-        write_text_output_file(p, "trend report", &out_text)?;
+        let inputs: Vec<_> = files.iter().map(PathBuf::as_path).collect();
+        crate::output::write_output_file(p, &out_text, &inputs)?;
     }
     Ok(out_text)
 }
