@@ -6,7 +6,7 @@
 
 ## 1. Per-Frame PHY Airtime vs. Wireshark (`tshark 4.2.2`)
 
-Tooling: [`scripts/compare_wireshark.py`](../scripts/compare_wireshark.py) joining `radair frames --format csv` against `tshark -e wlan_radio.duration -e wlan_radio.preamble -e radiotap.ampdu.reference` on `frame.number`.
+[`scripts/compare_wireshark.py`](../scripts/compare_wireshark.py) matches frame numbers from `radair frames --format csv` with duration and preamble fields from `tshark`. It groups aggregate frames using the A-MPDU reference from RadAir.
 
 ### A. Built-in Sample Capture (`assets/sample_capture.pcapng`, 3,156 frames)
 
