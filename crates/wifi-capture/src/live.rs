@@ -1742,11 +1742,11 @@ pub(crate) fn sudo_list_grants_nopass_for_exe(list_stdout: &str, exe: &std::path
     let mut granted = false;
     for raw_line in list_stdout.lines() {
         let trimmed = raw_line.trim();
-        let runas_ok = trimmed.starts_with("(ALL") || trimmed.starts_with("(root");
-        let Some((_, after_runas)) = trimmed.split_once(')') else {
+        let Some((runas, after_runas)) = trimmed.split_once(')') else {
             continue;
         };
-        if !runas_ok {
+        let user = runas.split(':').next().unwrap_or("").trim();
+        if !matches!(user, "(ALL" | "(root") {
             continue;
         }
         let mut nopass_active = false;
@@ -1771,7 +1771,7 @@ pub(crate) fn sudo_list_grants_nopass_for_exe(list_stdout: &str, exe: &std::path
                     let trailing: Vec<&str> = toks.collect();
                     trailing.is_empty()
                         || trailing == ["*"]
-                        || trailing.first().copied() == Some("--capture-worker")
+                        || trailing == ["--capture-worker", "*"]
                 });
             if matches_exe {
                 // sudoers evaluates matching rules in order (last match wins).
@@ -1786,16 +1786,6 @@ pub(crate) fn sudo_list_grants_nopass_for_exe(list_stdout: &str, exe: &std::path
 fn can_run_sudo_nopass(sudo_bin: &str, exe: &std::path::Path) -> bool {
     use std::process::{Command, Stdio};
 
-    if Command::new(sudo_bin)
-        .args(["-n", "true"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-    {
-        return true;
-    }
     let Ok(out) = Command::new(sudo_bin)
         .args(["-n", "-l"])
         .stdin(Stdio::null())
