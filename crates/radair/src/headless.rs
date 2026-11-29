@@ -1841,4 +1841,56 @@ mod tests {
             "filter_dsl header comment should anonymize MACs"
         );
     }
+
+    #[test]
+    fn summary_commands_reject_frame_filters_and_validate_rejects_anonymized_mac_filters() {
+        for bad_filter in [
+            "subtype:deauth",
+            "type:mgmt",
+            "decrypted:true",
+            "sta:00:11:22:33:44:55",
+        ] {
+            let args =
+                parse_analyze_args(&["--sample".into(), "--filter".into(), bad_filter.into()])
+                    .expect("parse analyze args");
+            let err = execute_analyze(&args).expect_err("summary must reject frame filter");
+            assert!(
+                err.contains("frames"),
+                "expected frames hint for {bad_filter}, got: {err}"
+            );
+        }
+
+        let scen_path = std::env::temp_dir().join(format!(
+            "radair_anon_validate_test_{}.json",
+            std::process::id()
+        ));
+        let whatif_args = WhatIfCliArgs {
+            input: "--sample".into(),
+            disable_11b: true,
+            retry_cap_pct: None,
+            beacon_mult: 1,
+            filter: Some("bssid:AA:BB:CC:DD:EE:01".into()),
+            out_path: Some(scen_path.clone()),
+            anonymize_key: Some("secret-key".into()),
+            keep_oui: false,
+            deterministic: true,
+        };
+        let _ = execute_whatif(&whatif_args).expect("write anonymized scenario");
+
+        let validate_args = ValidateCliArgs {
+            scenario_path: scen_path.clone(),
+            before: "--sample".into(),
+            after: "--sample".into(),
+            format: HeadlessFormat::Json,
+            out_path: None,
+            anonymize_key: Some("secret-key".into()),
+            keep_oui: false,
+            deterministic: true,
+            no_header_comments: true,
+        };
+        let err = execute_validate(&validate_args)
+            .expect_err("validate must reject anonymized scenario with MAC filter");
+        assert!(err.contains("anonymized MAC"));
+        let _ = std::fs::remove_file(&scen_path);
+    }
 }
