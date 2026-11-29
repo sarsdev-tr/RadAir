@@ -221,7 +221,7 @@ pub fn run_multi_local_capture(
     });
 
     // Combine any generated dwell logs cleanly before removing temporary files.
-    if merge_res.is_ok() {
+    let merge_res = merge_res.and_then(|report| {
         let mut combined_dwells = Vec::new();
         for (p, _) in &temp_paths {
             let sidecar = offline::dwell_sidecar_path(p);
@@ -231,10 +231,16 @@ pub fn run_multi_local_capture(
         }
         if !combined_dwells.is_empty() {
             combined_dwells.sort_by_key(|s| (s.start_ts_us, s.channel));
-            let _ =
-                offline::write_dwell_csv(&offline::dwell_sidecar_path(out_path), &combined_dwells);
+            let mut inputs: Vec<_> = merge_sources.iter().map(|s| s.path.as_path()).collect();
+            inputs.push(out_path);
+            offline::write_dwell_csv_with_inputs(
+                &offline::dwell_sidecar_path(out_path),
+                &combined_dwells,
+                &inputs,
+            )?;
         }
-    }
+        Ok(report)
+    });
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
     merge_res

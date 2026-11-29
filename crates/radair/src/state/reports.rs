@@ -82,18 +82,59 @@ impl RadAirState {
         prov
     }
 
+    fn write_export<T>(
+        &self,
+        path: &std::path::Path,
+        write: impl FnOnce(&std::fs::File) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let ring_files = self
+            .ring_writer
+            .as_ref()
+            .map(|w| w.retained_files())
+            .unwrap_or_default();
+        let captures = self
+            .source_path
+            .iter()
+            .chain(self.diff_target_path.iter())
+            .chain(&ring_files);
+        let sidecars: Vec<_> = captures
+            .clone()
+            .map(|p| offline::dwell_sidecar_path(p))
+            .collect();
+        let inputs: Vec<_> = captures.chain(&sidecars).map(|p| p.as_path()).collect();
+        wifi_core::output::write_capture_output(path, &inputs, write)
+    }
+
+    fn write_text_export(&self, path: &std::path::Path, text: &str) -> Result<(), String> {
+        use std::io::Write;
+        self.write_export(path, |mut file| {
+            file.write_all(text.as_bytes()).map_err(|e| e.to_string())
+        })
+    }
+
     /// Exports packets matching the active time-range, FCS filter, and `FilterQuery` to `path`.
     pub fn export_filtered_pcapng_to_path(
         &self,
         path: &std::path::Path,
     ) -> Result<usize, ActionableCaptureError> {
         let indices = self.matching_packet_indices();
-        offline::export_packet_slices_to_pcapng(
-            path,
-            indices
-                .into_iter()
-                .filter_map(|idx| self.raw_packets.get(idx).map(|(ts, d)| (*ts, d.as_slice()))),
-        )
+        self.write_export(path, |file| {
+            offline::write_packet_slices_to_pcapng(
+                file,
+                indices
+                    .into_iter()
+                    .filter_map(|idx| self.raw_packets.get(idx).map(|(ts, d)| (*ts, d.as_slice()))),
+                &offline::build_write_metadata(None),
+            )
+            .map_err(|e| e.to_string())
+        })
+        .map_err(|why| ActionableCaptureError {
+            what_happened: "Could not export filtered capture.".into(),
+            why_it_happened: why,
+            what_to_do_next: "Choose a writable output separate from the open captures.".into(),
+            can_fallback_to_offline: false,
+            requires_elevation: false,
+        })
     }
 
     pub fn export_filtered_pcapng(&mut self) {
@@ -139,15 +180,7 @@ impl RadAirState {
         path: &std::path::Path,
         opts: &ReportExportOptions,
     ) -> Result<(), String> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create directory: {e}"))?;
-        }
-        let json = self.build_what_if_scenario_json(opts);
-        std::fs::write(path, json)
-            .map_err(|e| format!("Failed to write scenario JSON '{}': {e}", path.display()))
+        self.write_text_export(path, &self.build_what_if_scenario_json(opts))
     }
 
     /// Opens a file dialog to save the active What-If scenario JSON.
@@ -290,13 +323,14 @@ impl RadAirState {
             .save_file()
         {
             let opts = ReportExportOptions::default();
-            let res = std::fs::File::create(&path).and_then(|file| {
+            let res = self.write_export(&path, |file| {
                 let mut writer = std::io::BufWriter::new(file);
                 if jsonl {
                     self.write_vendor_ie_jsonl(&mut writer, &opts)
                 } else {
                     self.write_vendor_ie_csv(&mut writer, &opts)
                 }
+                .map_err(|e| e.to_string())
             });
             match res {
                 Ok(()) => {
@@ -1073,7 +1107,7 @@ impl RadAirState {
                 "csv" => self.build_audit_report_csv(),
                 _ => self.build_audit_report_html(),
             };
-            match std::fs::write(&path, content) {
+            match self.write_text_export(&path, &content) {
                 Ok(()) => {
                     self.status_notice =
                         Some(format!("Audit report exported -> {}", path.display()));
@@ -1098,7 +1132,7 @@ impl RadAirState {
         {
             let after_label = self.diff_target_label.as_deref().unwrap_or("After Trace");
             let content = report.to_markdown(&self.source_label, after_label);
-            match std::fs::write(&path, content) {
+            match self.write_text_export(&path, &content) {
                 Ok(()) => {
                     self.status_notice =
                         Some(format!("Diff report exported -> {}", path.display()));

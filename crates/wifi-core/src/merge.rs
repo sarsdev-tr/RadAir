@@ -221,6 +221,17 @@ pub fn merge_pcapng_files(
         return Err("At least one input capture is required for 'merge'.".into());
     }
 
+    let inputs: Vec<_> = sources.iter().map(|source| source.path.as_path()).collect();
+    crate::output::write_capture_output(out_path, &inputs, |file| {
+        merge_into(sources, file, dedup_window_us)
+    })
+}
+
+fn merge_into(
+    sources: &[MergeSourceSpec],
+    out_file: &File,
+    dedup_window_us: u64,
+) -> Result<MergeReport, String> {
     let mut per_adapter_pkts: Vec<Vec<LoadedPacket>> = Vec::with_capacity(sources.len());
     let mut per_adapter_loss: Vec<SequenceLossTracker> = Vec::with_capacity(sources.len());
     for (idx, spec) in sources.iter().enumerate() {
@@ -298,18 +309,6 @@ pub fn merge_pcapng_files(
 
     all_pkts.sort_by_key(|p| (p.aligned_ts_us, p.adapter_idx, p.seq_in_adapter));
 
-    if let Some(parent) = out_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create output directory: {e}"))?;
-    }
-    let out_file = File::create(out_path).map_err(|e| {
-        format!(
-            "Failed to create merged PCAPNG '{}': {e}",
-            out_path.display()
-        )
-    })?;
     let mut shb = SectionHeaderBlock::default();
     shb.options
         .push(SectionHeaderOption::UserApplication(Cow::Owned(format!(
@@ -453,6 +452,39 @@ mod tests {
                 options: vec![],
             };
             w.write_block(&epb.into_block()).expect("epb");
+        }
+    }
+
+    #[test]
+    fn merge_preserves_each_input_and_its_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let sources = ["first", "second"].map(|name| MergeSourceSpec {
+            path: dir.path().join(name),
+            adapter_name: name.into(),
+        });
+        for source in &sources {
+            write_pcapng_pkts(&source.path, &[]);
+        }
+        for source in &sources {
+            let original = std::fs::read(&source.path).unwrap();
+            let hard = source.path.with_extension("hard");
+            std::fs::hard_link(&source.path, &hard).unwrap();
+            let check = |path: &Path| {
+                assert!(
+                    merge_pcapng_files(&sources, path, 0)
+                        .unwrap_err()
+                        .contains("same file")
+                );
+                assert_eq!(std::fs::read(path).unwrap(), original);
+            };
+            check(&source.path);
+            check(&hard);
+            #[cfg(unix)]
+            {
+                let link = source.path.with_extension("link");
+                std::os::unix::fs::symlink(&source.path, &link).unwrap();
+                check(&link);
+            }
         }
     }
 

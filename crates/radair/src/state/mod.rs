@@ -228,6 +228,8 @@ pub struct RadAirState {
     pub fcs_mode: FcsFilterMode,
     pub source_label: String,
     pub(crate) source_kind: SourceKind,
+    pub(crate) source_path: Option<PathBuf>,
+    diff_target_path: Option<PathBuf>,
     pub last_file_metadata: Option<offline::CaptureFileMetadata>,
     pub is_live_capturing: bool,
     pub is_stopping_live: bool,
@@ -369,6 +371,8 @@ impl RadAirState {
             fcs_mode: FcsFilterMode::AcceptValidOnly,
             source_label: String::from("No source selected"),
             source_kind: SourceKind::Empty,
+            source_path: None,
+            diff_target_path: None,
             last_file_metadata: None,
             is_live_capturing: false,
             is_stopping_live: false,
@@ -588,6 +592,7 @@ impl RadAirState {
                     .into(),
             );
         }
+        self.diff_target_path = Some(path.to_owned());
         let path_owned = path.to_path_buf();
         let baseline = self.snapshot.clone();
         let mut analyzer = self.make_configured_analyzer(self.fcs_mode);
@@ -646,6 +651,7 @@ impl RadAirState {
     }
 
     pub fn compare_against_sample(&mut self) {
+        self.diff_target_path = None;
         self.cancel_diff_worker();
         let bytes = wifi_core::synth_pcap::generate_sample_pcapng_bytes();
         match wifi_core::extract_raw_packets_from_bytes(&bytes) {

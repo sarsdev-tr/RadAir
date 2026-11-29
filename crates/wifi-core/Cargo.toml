@@ -9,6 +9,8 @@ repository.workspace = true
 description = "Pure Rust IEEE 802.11 parser, Airtime engine, TimeBucket TreeMap and 0xDD Detective core"
 
 [dependencies]
+same-file = "1"
+tempfile = "3"
 wifi-oui = { path = "../wifi-oui" }
 pcap-file = "2.0"
 thiserror = "2.0"

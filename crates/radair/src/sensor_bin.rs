@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! GUI-free RadAir headless sensor binary (`radair-sensor`) suitable for Raspberry Pi / Linux NOC.
 
-mod output;
 mod sensor;
 
 fn print_help() {

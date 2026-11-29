@@ -2,9 +2,9 @@
 //! Headless CLI automation (`analyze`, `diff`, `frames`, `qbss`, `timeline`, `unexplained`,
 //! `whatif`, `validate`, `vendor-ie`) without spawning a GUI window.
 
-use crate::output::{write_capture_output, write_output_file};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use wifi_core::output::write_capture_output;
 
 use wifi_core::filter::FilterPredicate;
 use wifi_core::{
@@ -16,6 +16,19 @@ use wifi_core::{
 };
 
 use crate::state::{RadAirState, ReportExportOptions};
+
+fn write_output_file(path: &Path, body: &str, inputs: &[&Path]) -> Result<(), String> {
+    let sidecars: Vec<_> = inputs
+        .iter()
+        .map(|p| wifi_capture::offline::dwell_sidecar_path(p))
+        .collect();
+    let sources: Vec<_> = inputs
+        .iter()
+        .copied()
+        .chain(sidecars.iter().map(|p| p.as_path()))
+        .collect();
+    wifi_core::output::write_output_file(path, body, &sources)
+}
 
 /// Formats all headless analysis CLI usage lines for `--help`.
 pub fn usage_lines() -> &'static str {
@@ -776,6 +789,7 @@ fn load_state_sync(
     )
     .map_err(|e| format!("{}: {}", e.what_happened, e.why_it_happened))?;
 
+    state.source_path = Some(path.to_owned());
     state.last_file_metadata = Some(meta);
     state.source_label = format!("{source} ({loaded} frames)");
     if let Some(f) = filter {
@@ -1391,6 +1405,59 @@ pub fn execute_vendor_ie(args: &VendorIeCliArgs) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_exports_preserve_open_capture_and_comparison_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = synth_pcap::generate_sample_pcapng_bytes();
+        let before = dir.path().join("before.pcapng");
+        let after = dir.path().join("after.pcapng");
+        std::fs::write(&before, &bytes).unwrap();
+        std::fs::write(&after, &bytes).unwrap();
+        let mut state = load_state_sync(
+            before.to_str().unwrap(),
+            RfPolicyProfile::Default,
+            None,
+            None,
+        )
+        .unwrap();
+        state.compare_against_file(&after);
+        for source in [&before, &after] {
+            let hard = source.with_extension("hard");
+            std::fs::hard_link(source, &hard).unwrap();
+            let outputs = vec![source.clone(), hard];
+            #[cfg(unix)]
+            let outputs = {
+                let mut outputs = outputs;
+                let link = source.with_extension("link");
+                std::os::unix::fs::symlink(source, &link).unwrap();
+                outputs.push(link);
+                outputs
+            };
+            for path in outputs {
+                assert!(
+                    state
+                        .export_what_if_scenario_to_path(&path, &ReportExportOptions::default())
+                        .unwrap_err()
+                        .contains("same file")
+                );
+                assert!(
+                    state
+                        .export_filtered_pcapng_to_path(&path)
+                        .unwrap_err()
+                        .why_it_happened
+                        .contains("same file")
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            }
+        }
+        state
+            .export_what_if_scenario_to_path(
+                &dir.path().join("scenario.json"),
+                &ReportExportOptions::default(),
+            )
+            .unwrap();
+    }
 
     #[test]
     fn diff_keeps_both_inputs_when_output_is_an_alias() {

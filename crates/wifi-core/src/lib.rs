@@ -16,6 +16,7 @@ pub mod merge;
 pub mod model;
 pub mod node_tree;
 pub mod observations;
+pub mod output;
 pub mod prescription;
 pub mod provenance;
 pub mod qbss;
