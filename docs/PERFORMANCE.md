@@ -102,7 +102,7 @@ Measured by sampling the full descendant process tree (`/proc` every `0.25 s`: `
 
 ## 4. Why Memory Remains Bounded
 
-1. **Headless `radair analyze` (~34-43 MiB on 1.02 GiB):** Sets `keep_raw_packets = false` whenever `--filter` does not use `decrypted:`, avoiding raw packet retention while streaming single-pass statistics into bounded maps (`MAX_TIME_BUCKETS = 3,600`, `MAX_QBSS_SAMPLES = 250,000`, `MAX_SEQ_TRACKERS = 32,768`, `MAX_TRACKED_BSSIDS = 4,096`).
+1. Headless `radair analyze` (~34-43 MiB on 1.02 GiB) streams single-pass statistics into bounded maps (`MAX_TIME_BUCKETS = 3,600`, `MAX_QBSS_SAMPLES = 250,000`, `MAX_SEQ_TRACKERS = 32,768`, `MAX_TRACKED_BSSIDS = 4,096`) without retaining raw packet buffers (summary commands reject packet-level filters such as `decrypted:true`, which belong on `radair frames`).
 2. **Streaming `radair frames` (~40-48 MiB on 1M rows):** Streams parsed `FrameExportRow` CSV/JSONL rows directly through a `128 KiB` `BufWriter` in O(1) memory.
 3. **Interactive GUI Buffer (`256 MiB` Cap + Disk Spill):** Keeps up to `MAX_RAW_PACKETS = 250,000` (`MAX_RAW_BUFFER_BYTES = 256 MiB`) in memory for instant interactive Filter DSL queries and WPA2/WPA3 decryption before spilling evicted packets to disk via `PcapNgSpillWriter`.
 4. **Live Capture Footprint (~6-12 MiB RSS):** Headless `radair capture` and `radair-sensor` stream live Radiotap frames directly out of `libpcap` into bounded spill/interval writers without loading GUI/OpenGL stacks or Wireshark dissector tables.
