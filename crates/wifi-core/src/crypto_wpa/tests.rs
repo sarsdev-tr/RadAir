@@ -138,6 +138,20 @@ fn eapol_4way_handshake_derives_tk_and_decrypts_ccmp_payload() {
     let mut bad_rt = raw_rt.clone();
     bad_rt[8 + 26 + 8 + 2] ^= 0xFF;
     assert!(decryptor.try_decrypt_frame(&bad_rt).is_none());
+
+    // An established session can mark M2 secure during key renewal.
+    decryptor.observe_mpdu(&m1, Some(ap), Some(sta));
+    let next_nonce = [0x33; 32];
+    eapol2[17..49].copy_from_slice(&next_nonce);
+    eapol2[5..7].copy_from_slice(&0x030Au16.to_be_bytes());
+    eapol2[81..97].fill(0);
+    let next_ptk = derive_ptk(&pmk, ap, sta, &anonce, &next_nonce);
+    let next_mic = hmac_sha1(&next_ptk[..16], &eapol2);
+    eapol2[81..97].copy_from_slice(&next_mic[..16]);
+    m2.truncate(m2.len() - eapol2.len());
+    m2.extend_from_slice(&eapol2);
+    decryptor.observe_mpdu(&m2, Some(ap), Some(sta));
+    assert_eq!(decryptor.handshakes_captured, 2);
 }
 
 #[test]
