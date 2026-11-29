@@ -52,6 +52,8 @@ Each cell gives wall time and peak RSS from `/usr/bin/time`. To repeat the test,
 
 Mergecap was faster in this file rewrite. RadAir also parses each frame to produce adapter statistics. For multiple inputs, RadAir supports beacon-based clock alignment and cross-adapter deduplication. The rewrite timings cover one input.
 
+A separate three-run comparison merged two copies of a 500,000-frame trace. Before the frame-content check (`ea8c089`), the median was 2.93 s with 209.7 MiB peak RSS. With the check, it was 3.01 s with 163.1 MiB peak RSS. Both builds kept 500,000 frames and produced byte-identical captures for these inputs.
+
 On the 100,000-frame trace, `radair frames --format csv --deterministic` took 0.76 s and 23.9 MiB peak RSS. The eight-field TShark export configured in the benchmark script took 4.07 s and 153.9 MiB. The CSV schemas differ.
 
 ---
