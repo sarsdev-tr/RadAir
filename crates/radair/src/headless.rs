@@ -10,8 +10,8 @@ use wifi_core::{
     CaptureAnalyzer, FRAME_EXPORT_CSV_HEADER, FcsFilterMode, FilterQuery, FrameExportRow,
     MacPseudonymizer, ObservationSeverity, ProvenanceMetadata, RfPolicyProfile,
     UnexplainedOccupancyReport, WhatIfConfig, WhatIfScenarioReport, anonymize_macs_in_text,
-    compute_unexplained_occupancy, diff_snapshots, synth_pcap, validate_what_if_before_after,
-    write_frame_csv_row, write_frame_jsonl_row,
+    diff_snapshots, synth_pcap, validate_what_if_before_after, write_frame_csv_row,
+    write_frame_jsonl_row,
 };
 
 use crate::state::{RadAirState, ReportExportOptions};
@@ -1185,13 +1185,7 @@ fn compute_filtered_unexplained(
     state: &RadAirState,
     has_filter: bool,
 ) -> UnexplainedOccupancyReport {
-    let mut report = compute_unexplained_occupancy(
-        &state.snapshot,
-        &state.analyzer.store,
-        state.time_range_start_us,
-        state.time_range_end_us,
-        &state.analyzer.effective_dwell_segments(),
-    );
+    let mut report = state.unexplained.clone();
     if has_filter {
         let allowed_ch: std::collections::BTreeSet<(wifi_core::Band, u8)> = state
             .snapshot
