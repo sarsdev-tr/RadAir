@@ -1,4 +1,4 @@
-# radair_provenance: version=0.4.4 git_commit=untracked policy=default deterministic=true anonymized_macs=false keep_oui=false
+# radair_provenance: version=0.4.6 git_commit=untracked policy=default deterministic=true anonymized_macs=false keep_oui=false
 # radair_input: source=Sample RF Capture (3156 frames) bytes=4476228 sha256=ad131ab3c87abeda48c3b6d54896a18d91259e9d303c4c54a595c32b4594352c
 # radair_params: filter=None args=qbss --sample
 ts_us,rel_ts_us,bssid,ssid,band,channel,station_count,channel_util_raw,channel_util_pct,avail_admission_capacity
