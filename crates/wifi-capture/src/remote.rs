@@ -1029,6 +1029,10 @@ pub fn run_multi_remote_sensor_capture(
                 }
             }
             CaptureEvent::Error(err) => {
+                let _ = tx.send(CaptureEvent::Notice(format!(
+                    "Remote sensor stopped: {} {}",
+                    err.what_happened, err.why_it_happened
+                )));
                 last_err = Some(err);
             }
             CaptureEvent::Notice(msg) => {
