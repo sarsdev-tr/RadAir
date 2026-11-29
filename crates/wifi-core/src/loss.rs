@@ -56,6 +56,7 @@ pub struct ChannelDwellSegment {
 
 #[derive(Debug, Clone, Copy)]
 struct LastSeqState {
+    seen: u64,
     seq: u16,
     ch_key: (Band, u8),
     dwell_epoch: Option<usize>,
@@ -92,10 +93,13 @@ impl LossAccumulator {
     }
 }
 
+type SeqKey = (MacAddr, Option<MacAddr>, SeqCategory);
+
 /// Tracks sequence-number gaps within continuous same-channel dwell intervals and rate fallbacks.
 #[derive(Debug, Clone, Default)]
 pub struct SequenceLossTracker {
-    seq_states: BTreeMap<(MacAddr, Option<MacAddr>, SeqCategory), LastSeqState>,
+    seq_order: std::collections::BTreeSet<(u64, SeqKey)>,
+    seq_states: BTreeMap<SeqKey, LastSeqState>,
     pub overall: LossAccumulator,
     pub by_channel: BTreeMap<(Band, u8), LossAccumulator>,
     pub by_transmitter: BTreeMap<MacAddr, LossAccumulator>,
@@ -105,6 +109,7 @@ pub struct SequenceLossTracker {
 
 impl SequenceLossTracker {
     pub fn clear(&mut self) {
+        self.seq_order.clear();
         self.seq_states.clear();
         self.overall = LossAccumulator::default();
         self.by_channel.clear();
@@ -188,11 +193,6 @@ impl SequenceLossTracker {
         };
         let key = (tx, rx_key, category);
         let prev_opt = self.seq_states.get(&key).copied();
-        if prev_opt.is_none() && self.seq_states.len() >= MAX_SEQ_TRACKERS {
-            // Bounded state: still record rate totals, avoid unbounded growth.
-            return;
-        }
-
         let is_frag_continuation = frame.fragment_number.unwrap_or(0) > 0 && !frame.retry;
         let mut should_update_state = true;
         let mut delta_obs = 0u64;
@@ -236,15 +236,37 @@ impl SequenceLossTracker {
                 }
             }
         }
+        let seen = self.overall.total_frames;
+        let evicted = crate::touch_lru_map(
+            &mut self.seq_states,
+            &mut self.seq_order,
+            MAX_SEQ_TRACKERS,
+            key,
+            prev_opt.map(|p| p.seen),
+            seen,
+        );
+        if let Some((old_tx, _, _)) = evicted
+            && old_tx != tx
+            && self
+                .seq_states
+                .range((old_tx, None, SeqCategory::Management)..)
+                .next()
+                .is_none_or(|(k, _)| k.0 != old_tx)
+        {
+            self.by_transmitter.remove(&old_tx);
+        }
         if should_update_state {
             self.seq_states.insert(
                 key,
                 LastSeqState {
+                    seen,
                     seq,
                     ch_key,
                     dwell_epoch,
                 },
             );
+        } else if let Some(prev) = self.seq_states.get_mut(&key) {
+            prev.seen = seen;
         }
 
         for acc in [
