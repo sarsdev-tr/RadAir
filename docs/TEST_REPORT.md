@@ -12,7 +12,7 @@ This standalone, GitHub-ready verification report consolidates **all offline, de
 | :--- | :---: | :--- |
 | **Workspace Tests & Lints** | **PASS** | **`199 / 199`** unit, UI smoke (`1440x860`, `1024x640`, `1024x260`), seeded adversarial smoke, & golden CLI tests across workspace binaries (`0` failed, `0` ignored); `0` Clippy warnings (Linux + `x86_64-pc-windows-gnu`); `0` rustdoc warnings |
 | **License & Distribution Hygiene** | **PASS** | `GPL-3.0-or-later`, **`383`** workspace/third-party packages audited (`LICENSE AUDIT PASSED`), strict ASCII docs/scripts, `0` privacy leaks |
-| **Airtime Calibration (`tshark 4.2.2` & `4.6.10`)** | **PASS** | `sample_capture.pcapng` (`3,156` frames): **`0.00 us` MAE** (`0.00%`) across `11a`, `11b`, `11n`; What-If **`0.01 pp`** error; Vendor-IE **`0.00%` static FPR** |
+| **Airtime Calibration (`tshark 4.2.2` & `4.6.10`)** | **PASS** | `sample_capture.pcapng` (`3,156` frames): Linux TShark 4.2.2 MAE of `0.00 us` for `11a` and `11b`, and `6.00 us` for `11n`; What-If **`0.01 pp`** error; Vendor-IE **`0.00%` static FPR** |
 | **Linux Live Monitor (`MT7612U`)** | **VERIFIED** | `v0.2.1` `wlx90de80b6a540` `pkexec` `--hop all` (`131` frames, `8` CHs) + `radair-sensor` `--hop 5g` (`2x4 s`, `403` frames); `CH 6`/`CH 36` `9.9-13.9 MiB` RSS, `<0.2 s` CPU; automatic `managed` restoration |
 | **macOS Apple M2 Offline & GUI** | **VERIFIED** | `8.68 MiB` binary, **`11 / 11` PASS**, `1M` analyze `6.39-6.41 s` / `34.2-34.8 MiB` RSS, `1M` frames `~1.8x` faster & `5-6x` lighter than `tshark 4.6.10` |
 | **Windows 11 Offline & GUI** | **VERIFIED** | `9.49 MiB` standalone `.exe` (zero extra DLLs), **`9 / 9` PASS**, `1M` analyze **`6.46 s`** (`154,727` fps) / `42.1 MiB` PeakWS, GUI idle `0%` CPU |
@@ -56,11 +56,11 @@ Linux and macOS passed **`11 / 11` checks** (`tshark 4.2.2` / `4.6.10`). Windows
 | `vendor-ie --sample CSV` | `0.056-0.058 s` | `0.138 s` | `0.069-0.071 s` | Deterministic output, `rc=0` |
 | `What-If predict+validate` (`bench-gen --whatif-pair`) | `0.047 s` | `0.268 s` | `0.050 s` | `4` entities, `max_error_pp = 0.01` (`< 2.0`) |
 | `Vendor-IE FP/TP baseline` | `0.020 s` | -- | `0.023 s` | `static_fp = 0`, `mutating_tp = 2` |
-| `tshark sample PHY MAE cross-check` | `0.257 s` | -- | `0.163-0.166 s` | **`0.00 us` MAE** (`11a`, `11b`, `11n`) |
+| `tshark sample PHY MAE cross-check` | `0.257 s` | -- | `0.163-0.166 s` | Linux rerun with TShark 4.2.2 measured `0.00 us` MAE for 11a/11b and `6.00 us` for 11n |
 
 ### B. Synthetic Multi-PHY, What-If & Vendor-IE Accuracy Summary ([ACCURACY.md](ACCURACY.md))
 
-- Synthetic sample capture (`3,156` frames) matches `tshark 4.2.2` and `4.6.10` with `0.00 us` MAE across `11a`, `11b`, and `11n`, and the `6`-PHY trace (`72` frames) aligns on `11a`/`11b` (`0.00 us`), `11g` (`+6.00 us` Clause 19 signal extension), `11n` (`0.00 us` payload and non-A-MPDU MAE), `11ac` (`2.00 us` payload MAE), and `11ax` (`16` HE frames vs. blank durations in `tshark 4.2.2`).
+- On Linux, the 3,156-frame sample yielded `0.00 us` MAE for 11a/11b and `6.00 us` for 11n against TShark 4.2.2. The separate six-PHY trace (`72` frames) aligns on `11a`/`11b` (`0.00 us`), `11g` (`+6.00 us` Clause 19 signal extension), `11n` (`0.00 us` payload and non-A-MPDU MAE), `11ac` (`2.00 us` payload MAE), and `11ax` (`16` HE frames vs. blank durations in `tshark 4.2.2`).
 - What-If Before/After validation (`760`-frame pair) achieves `0.01 pp` mean channel error across `4/4` entities (`+17.32 pp` predicted vs. `+17.33 pp` measured), and the Vendor-IE `0xDD` baseline records `0/5` static false positives and `2/2` mutating detections.
 - Full per-PHY calibration tables and methodology live in [ACCURACY.md](ACCURACY.md).
 

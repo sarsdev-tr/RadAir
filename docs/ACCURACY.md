@@ -14,7 +14,9 @@
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `11a` | 2,834 | 0 | 2,834 | 0.00 | 0.00% | 0.00 | 0.00 | 0.0 (@1) | 0.00 | 0.00 |
 | `11b` | 242 | 0 | 242 | 0.00 | 0.00% | 0.00 | 0.00 | 0.0 (@2831) | 0.00 | 0.00 |
-| `11n (HT)` | 80 | 0 | 80 | 0.00 | 0.00% | 0.00 | 0.00 | 0.0 (@2859) | 0.00 | 0.00 |
+| `11n (HT)` | 80 | 0 | 80 | 6.00 | 3.26% | 6.00 | 6.00 | 6.0 (@2859) | 6.00 | 6.00 |
+
+The Linux run with TShark 4.2.2 produced the same values at `v0.4.2` and after the capture and analysis fixes. All 80 HT frames differed by 6 us.
 
 ### B. Multi-PHY Synthetic Calibration Trace (`radair bench-gen --multi-phy-out`, 72 frames)
 
