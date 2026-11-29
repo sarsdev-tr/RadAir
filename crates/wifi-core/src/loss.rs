@@ -739,4 +739,37 @@ mod tests {
         assert_eq!(tracker.overall.duplicate_retries, 1);
         assert_eq!(tracker.overall.discontinuities, 0);
     }
+
+    #[test]
+    fn evicts_oldest_sequence_baseline_at_capacity_so_new_flows_track() {
+        let mut tracker = SequenceLossTracker::default();
+        for i in 0..MAX_SEQ_TRACKERS as u32 {
+            let mac = MacAddr([
+                0x02,
+                0x00,
+                ((i >> 24) & 0xFF) as u8,
+                ((i >> 16) & 0xFF) as u8,
+                ((i >> 8) & 0xFF) as u8,
+                (i & 0xFF) as u8,
+            ]);
+            tracker.observe_frame(
+                &dummy_frame(1_000 + u64::from(i), Band::Band5Ghz, 36, mac, 10, Some(0)),
+                Some(0),
+            );
+        }
+        assert_eq!(tracker.seq_states.len(), MAX_SEQ_TRACKERS);
+
+        // New transmitter beyond MAX_SEQ_TRACKERS must evict the oldest entry and track a 2-frame gap.
+        let fresh = MacAddr([0x02, 0xFF, 0xEE, 0xDD, 0xCC, 0xBB]);
+        tracker.observe_frame(
+            &dummy_frame(500_000, Band::Band5Ghz, 36, fresh, 100, Some(0)),
+            Some(0),
+        );
+        tracker.observe_frame(
+            &dummy_frame(501_000, Band::Band5Ghz, 36, fresh, 103, Some(0)),
+            Some(0),
+        );
+        assert_eq!(tracker.seq_states.len(), MAX_SEQ_TRACKERS);
+        assert_eq!(tracker.overall.est_missed_frames, 2);
+    }
 }

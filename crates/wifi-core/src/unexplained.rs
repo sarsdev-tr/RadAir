@@ -533,4 +533,49 @@ mod tests {
                 .any(|c| c.qbss_median_util_pct > c.computed_util_pct)
         );
     }
+
+    #[test]
+    fn filtered_bssid_compares_qbss_against_channel_wide_airtime() {
+        let bytes = generate_sample_pcapng_bytes();
+        let mut az = CaptureAnalyzer::new(FcsFilterMode::AcceptValidOnly);
+        let _ = az.ingest_capture_bytes(&bytes).expect("sample");
+        let full_snap = az.snapshot(None, None, &FilterQuery::default());
+        let full_report =
+            compute_unexplained_occupancy(&full_snap, &az.store, None, None, &az.dwell_segments);
+
+        // Pick a channel with QBSS telemetry and filter to a single BSSID on that channel.
+        let target_ch = full_report
+            .channels
+            .first()
+            .expect("sample has unexplained channel");
+        let bssid = full_snap
+            .tree
+            .channels
+            .iter()
+            .find(|c| c.band == target_ch.band && c.channel == target_ch.channel)
+            .and_then(|c| c.physical_aps.first())
+            .and_then(|p| p.bssids.first())
+            .map(|b| b.meta.bssid)
+            .expect("channel has BSSID");
+
+        let filtered_snap = az.snapshot(None, None, &FilterQuery::parse(&format!("bssid:{bssid}")));
+        let filtered_report = compute_unexplained_occupancy(
+            &filtered_snap,
+            &az.store,
+            None,
+            None,
+            &az.dwell_segments,
+        );
+        let filtered_ch = filtered_report
+            .channels
+            .iter()
+            .find(|c| c.band == target_ch.band && c.channel == target_ch.channel)
+            .expect("filtered channel still reports QBSS occupancy");
+        assert!(
+            (filtered_ch.computed_util_pct - target_ch.computed_util_pct).abs() < 0.01,
+            "filtered computed util ({}) should match channel-wide util ({})",
+            filtered_ch.computed_util_pct,
+            target_ch.computed_util_pct
+        );
+    }
 }
