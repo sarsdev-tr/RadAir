@@ -1317,6 +1317,16 @@ pub fn execute_validate(args: &ValidateCliArgs) -> Result<String, String> {
     let policy = RfPolicyProfile::from_slug(&scenario.provenance.policy_profile);
     let filter_opt = scenario.provenance.filter_dsl.as_deref();
 
+    if scenario.provenance.anonymized_macs
+        && parse_valid_filter(filter_opt)?.predicates.iter().any(|p| {
+            matches!(
+                p,
+                FilterPredicate::BssidContains(_) | FilterPredicate::StationContains(_)
+            ) || matches!(p, FilterPredicate::FreeText(q) if q.parse::<wifi_core::MacAddr>().is_ok())
+        })
+    {
+        return Err("The scenario uses anonymized MAC addresses. Generate it with the original MAC filter before validation.".into());
+    }
     let before_state = load_state_sync(&args.before, policy, None, filter_opt)?;
     let after_state = load_state_sync(&args.after, policy, None, filter_opt)?;
 
