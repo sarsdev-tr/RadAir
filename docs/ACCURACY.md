@@ -26,12 +26,12 @@ The Linux run with TShark 4.2.2 produced the same values at `v0.4.2` and after t
 | `11b` | 8 | 0 | 8 | 0.00 | 0.00% | 0.00 | 0.00 | 0.0 (@1) | 0.00 | 0.00 |
 | `11g` | 8 | 0 | 8 | 6.00 | 2.93% | 6.00 | 6.00 | 6.0 (@9) | 6.00 | 6.00 |
 | `11n (HT)` | 16 | 0 | 16 | 15.75 | 9.10% | 0.00 | 36.00 | 36.0 (@34) | 0.00 | 0.00 |
-| `11ac (VHT)` | 16 | 0 | 16 | 20.00 | 36.32% | 6.00 | 38.00 | 38.0 (@50) | 2.00 | 6.00 |
+| `11ac (VHT)` | 16 | 0 | 16 | 20.44 | 37.15% | 6.00 | 39.00 | 39.0 (@50) | 1.56 | 6.00 |
 | `11ax (HE)` | 16 | 16 | 0 | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 
 #### Explained Convention Differences Observed vs. `tshark 4.2.2`
 1. **802.11g ERP Signal Extension (`+6.00 us` constant):** RadAir adds the IEEE 802.11-2020 Clause 19 `6 us` Signal Extension to 2.4 GHz OFDM frames (`payload_us` and `total_us`); `tshark 4.2.2` omits it (`116 us` vs `122 us` at 54 Mbps).
-2. **A-MPDU Preamble Sharing (`11n` / `11ac` aggregate diff = `256.00 us` across 2 aggregates):** When consecutive subframes carry the same `radiotap.ampdu.reference`, `tshark 4.2.2` repeats the full PLCP preamble (`36 us` HT / `40 us` VHT) on every subframe (`173 + 173 us`), inflating aggregate medium time. RadAir charges the preamble once on the leading MPDU (`173 + 137 us` HT; `59 + 15 us` VHT), giving **`0.00 us` payload MAE** and **`0.00 us` non-A-MPDU MAE** on HT.
+2. Across the two HT and VHT A-MPDU groups, the mean difference was 259.50 us (40.59%). For HT, `tshark 4.2.2` counts the 36 us preamble on each subframe. RadAir counts it once per group. Both tools agree on HT payload duration and on the duration of HT frames outside an aggregate.
 3. **VHT Preamble & Symbol Ceiling (`11ac` non-A-MPDU MAE = `6.00 us`):** On 1SS/2SS VHT frames, `tshark 4.2.2` reports `36 us`/`40 us` preambles vs. RadAir's IEEE 802.11ac Clause 21 `36 + 4 * N_LTF` (`40 us`/`44 us` including `VHT-SIG-B`), plus RadAir rounds data bits (`+ 22b` SERVICE+tail) up to whole OFDM symbols (`ceil`).
 4. **802.11ax (`11ax` HE) Gap in Wireshark:** `tshark 4.2.2` decodes `wlan_radio.phy = 11` and `wlan_radio.data_rate`, but leaves `wlan_radio.duration` empty on `16/16` HE frames (`tshark No-Dur = 16`).
 
