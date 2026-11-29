@@ -492,7 +492,13 @@ impl NodeTree {
                 .by_channel
                 .get(&(band, channel))
                 .cloned()
-                .unwrap_or_default();
+                .unwrap_or_else(|| {
+                    let mut total = AirtimeCounters::default();
+                    for bssid in &bssids {
+                        total.merge_from(&bssid.counters);
+                    }
+                    total
+                });
             let active_buckets = slice
                 .channel_active_buckets
                 .get(&(band, channel))

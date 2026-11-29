@@ -2986,6 +2986,14 @@ fn ignores_unknown_security_in_wids_retains_channel_zero_aps_and_preserves_confi
         .map(|b| b.meta.bssid)
         .collect();
     assert!(bssids.contains(&ap_beacon));
+    let unknown_ch = snap
+        .tree
+        .channels
+        .iter()
+        .find(|ch| ch.channel == 0)
+        .unwrap();
+    assert_eq!(unknown_ch.counters.packet_count, 1);
+    assert!(unknown_ch.counters.total_airtime_us > 0);
     assert!(
         bssids.contains(&ap_assoc_only),
         "channel-0 BSSID must stay in NodeTree alongside ch-6 AP"
