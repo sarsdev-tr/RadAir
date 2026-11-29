@@ -716,8 +716,15 @@ pub fn execute_trend(args: &TrendCliArgs) -> Result<String, String> {
                 skipped_lines += 1;
                 continue;
             };
-            let ts = json_num(obj, "window_start_unix_s").unwrap_or(0.0).max(0.0) as u64;
-            let pkts = json_num(obj, "total_packets").unwrap_or(0.0).max(0.0) as u64;
+            let (Some(ts), Some(pkts)) = (
+                json_num(obj, "window_start_unix_s"),
+                json_num(obj, "total_packets"),
+            ) else {
+                skipped_lines += 1;
+                continue;
+            };
+            let ts = ts.max(0.0) as u64;
+            let pkts = pkts.max(0.0) as u64;
             let busy = json_num(obj, "busiest_util_pct").unwrap_or(0.0);
             let retry = json_num(obj, "overall_retry_pct").unwrap_or(0.0);
             let cov = json_num(obj, "coverage_pct").unwrap_or(0.0);
@@ -1457,7 +1464,7 @@ mod tests {
         assert!(content.contains("\"wids_kinds\":["));
 
         let mut with_corrupt = content;
-        with_corrupt.push_str("{broken json line\n");
+        with_corrupt.push_str("{broken json line\n{}\n{\"total_packets\":150}\n");
         std::fs::write(&log_path, with_corrupt).unwrap();
 
         let trend_json = execute_trend(
@@ -1472,7 +1479,7 @@ mod tests {
             .unwrap(),
         )
         .expect("trend json");
-        assert!(trend_json.contains("\"skipped_lines\": 1"));
+        assert!(trend_json.contains("\"skipped_lines\": 3"));
         assert!(trend_json.contains("\"total_wids_alerts\":"));
 
         let _ = std::fs::remove_dir_all(&dir);
