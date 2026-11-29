@@ -1042,8 +1042,18 @@ fn visit_capture_reader_with_len<R: Read>(
     raw_reader: R,
     mut on_frame: impl FnMut(u64, &[u8], u32),
 ) -> Result<usize, CoreError> {
-    struct FnVisitor<F>(F);
-    impl<F: FnMut(u64, &[u8], u32)> CaptureVisitor for FnVisitor<F> {
+    try_visit_capture_reader_with_len(raw_reader, |ts, data, len| {
+        on_frame(ts, data, len);
+        Ok(())
+    })
+}
+
+fn try_visit_capture_reader_with_len<R: Read>(
+    raw_reader: R,
+    mut on_frame: impl FnMut(u64, &[u8], u32) -> Result<(), CoreError>,
+) -> Result<usize, CoreError> {
+    struct FnVisitor<F>(F, Option<CoreError>);
+    impl<F: FnMut(u64, &[u8], u32) -> Result<(), CoreError>> CaptureVisitor for FnVisitor<F> {
         fn on_frame(&mut self, ts_us: u64, data: &[u8]) -> std::ops::ControlFlow<()> {
             self.on_frame_with_len(ts_us, data, data.len() as u32)
         }
@@ -1053,12 +1063,18 @@ fn visit_capture_reader_with_len<R: Read>(
             data: &[u8],
             original_len: u32,
         ) -> std::ops::ControlFlow<()> {
-            (self.0)(ts_us, data, original_len);
-            std::ops::ControlFlow::Continue(())
+            match (self.0)(ts_us, data, original_len) {
+                Ok(()) => std::ops::ControlFlow::Continue(()),
+                Err(error) => {
+                    self.1 = Some(error);
+                    std::ops::ControlFlow::Break(())
+                }
+            }
         }
     }
-    let (count, _) = visit_capture_reader_controlled(raw_reader, &mut FnVisitor(&mut on_frame))?;
-    Ok(count)
+    let mut visitor = FnVisitor(&mut on_frame, None);
+    let (count, _) = visit_capture_reader_controlled(raw_reader, &mut visitor)?;
+    visitor.1.map_or(Ok(count), Err)
 }
 
 fn visit_capture_frames(

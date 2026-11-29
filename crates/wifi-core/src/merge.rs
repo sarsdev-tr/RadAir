@@ -2,10 +2,10 @@
 //! Multi-adapter TSF-aligned, cross-adapter deduplicating `.pcapng` merger.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -25,6 +25,9 @@ use crate::provenance::ProvenanceMetadata;
 
 /// Default deduplication window when merging simultaneous capture streams from multiple adapters.
 pub const DEFAULT_MERGE_DEDUP_WINDOW_US: u64 = 5_000;
+const MERGE_IN_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_MERGE_FRAMES: usize = 2_000_000;
+const MERGE_BUFFER_BYTES: usize = 256 * 1024;
 
 /// Single capture file input alongside its adapter label for multi-IDB `.pcapng` merging.
 #[derive(Debug, Clone)]
@@ -41,6 +44,7 @@ pub struct AdapterMergeStats {
     pub kept_frames: u64,
     pub deduped_frames: u64,
     pub tsf_offset_us: i64,
+    pub tsf_matches: usize,
     pub est_loss_pct: f32,
     pub est_missed_frames: u64,
 }
@@ -67,19 +71,26 @@ impl MergeReport {
         );
         let _ = writeln!(
             md,
-            "| Adapter | Input Frames | Kept Frames | Deduped | TSF Offset (us) | Est. Seq Loss % | Est. Missed |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: |"
+            "| Adapter | Input Frames | Kept Frames | Deduped | TSF Offset (us) | TSF Matches | Est. Seq Loss % | Est. Missed |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
         );
         for a in &self.adapters {
             let _ = writeln!(
                 md,
-                "| {} | {} | {} | {} | {} | {:.2}% | {} |",
+                "| {} | {} | {} | {} | {} | {} | {:.2}% | {} |",
                 a.adapter_name,
                 a.input_frames,
                 a.kept_frames,
                 a.deduped_frames,
                 a.tsf_offset_us,
+                a.tsf_matches,
                 finite_f32(a.est_loss_pct),
                 a.est_missed_frames
+            );
+        }
+        if self.adapters.iter().skip(1).any(|a| a.tsf_matches == 0) {
+            let _ = writeln!(
+                md,
+                "\nSources without unique shared beacons use their original clock."
             );
         }
         md
@@ -101,12 +112,13 @@ impl MergeReport {
             let comma = if i + 1 < self.adapters.len() { "," } else { "" };
             let _ = writeln!(
                 out,
-                "    {{\"adapter_name\":\"{}\",\"input_frames\":{},\"kept_frames\":{},\"deduped_frames\":{},\"tsf_offset_us\":{},\"est_loss_pct\":{:.2},\"est_missed_frames\":{}}}{comma}",
+                "    {{\"adapter_name\":\"{}\",\"input_frames\":{},\"kept_frames\":{},\"deduped_frames\":{},\"tsf_offset_us\":{},\"tsf_matches\":{},\"est_loss_pct\":{:.2},\"est_missed_frames\":{}}}{comma}",
                 escape_json_string(&a.adapter_name),
                 a.input_frames,
                 a.kept_frames,
                 a.deduped_frames,
                 a.tsf_offset_us,
+                a.tsf_matches,
                 finite_f32(a.est_loss_pct),
                 a.est_missed_frames
             );
@@ -137,23 +149,59 @@ struct LoadedPacket {
     host_ts_us: u64,
     aligned_ts_us: u64,
     original_len: u32,
-    data: Vec<u8>,
+    payload: PacketPayload,
     bssid_tsf: Option<(MacAddr, u64)>,
     dedup_key: Option<MergeDedupKey>,
+}
+
+enum PacketPayload {
+    Memory(Vec<u8>),
+    Disk { offset: u64, len: usize },
+}
+
+struct LoadedSource {
+    packets: Vec<LoadedPacket>,
+    loss: SequenceLossTracker,
+    spool: Option<BufReader<File>>,
 }
 
 fn read_source_packets(
     spec: &MergeSourceSpec,
     adapter_idx: usize,
-) -> Result<(Vec<LoadedPacket>, SequenceLossTracker), String> {
+    remaining_frames: usize,
+    spill: bool,
+) -> Result<LoadedSource, String> {
     let file = File::open(&spec.path)
         .map_err(|e| format!("Failed to open merge source '{}': {e}", spec.path.display()))?;
     let mut out = Vec::new();
     let mut loss = SequenceLossTracker::default();
-    crate::visit_capture_reader_with_len(BufReader::new(file), |ts_us, raw, original_len| {
-        let data = raw.to_vec();
+    let mut spool = spill
+        .then(tempfile::tempfile)
+        .transpose()
+        .map_err(|e| format!("Could not create merge scratch file: {e}"))?
+        .map(|file| BufWriter::with_capacity(MERGE_BUFFER_BYTES, file));
+    let mut spool_offset = 0u64;
+    let mut visitor = |ts_us, raw: &[u8], original_len| {
+        if out.len() == remaining_frames {
+            return Err(format!(
+                "Merge supports at most {MAX_MERGE_FRAMES} input frames. Split the captures into smaller time ranges."
+            ));
+        }
+        let payload = if let Some(spool) = &mut spool {
+            spool
+                .write_all(raw)
+                .map_err(|e| format!("Could not write merge scratch file: {e}"))?;
+            let payload = PacketPayload::Disk {
+                offset: spool_offset,
+                len: raw.len(),
+            };
+            spool_offset += raw.len() as u64;
+            payload
+        } else {
+            PacketPayload::Memory(raw.to_vec())
+        };
         let seq_in_adapter = out.len() as u64;
-        let parsed = parse_80211_frame(&data, ts_us, None)
+        let parsed = parse_80211_frame(raw, ts_us, None)
             .ok()
             .filter(|f| !f.bad_fcs);
         if let Some(ref frame) = parsed {
@@ -183,25 +231,57 @@ fn read_source_packets(
             host_ts_us: ts_us,
             aligned_ts_us: ts_us,
             original_len,
-            data,
+            payload,
             bssid_tsf,
             dedup_key,
         });
-    })
+        Ok(())
+    };
+    crate::try_visit_capture_reader_with_len(
+        BufReader::with_capacity(MERGE_BUFFER_BYTES, file),
+        |ts, raw, len| visitor(ts, raw, len).map_err(crate::CoreError::CaptureFormat),
+    )
     .map_err(|e| format!("Failed reading source '{}': {e}", spec.path.display()))?;
-    Ok((out, loss))
+    let spool = spool
+        .map(|writer| {
+            let mut file = writer
+                .into_inner()
+                .map_err(|e| format!("Could not flush merge scratch file: {e}"))?;
+            file.rewind().map_err(|e| e.to_string())?;
+            Ok::<_, String>(BufReader::with_capacity(MERGE_BUFFER_BYTES, file))
+        })
+        .transpose()?;
+    Ok(LoadedSource {
+        packets: out,
+        loss,
+        spool,
+    })
+}
+
+fn unique_beacon_times(packets: &[LoadedPacket]) -> HashMap<(MacAddr, u64), Option<u64>> {
+    let mut times = HashMap::new();
+    for packet in packets {
+        if let Some(key) = packet.bssid_tsf.filter(|&(_, tsf)| tsf != 0) {
+            times
+                .entry(key)
+                .and_modify(|time| *time = None)
+                .or_insert(Some(packet.host_ts_us));
+        }
+    }
+    times
 }
 
 fn median_i64(values: &mut [i64]) -> i64 {
     if values.is_empty() {
         return 0;
     }
-    values.sort_unstable();
-    let mid = values.len() / 2;
-    if values.len().is_multiple_of(2) {
-        ((i128::from(values[mid - 1]) + i128::from(values[mid])) / 2) as i64
+    let even = values.len().is_multiple_of(2);
+    let (lower, middle, _) = values.select_nth_unstable(values.len() / 2);
+    if even {
+        let previous = lower.iter().copied().max().unwrap_or(*middle);
+        ((i128::from(previous) + i128::from(*middle)) / 2) as i64
     } else {
-        values[mid]
+        *middle
     }
 }
 
@@ -221,9 +301,31 @@ pub fn merge_pcapng_files(
         return Err("At least one input capture is required for 'merge'.".into());
     }
 
-    let inputs: Vec<_> = sources.iter().map(|source| source.path.as_path()).collect();
+    if sources.len() > crate::MAX_PCAPNG_INTERFACES {
+        return Err(format!(
+            "Merge supports at most {} input captures.",
+            crate::MAX_PCAPNG_INTERFACES
+        ));
+    }
+
+    let sidecars: Vec<_> = sources
+        .iter()
+        .map(|s| crate::output::dwell_sidecar_path(&s.path))
+        .collect();
+    let inputs: Vec<_> = sources
+        .iter()
+        .map(|s| s.path.as_path())
+        .chain(sidecars.iter().map(PathBuf::as_path))
+        .collect();
+    let spill = sources
+        .iter()
+        .try_fold(0u64, |bytes, source| {
+            let info = source.path.metadata().ok()?;
+            info.is_file().then(|| bytes.saturating_add(info.len()))
+        })
+        .is_none_or(|bytes| bytes > MERGE_IN_MEMORY_BYTES);
     crate::output::write_capture_output(out_path, &inputs, |file| {
-        merge_into(sources, file, dedup_window_us)
+        merge_into(sources, file, dedup_window_us, spill)
     })
 }
 
@@ -231,39 +333,40 @@ fn merge_into(
     sources: &[MergeSourceSpec],
     out_file: &File,
     dedup_window_us: u64,
+    spill: bool,
 ) -> Result<MergeReport, String> {
     let mut per_adapter_pkts: Vec<Vec<LoadedPacket>> = Vec::with_capacity(sources.len());
     let mut per_adapter_loss: Vec<SequenceLossTracker> = Vec::with_capacity(sources.len());
+    let mut spool_readers = Vec::with_capacity(sources.len());
+    let mut remaining_frames = MAX_MERGE_FRAMES;
     for (idx, spec) in sources.iter().enumerate() {
-        let (pkts, loss) = read_source_packets(spec, idx)?;
-        per_adapter_pkts.push(pkts);
+        let LoadedSource {
+            packets,
+            loss,
+            spool,
+        } = read_source_packets(spec, idx, remaining_frames, spill)?;
+        remaining_frames -= packets.len();
+        per_adapter_pkts.push(packets);
         per_adapter_loss.push(loss);
+        spool_readers.push(spool);
     }
-
-    // Build beacon TSF index from reference adapter 0 -> host timestamp
-    let mut ref_beacons: BTreeMap<(MacAddr, u64), u64> = BTreeMap::new();
-    for pkt in &per_adapter_pkts[0] {
-        if let Some((bssid, tsf)) = pkt.bssid_tsf
-            && tsf > 0
-        {
-            ref_beacons.entry((bssid, tsf)).or_insert(pkt.host_ts_us);
-        }
-    }
+    let ref_beacons = unique_beacon_times(&per_adapter_pkts[0]);
 
     let mut offsets = vec![0i64; sources.len()];
     let mut stats: Vec<AdapterMergeStats> = Vec::with_capacity(sources.len());
     for (idx, pkts) in per_adapter_pkts.iter_mut().enumerate() {
         let mut offset_us = 0i64;
-        if idx > 0 {
-            let mut deltas: Vec<i64> = pkts
-                .iter()
-                .filter_map(|p| {
-                    let key = p.bssid_tsf?;
-                    let ts0 = ref_beacons.get(&key)?;
-                    let diff = i128::from(*ts0) - i128::from(p.host_ts_us);
+        let mut tsf_matches = 0;
+        if idx > 0 && !ref_beacons.is_empty() {
+            let mut deltas: Vec<i64> = unique_beacon_times(pkts)
+                .into_iter()
+                .filter_map(|(key, time)| {
+                    let ts0 = ref_beacons.get(&key).copied().flatten()?;
+                    let diff = i128::from(ts0) - i128::from(time?);
                     Some(diff.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64)
                 })
                 .collect();
+            tsf_matches = deltas.len();
             offset_us = median_i64(&mut deltas);
         }
         offsets[idx] = offset_us;
@@ -278,11 +381,13 @@ fn merge_into(
             kept_frames: 0,
             deduped_frames: 0,
             tsf_offset_us: offset_us,
+            tsf_matches,
             est_loss_pct: loss.overall.est_loss_pct(),
             est_missed_frames: loss.overall.est_missed_frames,
         });
     }
 
+    drop(ref_beacons);
     let total_input_frames: u64 = stats.iter().map(|s| s.input_frames).sum();
     let mut all_pkts: Vec<LoadedPacket> = per_adapter_pkts.into_iter().flatten().collect();
     // Normalize timestamps so output starts at or above 0 without negative skew clipping all packets to 0.
@@ -307,7 +412,7 @@ fn merge_into(
         }
     }
 
-    all_pkts.sort_by_key(|p| (p.aligned_ts_us, p.adapter_idx, p.seq_in_adapter));
+    all_pkts.sort_unstable_by_key(|p| (p.aligned_ts_us, p.adapter_idx, p.seq_in_adapter));
 
     let mut shb = SectionHeaderBlock::default();
     shb.options
@@ -315,8 +420,11 @@ fn merge_into(
             "RadAir {} multi-adapter merge",
             env!("CARGO_PKG_VERSION")
         ))));
-    let mut writer = PcapNgWriter::with_section_header(BufWriter::new(out_file), shb)
-        .map_err(|e| format!("Failed to initialize PCAPNG writer: {e}"))?;
+    let mut writer = PcapNgWriter::with_section_header(
+        BufWriter::with_capacity(MERGE_BUFFER_BYTES, out_file),
+        shb,
+    )
+    .map_err(|e| format!("Failed to initialize PCAPNG writer: {e}"))?;
 
     for spec in sources {
         let idb = InterfaceDescriptionBlock {
@@ -339,6 +447,8 @@ fn merge_into(
     let mut output_frames = 0u64;
     let mut deduped_frames = 0u64;
 
+    let mut scratch = Vec::new();
+    let mut spool_positions = vec![0u64; sources.len()];
     for pkt in all_pkts {
         while let Some((ts_front, old_key)) = recent_queue.front().copied() {
             if pkt.aligned_ts_us.saturating_sub(ts_front) > dedup_window_us
@@ -373,11 +483,31 @@ fn merge_into(
             recent_queue.push_back((pkt.aligned_ts_us, key));
             recent_index.insert(key, (pkt.aligned_ts_us, pkt.adapter_idx));
         }
+        let data = match &pkt.payload {
+            PacketPayload::Memory(data) => data.as_slice(),
+            PacketPayload::Disk { offset, len } => {
+                let spool = spool_readers[pkt.adapter_idx]
+                    .as_mut()
+                    .expect("disk payload has a scratch file");
+                let position = &mut spool_positions[pkt.adapter_idx];
+                if *offset != *position {
+                    spool
+                        .seek_relative(*offset as i64 - *position as i64)
+                        .map_err(|e| e.to_string())?;
+                }
+                scratch.resize(*len, 0);
+                spool
+                    .read_exact(&mut scratch)
+                    .map_err(|e| format!("Could not read merge scratch file: {e}"))?;
+                *position = *offset + *len as u64;
+                &scratch
+            }
+        };
         let epb = EnhancedPacketBlock {
             interface_id: pkt.adapter_idx as u32,
             timestamp: Duration::from_micros(pkt.aligned_ts_us),
             original_len: pkt.original_len,
-            data: Cow::Borrowed(&pkt.data),
+            data: Cow::Borrowed(data),
             options: vec![],
         };
         writer
@@ -387,7 +517,6 @@ fn merge_into(
         output_frames += 1;
     }
 
-    use std::io::Write;
     writer
         .get_mut()
         .flush()
@@ -486,6 +615,93 @@ mod tests {
                 check(&link);
             }
         }
+    }
+
+    #[test]
+    fn merge_protects_sidecars_and_rejects_unreadable_interface_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = MergeSourceSpec {
+            path: dir.path().join("input.pcapng"),
+            adapter_name: "radio".into(),
+        };
+        write_pcapng_pkts(&source.path, &[]);
+        let sidecar = crate::output::dwell_sidecar_path(&source.path);
+        std::fs::write(&sidecar, b"channel dwell data").unwrap();
+        let hard = dir.path().join("dwell-alias");
+        std::fs::hard_link(&sidecar, &hard).unwrap();
+        for dest in [&sidecar, &hard] {
+            assert!(merge_pcapng_files(std::slice::from_ref(&source), dest, 0).is_err());
+            assert_eq!(std::fs::read(dest).unwrap(), b"channel dwell data");
+        }
+        let output = dir.path().join("output.pcapng");
+        std::fs::write(&output, b"previous merge").unwrap();
+        assert!(
+            merge_pcapng_files(&vec![source; crate::MAX_PCAPNG_INTERFACES + 1], &output, 0)
+                .unwrap_err()
+                .contains("256")
+        );
+        assert_eq!(std::fs::read(output).unwrap(), b"previous merge");
+    }
+
+    #[test]
+    fn merge_ignores_ambiguous_beacon_matches_on_either_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let sources = ["first", "second"].map(|name| MergeSourceSpec {
+            path: dir.path().join(name),
+            adapter_name: name.into(),
+        });
+        let repeated = make_test_beacon_raw([2, 0, 0, 0, 0, 1], 1, 100, 2412);
+        for repeated_source in 0..2 {
+            for (i, source) in sources.iter().enumerate() {
+                let time = 1000 + i as u64 * 500;
+                let mut packets = vec![(time, repeated.clone())];
+                if i == repeated_source {
+                    packets.push((time + 100, repeated.clone()));
+                }
+                write_pcapng_pkts(&source.path, &packets);
+            }
+            let dest = dir.path().join("merged");
+            let report = merge_pcapng_files(&sources, &dest, 0).unwrap();
+            assert_eq!(report.adapters[1].tsf_matches, 0);
+            assert_eq!(report.adapters[1].tsf_offset_us, 0);
+            assert_eq!(report.output_frames, 3);
+            assert!(report.to_markdown().contains("original clock"));
+        }
+    }
+
+    #[test]
+    fn merge_scratch_preserves_packet_order_bytes_and_lengths() {
+        let dir = tempfile::tempdir().unwrap();
+        let sources = ["first", "second"].map(|name| MergeSourceSpec {
+            path: dir.path().join(name),
+            adapter_name: name.into(),
+        });
+        write_pcapng_pkts(&sources[0].path, &[(3, vec![3; 20]), (1, vec![1; 20])]);
+        write_pcapng_pkts(&sources[1].path, &[(2, vec![2; 20])]);
+        let memory = tempfile::tempfile().unwrap();
+        let disk = tempfile::tempfile().unwrap();
+        for (file, spills) in [(&memory, false), (&disk, true)] {
+            assert_eq!(
+                merge_into(&sources, file, 0, spills).unwrap().output_frames,
+                3
+            );
+        }
+        let read_packets = |mut file: File| {
+            file.rewind().unwrap();
+            let mut packets = Vec::new();
+            crate::visit_capture_reader_with_len(file, |time, data, len| {
+                packets.push((time, data.to_vec(), len));
+            })
+            .unwrap();
+            packets
+        };
+        assert_eq!(read_packets(memory), read_packets(disk));
+        assert!(
+            read_source_packets(&sources[0], 0, 1, true)
+                .err()
+                .unwrap()
+                .contains("input frames")
+        );
     }
 
     #[test]
