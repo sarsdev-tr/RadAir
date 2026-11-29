@@ -628,13 +628,13 @@ pub(crate) fn build_ssh_remote_cmd(
                 }
             };
             format!(
-                "(while kill -0 \"$PID\" 2>/dev/null; do for ch in {list}; do iw dev {iface} set channel \"$ch\" 2>/dev/null || iw dev {iface} set freq \"$ch\" 2>/dev/null || true; sleep 0.25; done; done) 3<&- & HOP_PID=$!; "
+                "(while kill -0 \"$PID\" 2>/dev/null; do for ch in {list}; do iw dev {iface} set channel \"$ch\" 2>/dev/null || iw dev {iface} set freq \"$ch\" 2>/dev/null || true; sleep 0.25; done; done) >/dev/null 2>&1 3<&- & HOP_PID=$!; "
             )
         }
         None => String::new(),
     };
     format!(
-        "cleanup() {{ trap - EXIT INT TERM HUP; if [ -n \"${{WATCHDOG_PID:-}}\" ]; then kill \"$WATCHDOG_PID\" 2>/dev/null || true; fi; if [ -n \"${{HOP_PID:-}}\" ]; then kill \"$HOP_PID\" 2>/dev/null || true; fi; if [ -n \"${{PID:-}}\" ]; then kill \"$PID\" 2>/dev/null || true; wait \"$PID\" 2>/dev/null || true; fi; ip link set {iface} down 2>/dev/null || true; iw dev {iface} set type managed 2>/dev/null || true; ip link set {iface} up 2>/dev/null || true; }}; trap cleanup EXIT INT TERM HUP; exec 3<&0; ip link set {iface} down 2>/dev/null || true; iw dev {iface} set type monitor 2>/dev/null || true; ip link set {iface} up 2>/dev/null || true; {tune_cmd}tcpdump -i {iface} -U -s 65535 -y IEEE802_11_RADIO -w - 3<&- & PID=$!; (cat <&3 >/dev/null 2>&1; kill -TERM \"$$\" 2>/dev/null || true) & WATCHDOG_PID=$!; {hop_setup}wait \"$PID\""
+        "cleanup() {{ trap - EXIT INT TERM HUP; if [ -n \"${{WATCHDOG_PID:-}}\" ]; then kill \"$WATCHDOG_PID\" 2>/dev/null || true; fi; if [ -n \"${{HOP_PID:-}}\" ]; then kill \"$HOP_PID\" 2>/dev/null || true; fi; if [ -n \"${{PID:-}}\" ]; then kill \"$PID\" 2>/dev/null || true; wait \"$PID\" 2>/dev/null || true; fi; ip link set {iface} down 2>/dev/null || true; iw dev {iface} set type managed 2>/dev/null || true; ip link set {iface} up 2>/dev/null || true; }}; trap cleanup EXIT INT TERM HUP; exec 3<&0; ip link set {iface} down 2>/dev/null || true; iw dev {iface} set type monitor 2>/dev/null || true; ip link set {iface} up 2>/dev/null || true; {tune_cmd}tcpdump -i {iface} -U -s 65535 -y IEEE802_11_RADIO -w - 3<&- & PID=$!; (while IFS= read -r line <&3; do :; done; kill -TERM \"$$\" 2>/dev/null || true) & WATCHDOG_PID=$!; {hop_setup}wait \"$PID\""
     )
 }
 
@@ -1156,14 +1156,14 @@ mod tests {
         );
         assert!(cmd_bw.contains("WATCHDOG_PID=$!"));
         assert!(cmd_bw.contains("exec 3<&0;"));
-        assert!(cmd_bw.contains("(cat <&3 >/dev/null 2>&1;"));
+        assert!(cmd_bw.contains("(while IFS= read -r line <&3; do :; done;"));
         assert!(cmd_bw.contains("-w - 3<&- & PID=$!"));
         assert!(cmd_bw.contains("trap - EXIT INT TERM HUP;"));
         let cmd_6g = build_ssh_remote_cmd("wlan0", Some(6115), Some(80), None);
         assert!(cmd_6g.contains("iw dev wlan0 set freq 6115 80MHz"));
         let cmd_hop = build_ssh_remote_cmd("wlan1", None, None, Some(RemoteHopBand::All));
         assert!(cmd_hop.contains("HOP_PID=$!"));
-        assert!(cmd_hop.contains(") 3<&- & HOP_PID=$!;"));
+        assert!(cmd_hop.contains(") >/dev/null 2>&1 3<&- & HOP_PID=$!;"));
         assert!(cmd_hop.contains("kill \"$HOP_PID\""));
         assert!(cmd_hop.contains("trap cleanup EXIT INT TERM HUP"));
     }
@@ -1178,7 +1178,7 @@ mod tests {
             "echo CLEANUP_RUN; }; ",
             "trap cleanup EXIT INT TERM HUP; exec 3<&0; ",
             "sleep 5 3<&- & PID=$!; ",
-            "(cat <&3 >/dev/null 2>&1; kill -TERM \"$$\" 2>/dev/null || true) & WATCHDOG_PID=$!; ",
+            "(while IFS= read -r line <&3; do :; done; kill -TERM \"$$\" 2>/dev/null || true) & WATCHDOG_PID=$!; ",
             "wait \"$PID\""
         );
         let mut child = Command::new("/bin/sh")
