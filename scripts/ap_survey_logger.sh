@@ -86,7 +86,7 @@ parse_stream() {
         for (i = 1; i <= NF; i++) if ($(i) ~ /^[0-9]+$/ && $(i+1) == "ms") active = $i;
         next;
     }
-    /channel busy time:/ {
+    /^[[:space:]]*channel busy time:/ {
         for (i = 1; i <= NF; i++) if ($(i) ~ /^[0-9]+$/ && $(i+1) == "ms") busy = $i;
         next;
     }
