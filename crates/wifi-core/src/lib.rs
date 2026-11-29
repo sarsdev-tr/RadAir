@@ -636,6 +636,8 @@ impl CaptureAnalyzer {
             slice,
             tree,
             observations,
+            warning_bssids: warn_map.into_keys().collect(),
+            wids_bssids,
             quality,
         }
     }
@@ -1010,6 +1012,8 @@ pub struct AnalysisSnapshot {
     pub slice: TimeSliceSummary,
     pub tree: NodeTree,
     pub observations: Vec<Observation>,
+    pub warning_bssids: BTreeSet<MacAddr>,
+    pub wids_bssids: BTreeSet<MacAddr>,
     pub quality: MeasurementQualitySummary,
 }
 
