@@ -1282,7 +1282,9 @@ pub(crate) fn run_sensor_stream_from_receiver(
         let mut started: Option<Instant> = (interval_idx > 0).then(Instant::now);
         let mut deadline: Option<Instant> = started.map(|s| s + effective_interval);
         let mut analyzer = CaptureAnalyzer::new(fcs_mode);
-        let mut seeded_switch = false;
+        if let Some((ch, bw, ok)) = last_switch {
+            analyzer.record_channel_switch(crate::now_us(), ch, bw, ok);
+        }
         let mut interval_packets = 0u64;
         let mut last_pkt_ts = 0u64;
         let mut stream_ended = false;
@@ -1308,10 +1310,6 @@ pub(crate) fn run_sensor_stream_from_receiver(
                         started = Some(s);
                         deadline = Some(s + effective_interval);
                     }
-                    if !seeded_switch && let Some((ch, bw, ok)) = last_switch {
-                        analyzer.record_channel_switch(ts_us, ch, bw, ok);
-                        seeded_switch = true;
-                    }
                     last_pkt_ts = last_pkt_ts.max(ts_us);
                     let _ = analyzer.ingest_radiotap_packet(&data, ts_us);
                     interval_packets += 1;
@@ -1328,7 +1326,6 @@ pub(crate) fn run_sensor_stream_from_receiver(
                         deadline = Some(s + effective_interval);
                     }
                     last_switch = Some((channel, width_mhz, ok));
-                    seeded_switch = true;
                     analyzer.record_channel_switch(ts_us, channel, width_mhz, ok);
                 }
                 Ok(CaptureEvent::Completed { .. }) => {
