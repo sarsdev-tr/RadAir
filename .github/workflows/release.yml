@@ -98,21 +98,24 @@ jobs:
         if: runner.os == 'macOS'
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
-      - name: Install Linux dependencies and cargo-bundle
+      - name: Build Linux binaries on the supported glibc baseline
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            pkg-config \
-            libpcap-dev \
-            libgtk-3-dev \
-            libxcb-render0-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libxkbcommon-dev \
-            libssl-dev \
-            gcc-aarch64-linux-gnu
           rustup target add aarch64-unknown-linux-gnu
+          toolchain="$(rustc --print sysroot)"
+          docker run --rm -v "$PWD:/src" -w /src -v "$toolchain:/opt/rust:ro" \
+            -e RADAIR_GIT_COMMIT -e DEBIAN_FRONTEND=noninteractive \
+            ubuntu:22.04 bash -euc '
+              apt-get update
+              apt-get install -y --no-install-recommends build-essential ca-certificates pkg-config \
+                libgtk-3-dev libpcap-dev gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+              export PATH="/opt/rust/bin:$PATH"
+              cargo build --locked --release -p radair --bin radair
+              cargo build --locked --release -p radair --no-default-features --bin radair-sensor
+              CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+                cargo build --locked --release -p radair --no-default-features --bin radair-sensor --target aarch64-unknown-linux-gnu
+            '
+          sudo chown -R "$(id -u):$(id -g)" target
           cargo install cargo-bundle --version 0.12.0 --locked
 
       - name: Install cargo-bundle on macOS
@@ -161,8 +164,6 @@ jobs:
       - name: Build Linux .deb, portable tarball & ARM64 sensor
         if: runner.os == 'Linux'
         run: |
-          cargo build --locked --release -p radair --bin radair
-          cargo build --locked --release -p radair --no-default-features --bin radair-sensor
           (cd crates/radair && CARGO_BUNDLE_SKIP_BUILD=1 cargo bundle --release -p radair --format deb)
           mkdir -p dist/linux/bundle/assets
           cp target/release/radair dist/linux/bundle/radair
@@ -203,8 +204,6 @@ jobs:
           tar -czf dist/linux/radair-linux-x86_64.tar.gz -C dist/linux/bundle .
           rm -rf dist/linux/bundle
 
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
-            cargo build --locked --release -p radair --no-default-features --bin radair-sensor --target aarch64-unknown-linux-gnu
           mkdir -p dist/linux/arm64_bundle
           cp target/aarch64-unknown-linux-gnu/release/radair-sensor dist/linux/arm64_bundle/radair-sensor
           cp packaging/radair-sensor.service dist/linux/arm64_bundle/radair-sensor.service
@@ -213,6 +212,31 @@ jobs:
           cp THIRD_PARTY_NOTICES.md dist/linux/arm64_bundle/THIRD_PARTY_NOTICES.md
           tar -czf dist/linux/radair-sensor-linux-aarch64.tar.gz -C dist/linux/arm64_bundle .
           rm -rf dist/linux/arm64_bundle
+
+      - name: Run the packaged binaries on supported Ubuntu LTS releases
+        if: runner.os == 'Linux'
+        run: |
+          for distro in 22.04 24.04 26.04; do
+            docker run --rm -v "$PWD/dist/linux:/packages:ro" -e DEBIAN_FRONTEND=noninteractive \
+              "ubuntu:$distro" bash -euc '
+                apt-get update
+                apt-get install -y --no-install-recommends /packages/*.deb
+                radair --version
+                radair analyze --sample --format json > /dev/null
+                radair-sensor --version
+                tar -xzf /packages/radair-linux-x86_64.tar.gz -C /tmp
+                /tmp/start_radair.sh analyze /tmp/assets/sample_capture.pcapng --format json > /dev/null
+                /tmp/radair-sensor sensor --replay --sample --max-intervals 1 --out /tmp/replay
+              '
+          done
+          docker run --rm -v "$PWD/dist/linux:/packages:ro" ubuntu:22.04 bash -euc '
+            apt-get update
+            apt-get install -y --no-install-recommends qemu-user libc6-arm64-cross libgcc-s1-arm64-cross
+            tar -xzf /packages/radair-sensor-linux-aarch64.tar.gz -C /tmp
+            qemu-aarch64 -L /usr/aarch64-linux-gnu /tmp/radair-sensor sensor \
+              --replay --sample --max-intervals 1 --out /tmp/replay
+          '
+
 
       - name: Build macOS Universal .app, sign/notarize (if secrets set) & .dmg bundle
         if: runner.os == 'macOS'
