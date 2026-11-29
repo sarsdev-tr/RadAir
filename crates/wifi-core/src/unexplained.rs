@@ -95,7 +95,10 @@ fn preaggregate_dwell_by_bucket(
     origin: u64,
     bucket_dur: u64,
 ) -> DwellBucketIndex {
-    if dwell_segments.is_empty() {
+    if !dwell_segments
+        .iter()
+        .any(|s| s.ok && s.channel > 0 && s.end_ts_us > s.start_ts_us)
+    {
         return DwellBucketIndex {
             has_dwells: false,
             by_band_ch: BTreeMap::new(),
@@ -271,12 +274,12 @@ pub fn compute_unexplained_occupancy(
             .unwrap_or(qbss_med);
 
         let ch_q = snap.quality.channel_quality(ch.band, ch.channel);
-        let listened_us = if !dwell_segments.is_empty()
+        let listened_us = if dwell_index.has_dwells
             && let Some(q) = ch_q
             && q.listened_us > 0
         {
             q.listened_us
-        } else if is_sliced && !dwell_segments.is_empty() {
+        } else if is_sliced && dwell_index.has_dwells {
             slice_listened_by_ch
                 .get(&(ch.band, ch.channel))
                 .copied()
@@ -499,6 +502,20 @@ mod tests {
         let snap = az.snapshot(None, None, &FilterQuery::default());
         let report =
             compute_unexplained_occupancy(&snap, &az.store, None, None, &az.dwell_segments);
+        let bad = ChannelDwellSegment {
+            start_ts_us: 0,
+            end_ts_us: 1,
+            band: Band::Band5Ghz,
+            channel: 36,
+            width_mhz: 20,
+            ok: false,
+        };
+        let fallback = compute_unexplained_occupancy(&snap, &az.store, None, None, &[bad]);
+        assert_eq!(fallback.to_json_array(), report.to_json_array());
+        assert_eq!(
+            fallback.timeline_points[0].listened_us,
+            report.timeline_points[0].listened_us
+        );
         assert!(!report.channels.is_empty());
         assert!(!report.timeline_points.is_empty());
         // Sample capture sets QBSS 160/255 (~62.7%) on one BSSID with low observed packet count -> gap > 0
