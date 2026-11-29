@@ -1126,12 +1126,27 @@ pub fn execute_frames_to_writer<W: Write>(
 /// Runs headless `frames`, writing directly to `out_path` or stdout in O(1) memory.
 pub fn execute_frames_cli(args: &FramesCliArgs) -> Result<(), String> {
     if let Some(ref out_path) = args.out_path {
-        if args.input != "--sample"
-            && out_path.try_exists().map_err(|e| e.to_string())?
-            && same_file::is_same_file(&args.input, out_path).map_err(|e| e.to_string())?
-        {
-            return Err("The capture and frames output refer to the same file.".into());
-        }
+        let destination;
+        let out_path = if out_path.try_exists().map_err(|e| e.to_string())? {
+            if args.input != "--sample"
+                && same_file::is_same_file(&args.input, out_path).map_err(|e| e.to_string())?
+            {
+                return Err("The capture and frames output refer to the same file.".into());
+            }
+            destination = out_path.canonicalize().map_err(|e| e.to_string())?;
+            if !destination.is_file() {
+                // Devices and named pipes must keep their identity for streaming consumers.
+                let stream = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&destination)
+                    .map_err(|e| format!("Failed opening '{}': {e}", out_path.display()))?;
+                execute_frames_to_writer(args, &mut BufWriter::with_capacity(128 * 1024, stream))?;
+                return Ok(());
+            }
+            &destination
+        } else {
+            out_path
+        };
         let parent = out_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
