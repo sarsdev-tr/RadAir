@@ -159,20 +159,6 @@ impl<'a> BssidEvalCtx<'a> {
 }
 
 impl RadAirState {
-    pub(crate) fn active_warning_and_wids_bssids(&self) -> (BTreeSet<MacAddr>, BTreeSet<MacAddr>) {
-        let mut warn = BTreeSet::new();
-        let mut wids = BTreeSet::new();
-        for obs in &self.snapshot.observations {
-            if let Some(b) = obs.bssid {
-                warn.insert(b);
-                if obs.kind.is_wids() {
-                    wids.insert(b);
-                }
-            }
-        }
-        (warn, wids)
-    }
-
     pub(crate) fn eval_bssid_predicate(
         &self,
         bssid: MacAddr,
@@ -190,7 +176,8 @@ impl RadAirState {
         if query.is_empty() && !time_sliced {
             return self.analyzer.vendor_tracker.records().collect();
         }
-        let (warn_bssids, wids_bssids) = self.active_warning_and_wids_bssids();
+        let (warn_bssids, wids_bssids) =
+            (&self.snapshot.warning_bssids, &self.snapshot.wids_bssids);
 
         self.analyzer
             .vendor_tracker
@@ -241,16 +228,16 @@ impl RadAirState {
                                     .eval_bssid_predicate(
                                         rec.key.bssid,
                                         pred,
-                                        &warn_bssids,
-                                        &wids_bssids,
+                                        warn_bssids,
+                                        wids_bssids,
                                     )
                                     .unwrap_or(false),
                         ),
                         other => self.eval_bssid_predicate(
                             rec.key.bssid,
                             other,
-                            &warn_bssids,
-                            &wids_bssids,
+                            warn_bssids,
+                            wids_bssids,
                         ),
                     })
                     .unwrap_or(true)
@@ -273,11 +260,8 @@ impl RadAirState {
             .unwrap_or(0);
         let query = FilterQuery::parse(&self.filter_text);
         let has_filter = !query.is_empty();
-        let (warn_bssids, wids_bssids) = if has_filter {
-            self.active_warning_and_wids_bssids()
-        } else {
-            (BTreeSet::new(), BTreeSet::new())
-        };
+        let (warn_bssids, wids_bssids) =
+            (&self.snapshot.warning_bssids, &self.snapshot.wids_bssids);
         let needs_subtype = query
             .predicates
             .iter()
@@ -359,12 +343,12 @@ impl RadAirState {
                             FilterPredicate::FreeText(q) => {
                                 let bss_hit = bss_ctx
                                     .as_deref()
-                                    .and_then(|ctx| ctx.eval(pred, &warn_bssids, &wids_bssids))
+                                    .and_then(|ctx| ctx.eval(pred, warn_bssids, wids_bssids))
                                     .unwrap_or(false);
                                 Some(sta_lower.contains(q) || bss_hit)
                             }
                             other => bss_ctx.as_deref().map_or(Some(false), |ctx| {
-                                ctx.eval(other, &warn_bssids, &wids_bssids)
+                                ctx.eval(other, warn_bssids, wids_bssids)
                             }),
                         })
                         .unwrap_or(true);
@@ -473,7 +457,8 @@ impl RadAirState {
             .map(|&(_, sta)| sta)
             .chain(self.snapshot.slice.active_probe_stations.iter().copied())
             .collect();
-        let (warn_bssids, wids_bssids) = self.active_warning_and_wids_bssids();
+        let (warn_bssids, wids_bssids) =
+            (&self.snapshot.warning_bssids, &self.snapshot.wids_bssids);
         let mut stations: Vec<StationProfile> = self
             .analyzer
             .station_tracker
@@ -485,8 +470,8 @@ impl RadAirState {
                     &query,
                     time_sliced,
                     &active_stations,
-                    &warn_bssids,
-                    &wids_bssids,
+                    warn_bssids,
+                    wids_bssids,
                 )
             })
             .cloned()

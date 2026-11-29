@@ -1257,3 +1257,28 @@ fn audit_reports_anonymize_macs_in_filter_dsl_and_html() {
     }
     assert!(json.contains("\"anonymized_macs\":true"));
 }
+
+#[test]
+fn excluding_wids_uses_all_alerts_for_packet_and_vendor_rows() {
+    let mut state = RadAirState::new();
+    state.load_sample_capture();
+    let excluded = state.snapshot.wids_bssids.clone();
+    assert!(!excluded.is_empty());
+    state.filter_text = "!wids:any".into();
+    state.rebuild_snapshot();
+    state.ensure_packet_indices();
+    for &idx in &state.cached_packet_indices {
+        assert!(
+            !state
+                .packet_meta_at(idx)
+                .and_then(|m| m.bssid)
+                .is_some_and(|b| excluded.contains(&b))
+        );
+    }
+    assert!(
+        state
+            .matching_vendor_ie_records()
+            .iter()
+            .all(|r| !excluded.contains(&r.key.bssid))
+    );
+}
