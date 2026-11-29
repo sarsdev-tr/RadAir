@@ -4,34 +4,48 @@ All notable changes to RadAir are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Semantic Versioning](https://semver.org/spec/v2.0.0.html), and the RadAir release notes guide (`docs/RELEASE_NOTES_STYLE.md`).
 
-## [Unreleased]
+## [0.4.3] - 2026-11-29
 
 ### Highlights
 
-- Stopping an SSH capture gives the remote adapter time to return to normal operation. Starting another live capture waits for the previous adapter to finish closing.
-- Excluding networks with warnings or intrusion alerts now removes their packets from filtered exports. Packet selections stay with the same frame when the live buffer fills.
-- The sensor counts quiet time between packets on a fixed channel. Trend reports skip unrelated records in the log directory.
-- Large captures draw fewer timeline bars and RSSI line segments. Opening another view no longer scans every buffered packet.
+- Live Linux capture checks the exact worker `sudoers` rule before skipping `pkexec`, waits for a previous live adapter to finish closing before restarting capture, and reports the actual 40 MHz sideband and channel width.
+- Stopping an active SSH capture gives the remote host time to restore the wireless adapter, isolates hopper output from the PCAP stream, and surfaces partial errors when one remote sensor drops while other sensors keep running.
+- Excluding networks with warnings or intrusion alerts (`!warn:any`, `!wids:any`) now stays consistent across Networks, Packets, Vendor-IE, Stations, and filtered exports, while live packet selections remain locked to the clicked frame as the ring buffer rotates.
+- Headless CLI summary commands reject packet-only filters instead of silently ignoring them, `radair validate` blocks mismatched anonymized MAC filters, and fixed-channel sensors count quiet time from each interval boundary.
+- Large desktop captures render fewer timeline bars and RSSI segments, skip packet scans when the Packets tab is closed, and avoid unnecessary key retries during WPA decryption.
 
 ### Changed
 
-- Summary commands reject frame-only filters. Use `radair frames --filter` for frame type, subtype, station, and decrypted-payload queries.
-- `radair validate` reports an error for anonymized scenarios that need a MAC address filter to match the original captures.
+- Bumped workspace crates (`wifi-oui`, `wifi-core`, `wifi-capture`, `radair`) to `0.4.3` and refreshed golden CLI baselines (`crates/radair/tests/golden/`).
+- Rejected packet-level filters (`type:`, `subtype:`, `sta:`, `decrypted:`) in headless summary commands (`load_state_sync` in `crates/radair/src/headless.rs`) and removed the dead `keep_raw` branch; use `radair frames --filter` for per-packet filtering.
+- Rejected anonymized scenarios carrying MAC filters in `execute_validate` (`crates/radair/src/headless.rs`) so `radair validate` cannot pass on zero matched packets, covered by `summary_commands_reject_frame_filters_and_validate_rejects_anonymized_mac_filters`.
+- Shared What-If projection calculation across inspectors (`crates/radair/src/state/mod.rs`, `inspector.rs`, `treemap_view.rs`), reused occupancy results while skipping unused prescriptions in `crates/radair/src/state/reports.rs`, and discarded unused integrity keys after EAPOL parsing in `crates/wifi-core/src/crypto_wpa/decryptor.rs`.
+- Updated `docs/ACCURACY.md`, `docs/TEST_REPORT.md`, `docs/PERFORMANCE.md`, `README.md`, `SECURITY.md`, and `.github/ISSUE_TEMPLATE/bug_report.yml` for `v0.4.3`, including the Linux `tshark 4.2.2` HT `6.00 us` sample comparison measurement.
 
 ### Fixed
 
-- `wifi-capture` checks the worker's sudo rule, selects the extension channel for 40 MHz captures, records Linux width fallback, and drains buffered libpcap packets before polling again.
-- Multi-adapter capture rejects repeated interfaces. Multi-sensor capture reports individual errors while the remaining streams continue.
-- `wifi-core` retains counts for unknown channels, excludes invalid dwell intervals from coverage calculations, and caps simulated retries against the remaining packet count.
-- WPA session analysis accepts key renewal on established connections and skips repeated group-key attempts. The Wi-Fi 6 airtime estimate no longer treats padding as a packet extension duration.
-- The loss tracker admits new transmitters after reaching its capacity. Capture merging excludes corrupt frames from clock alignment and bounds output timestamps.
-- The desktop limits the height of packet details and station clusters, clears deferred treemap selections, and keeps packet highlights within their original trace.
-- Enterprise networks with virtual access points from a known radio prefix avoid false rogue-AP alerts. OUI imports accept full-length addresses with /24, /28, or /36 masks.
-- CSV exports include capture hardware and interface metadata when available. Field survey logs keep the primary channel busy time, and benchmark processes can write output beyond the pipe buffer size.
+- Tightened `sudo_list_grants_nopass_for_exe` and removed the `sudo -n true` shortcut in `crates/wifi-capture/src/live.rs` so unrelated `NOPASSWD` rules or `(rootless)` entries fall back to `pkexec`.
+- Selected valid HT40 extension sidebands and reported Linux width fallbacks accurately in `crates/wifi-capture/src/radio_linux.rs`, `live.rs`, and `remote.rs`.
+- Drained buffered libpcap packets before polling in `crates/wifi-capture/src/live.rs` to reduce per-packet `poll()` overhead on macOS BPF and Linux.
+- Preserved the `1200ms` SSH teardown wait during active traffic, isolated remote `iw` hopper output, replaced the EOF watchdog with a shell reader, and surfaced per-sensor errors in `run_multi_remote_sensor_capture` (`crates/wifi-capture/src/remote.rs`, covered by `multi_remote_sensor_reports_partial_failure_while_keeping_live_stream`).
+- Rejected duplicate local interfaces in `crates/wifi-capture/src/multi_local.rs` (`capture-multi`) and seeded fixed-channel sensor dwell from each interval boundary in `run_sensor_stream_from_receiver` (`crates/wifi-capture/src/offline.rs`, covered by `sensor_stream_seeds_quiet_dwell_from_interval_start`).
+- Skipped unrelated JSONL records missing timestamps in `radair trend` (`crates/radair/src/sensor.rs`).
+- Retained packet and airtime counters for channel-less captures in `crates/wifi-core/src/node_tree.rs` and matched enterprise virtual AP radio prefixes against each burned-in physical radio in `crates/wifi-core/src/observations.rs`.
+- Computed `--retry-cap` targets against remaining frames in `crates/wifi-core/src/what_if.rs` (`retry_cap_uses_remaining_packet_count`), ignored invalid dwell segments, and compared QBSS against channel-wide airtime in `compute_unexplained_occupancy` (`crates/wifi-core/src/unexplained.rs`, covered by `filtered_bssid_compares_qbss_against_channel_wide_airtime`).
+- Accepted `Secure=1` EAPOL M2 key renewals on established sessions and tried each multicast GTK at most once in `crates/wifi-core/src/crypto_wpa/decryptor.rs`.
+- Stopped treating Radiotap `PRE_FEC_PAD` as HE packet extension duration (`pe_us: 0`), decoded Radiotap present bitmaps as fixed-size words without per-packet `Vec` allocations in `crates/wifi-core/src/radiotap_ext.rs` (`he_pre_fec_pad_does_not_fabricate_packet_extension_duration`), and batched roaming recency updates in `crates/wifi-core/src/roaming.rs`.
+- Evicted oldest sequence baselines at `MAX_SEQ_TRACKERS` in `SequenceLossTracker` (`crates/wifi-core/src/loss.rs`, covered by `evicts_oldest_sequence_baseline_at_capacity_so_new_flows_track`), excluded bad-FCS beacons from TSF alignment while clamping output timestamps to `u64::MAX / 1_000` in `merge_pcapng_files` (`crates/wifi-core/src/merge.rs`, covered by `merge_ignores_bad_fcs_beacons_for_alignment_and_clamps_extreme_timestamps`), preserved capture host fields in CSV headers (`crates/wifi-core/src/provenance.rs`), and accepted full-length CIDR prefixes in `crates/wifi-oui/src/oui_db.rs`.
+- Waited for previous live adapter cleanup before restarting capture (`crates/radair/src/state/worker.rs`), rebuilt packet indices on demand (`crates/radair/src/state/mod.rs`), applied full alerting BSSID sets to `!warn:any` and `!wids:any` (`crates/radair/src/state/filtering.rs`, covered by `excluding_wids_uses_all_alerts_for_packet_and_vendor_rows`), fitted packet details in short viewports and scoped dissector state per trace and frame (`crates/radair/src/ui/packets_view.rs`), cleared deferred treemap clicks on view changes (`crates/radair/src/ui/treemap_view.rs`), bounded the station IE cluster panel (`crates/radair/src/ui/networks_view.rs`), and bounded timeline and RSSI rendering by viewport width (`crates/radair/src/ui/timeline.rs`, `spectrum_view.rs`).
+- Isolated primary-channel busy time in `scripts/ap_survey_logger.sh`, drained verbose subprocess output in `scripts/bench_competitors.py`, and read only required `tshark` fields in `scripts/compare_wireshark.py`.
 
 ### Security
 
-- The release workflow pins GitHub Actions to commit hashes.
+- Pinned all GitHub Actions in `.github/workflows/release.yml` to full commit SHAs.
+
+### Hardware scope
+
+- Verified across `208` workspace and golden CLI tests (`0` failed, `0` ignored), `11/11` Linux functional CLI checks, local `.deb` packaging, and `383` audited dependency packages (`LICENSE AUDIT PASSED`).
+- Physical `6 GHz` live capture (`MT7921AU`), multi-NIC concurrent arrays, physical OpenWrt AP `iw survey` correlation, and on-device Raspberry Pi ARM64 field testing remain pending physical hardware availability.
 
 ## [0.4.2] - 2026-11-29
 
@@ -281,7 +295,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Se
 - Verified `127 / 127` workspace and golden tests, `383`-package `LICENSE AUDIT PASSED`, Linux `MT7612U` live monitor (`2.4 GHz` / `5 GHz` +DFS), `Kismet 2026.10.R1` process-tree benchmark, `86,591`-frame anonymized residential field traces with `tshark 4.2.2` calibration, macOS Apple M2 `11/11 PASS`, and Windows 11 `9/9 PASS` + passive fallback (`4,420` frames).
 - Physical `6 GHz` / `802.11ax` live capture (`MT7921AU`), multi-NIC concurrent arrays (`capture-multi`), physical OpenWrt `iw survey` correlation, and Raspberry Pi field deployment remain pending physical hardware availability.
 
-[Unreleased]: https://github.com/sarsdev-tr/RadAir/compare/v0.4.2...main
+[0.4.3]: https://github.com/sarsdev-tr/RadAir/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/sarsdev-tr/RadAir/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/sarsdev-tr/RadAir/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/sarsdev-tr/RadAir/compare/v0.3.0...v0.4.0
