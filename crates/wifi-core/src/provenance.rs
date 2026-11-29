@@ -345,6 +345,8 @@ impl ProvenanceMetadata {
             || self.driver_name.is_some()
             || self.kernel_release.is_some()
             || self.pcapng_shb_os.is_some()
+            || self.pcapng_shb_hardware.is_some()
+            || self.pcapng_if_name.is_some()
         {
             let _ = writeln!(
                 out,
@@ -527,6 +529,7 @@ mod tests {
         let mut prov = ProvenanceMetadata::new("live.pcapng", "default", true);
         prov.pcapng_shb_hardware = Some("MediaTek MT7612U".to_owned());
         prov.pcapng_if_name = Some("wlx0".to_owned());
+        assert!(prov.to_csv_comment_header().contains("if_name=wlx0"));
         let md = prov.to_markdown_block();
         assert!(md.contains("adapter `MediaTek MT7612U`"));
         assert!(md.contains("iface `wlx0`"));
