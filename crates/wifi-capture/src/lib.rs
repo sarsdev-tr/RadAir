@@ -167,7 +167,8 @@ pub fn set_adapter_channel(adapter_id: &str, channel: u32) -> Result<(), Actiona
     set_adapter_channel_with_width(adapter_id, channel, None)
 }
 
-/// Tunes a monitor-mode interface to `channel` with an optional channel bandwidth (`HT20..160MHz`).
+/// Tunes a monitor-mode interface to `channel`. Linux also accepts a bandwidth request.
+/// Windows and macOS tune the channel only.
 pub fn set_adapter_channel_with_width(
     adapter_id: &str,
     channel: u32,

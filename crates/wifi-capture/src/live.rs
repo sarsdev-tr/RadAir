@@ -849,7 +849,6 @@ fn apply_initial_channel_plan(
             None,
         ),
     };
-    let requested_width = width.map_or(20, ChannelWidth::mhz);
     #[cfg(target_os = "linux")]
     let (res, width_mhz) = {
         let result = crate::radio_linux::tune_channel(
@@ -860,7 +859,7 @@ fn apply_initial_channel_plan(
         let width_mhz = if matches!(result, Ok(false)) {
             20
         } else {
-            requested_width
+            width.map_or(20, ChannelWidth::mhz)
         };
         (result.map(|_| ()), width_mhz)
     };
@@ -877,7 +876,7 @@ fn apply_initial_channel_plan(
             std::thread::sleep(Duration::from_millis(50));
             res = crate::set_adapter_channel_with_width(adapter_guid, target_ch, width);
         }
-        (res, requested_width)
+        (res, 0)
     };
     if !should_suppress_error_50_switch(cfg!(windows), &res)
         && let Some(sender) = tx
@@ -967,7 +966,7 @@ fn spawn_channel_hopper(
                     let _ = tx.send(CaptureEvent::ChannelSwitch {
                         ts_us: crate::now_us(),
                         channel: ch,
-                        width_mhz: 20,
+                        width_mhz: if cfg!(target_os = "linux") { 20 } else { 0 },
                         ok: true,
                     });
                 }
@@ -990,7 +989,7 @@ fn spawn_channel_hopper(
                     let _ = tx.send(CaptureEvent::ChannelSwitch {
                         ts_us: crate::now_us(),
                         channel: ch,
-                        width_mhz: 20,
+                        width_mhz: 0,
                         ok: false,
                     });
                     if !any_succeeded && consecutive_failures >= channels.len() * 2 {
