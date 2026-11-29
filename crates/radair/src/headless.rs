@@ -726,6 +726,17 @@ fn load_state_sync(
     filter: Option<&str>,
 ) -> Result<RadAirState, String> {
     let query = parse_valid_filter(filter)?;
+    if query.predicates.iter().any(|p| {
+        matches!(
+            p,
+            FilterPredicate::FrameKindMatch(_)
+                | FilterPredicate::SubtypeContains(_)
+                | FilterPredicate::DecryptedOnly
+                | FilterPredicate::StationContains(_)
+        )
+    }) {
+        return Err("This summary does not support frame filters. Use the frames command.".into());
+    }
     let mut state = RadAirState::new_headless(policy);
 
     if source == "--sample" {
@@ -752,11 +763,6 @@ fn load_state_sync(
     {
         return Err("Invalid or empty --psk specification".into());
     }
-    let keep_raw = query
-        .predicates
-        .iter()
-        .any(|p| matches!(p, FilterPredicate::DecryptedOnly));
-
     let path = Path::new(source);
     let dwell_path = wifi_capture::offline::dwell_sidecar_path(path);
     if let Ok(segs) = wifi_capture::offline::read_dwell_csv(&dwell_path) {
@@ -769,15 +775,8 @@ fn load_state_sync(
         |ts_us, mut data| {
             if data.len() > crate::state::MAX_PACKET_BYTES {
                 data.truncate(crate::state::MAX_PACKET_BYTES);
-                data.shrink_to_fit();
             }
-            let meta = state
-                .analyzer
-                .ingest_radiotap_packet(&data, ts_us)
-                .map(|f| crate::state::PacketFilterMeta::from_frame(&f));
-            if keep_raw {
-                state.push_raw_packet_in_memory(ts_us, data, meta);
-            }
+            state.analyzer.ingest_radiotap_packet(&data, ts_us);
             loaded += 1;
             true
         },
