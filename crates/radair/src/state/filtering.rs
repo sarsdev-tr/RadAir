@@ -256,7 +256,7 @@ impl RadAirState {
             .analyzer
             .store
             .first_ts_us
-            .or_else(|| self.raw_packets.front().map(|(t, _)| *t))
+            .or_else(|| self.raw_packets.front().map(|(t, _, _)| *t))
             .unwrap_or(0);
         let query = FilterQuery::parse(&self.filter_text);
         let has_filter = !query.is_empty();
@@ -277,7 +277,7 @@ impl RadAirState {
         self.raw_packets
             .iter()
             .enumerate()
-            .filter_map(|(idx, (ts_us, data))| {
+            .filter_map(|(idx, (ts_us, data, _))| {
                 let rel_us = ts_us.saturating_sub(first_ts);
                 if let Some(start) = self.time_range_start_us
                     && rel_us < start

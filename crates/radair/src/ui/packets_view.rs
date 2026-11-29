@@ -106,7 +106,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         .analyzer
         .store
         .first_ts_us
-        .or_else(|| state.raw_packets.front().map(|(t, _)| *t))
+        .or_else(|| state.raw_packets.front().map(|(t, _, _)| *t))
         .unwrap_or(0);
 
     let total_rows = state.cached_packet_indices.len();
@@ -129,7 +129,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                 let Some(&raw_idx) = state.cached_packet_indices.get(vis_idx) else {
                     continue;
                 };
-                let Some((ts_us, data)) = state.raw_packets.get(raw_idx) else {
+                let Some((ts_us, data, _)) = state.raw_packets.get(raw_idx) else {
                     continue;
                 };
                 let prev_ampdu = prev_valid_ampdu_ref(state, raw_idx);
@@ -704,7 +704,7 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
         return;
     };
     let prev_ampdu = prev_valid_ampdu_ref(state, raw_idx);
-    let Some((ts_us, data)) = state.raw_packets.get(raw_idx) else {
+    let Some((ts_us, data, _)) = state.raw_packets.get(raw_idx) else {
         return;
     };
     let data = data.clone();
@@ -1399,7 +1399,7 @@ mod tests {
         let mut saw_beacon = false;
         let mut saw_data = false;
 
-        for (ts_us, raw) in &state.raw_packets {
+        for (ts_us, raw, _) in &state.raw_packets {
             let Ok(parsed) = parse_80211_frame(raw, *ts_us, None) else {
                 continue;
             };

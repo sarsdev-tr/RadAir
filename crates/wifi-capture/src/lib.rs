@@ -98,6 +98,7 @@ pub enum CaptureEvent {
     Progress(CaptureProgress),
     Packet {
         ts_us: u64,
+        original_len: u32,
         data: Vec<u8>,
     },
     Completed {
@@ -221,7 +222,7 @@ mod tests {
                     assert!(p.total_bytes > 0);
                     saw_progress = true;
                 }
-                CaptureEvent::Packet { ts_us, data } => {
+                CaptureEvent::Packet { ts_us, data, .. } => {
                     packets.push((ts_us, data));
                 }
                 CaptureEvent::Completed { total_packets, .. } => {
@@ -388,7 +389,7 @@ mod tests {
 
         loop {
             match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(CaptureEvent::Packet { ts_us, data }) => {
+                Ok(CaptureEvent::Packet { ts_us, data, .. }) => {
                     raw_count += 1;
                     analyzer.ingest_radiotap_packet(&data, ts_us);
                 }
@@ -418,7 +419,7 @@ mod tests {
         let _ = handle.join();
         while let Ok(ev) = rx.try_recv() {
             match ev {
-                CaptureEvent::Packet { ts_us, data } => {
+                CaptureEvent::Packet { ts_us, data, .. } => {
                     raw_count += 1;
                     analyzer.ingest_radiotap_packet(&data, ts_us);
                 }

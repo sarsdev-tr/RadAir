@@ -532,6 +532,15 @@ fn stream_live_pcap_reader_tracked<R: Read>(
         }
 
         fn on_frame(&mut self, ts_us: u64, data: &[u8]) -> std::ops::ControlFlow<()> {
+            self.on_frame_with_len(ts_us, data, data.len() as u32)
+        }
+
+        fn on_frame_with_len(
+            &mut self,
+            ts_us: u64,
+            data: &[u8],
+            original_len: u32,
+        ) -> std::ops::ControlFlow<()> {
             if self.pending_reconnected.swap(false, Ordering::Relaxed) {
                 let _ = self
                     .tx
@@ -545,6 +554,7 @@ fn stream_live_pcap_reader_tracked<R: Read>(
                 .send(CaptureEvent::Packet {
                     ts_us,
                     data: crate::offline::bounded_packet_vec(data),
+                    original_len,
                 })
                 .is_err()
             {
@@ -1021,9 +1031,20 @@ pub fn run_multi_remote_sensor_capture(
 
     for ev in inner_rx {
         match ev {
-            CaptureEvent::Packet { ts_us, data } => {
+            CaptureEvent::Packet {
+                ts_us,
+                data,
+                original_len,
+            } => {
                 total_packets = total_packets.saturating_add(1);
-                if tx.send(CaptureEvent::Packet { ts_us, data }).is_err() {
+                if tx
+                    .send(CaptureEvent::Packet {
+                        ts_us,
+                        data,
+                        original_len,
+                    })
+                    .is_err()
+                {
                     stop_flag.store(true, Ordering::Relaxed);
                     break;
                 }

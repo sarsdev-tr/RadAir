@@ -15,8 +15,9 @@ use wifi_capture::{
 use wifi_core::{FcsFilterMode, parse_80211_frame};
 
 use super::{
-    MAX_PACKET_BYTES, MAX_RAW_BUFFER_BYTES, MAX_RAW_PACKETS, PacketFilterMeta, ProductState,
-    RadAirState, SelectedEntity, SourceKind, TreemapDrillLevel, WORKER_CHANNEL_CAPACITY,
+    BufferedPacket, MAX_PACKET_BYTES, MAX_RAW_BUFFER_BYTES, MAX_RAW_PACKETS, PacketFilterMeta,
+    ProductState, RadAirState, SelectedEntity, SourceKind, TreemapDrillLevel,
+    WORKER_CHANNEL_CAPACITY,
 };
 
 pub(crate) struct ActiveWorker {
@@ -29,7 +30,7 @@ pub(crate) struct ActiveWorker {
     pub(crate) pending_recent_file: Option<PathBuf>,
     pub(crate) last_refresh: Instant,
     pub(crate) pending_refresh: bool,
-    pub(crate) received_packets: VecDeque<(u64, Vec<u8>)>,
+    pub(crate) received_packets: VecDeque<BufferedPacket>,
     pub(crate) received_meta: VecDeque<Option<PacketFilterMeta>>,
     pub(crate) received_bytes: usize,
 }
@@ -37,25 +38,25 @@ pub(crate) struct ActiveWorker {
 impl ActiveWorker {
     pub(crate) fn push_offline_packet(
         &mut self,
-        ts_us: u64,
-        data: Vec<u8>,
+        packet: BufferedPacket,
         meta: Option<PacketFilterMeta>,
         max_packets: usize,
         max_bytes: usize,
     ) -> u64 {
+        let data = &packet.1;
         let mut evicted = 0u64;
         while !self.received_packets.is_empty()
             && (self.received_packets.len() >= max_packets
                 || self.received_bytes.saturating_add(data.len()) > max_bytes)
         {
-            if let Some((_, ev_data)) = self.received_packets.pop_front() {
+            if let Some((_, ev_data, _)) = self.received_packets.pop_front() {
                 self.received_bytes = self.received_bytes.saturating_sub(ev_data.len());
             }
             self.received_meta.pop_front();
             evicted = evicted.saturating_add(1);
         }
         self.received_bytes = self.received_bytes.saturating_add(data.len());
-        self.received_packets.push_back((ts_us, data));
+        self.received_packets.push_back(packet);
         self.received_meta.push_back(meta);
         evicted
     }
@@ -242,7 +243,7 @@ impl RadAirState {
         self.analyzer.restore_dwell_state(dwells, pending_dwell);
         self.raw_packet_meta.clear();
         self.raw_packet_meta.reserve(packets.len());
-        for (ts_us, data) in &packets {
+        for (ts_us, data, _) in &packets {
             let meta = self
                 .analyzer
                 .ingest_radiotap_packet(data, *ts_us)
@@ -273,6 +274,7 @@ impl RadAirState {
                 let n = raw.len();
                 self.raw_packet_meta.reserve(n);
                 for (ts_us, mut data) in raw {
+                    let original_len = data.len() as u32;
                     if data.len() > MAX_PACKET_BYTES {
                         data.truncate(MAX_PACKET_BYTES);
                         data.shrink_to_fit();
@@ -282,7 +284,7 @@ impl RadAirState {
                         .ingest_radiotap_packet(&data, ts_us)
                         .map(|f| PacketFilterMeta::from_frame(&f));
                     self.raw_buffer_bytes = self.raw_buffer_bytes.saturating_add(data.len());
-                    self.raw_packets.push_back((ts_us, data));
+                    self.raw_packets.push_back((ts_us, data, original_len));
                     self.raw_packet_meta.push_back(meta);
                 }
                 self.source_kind = SourceKind::Sample(n);
@@ -545,22 +547,21 @@ impl RadAirState {
     /// `MAX_RAW_BUFFER_BYTES`.
     pub(crate) fn push_raw_packet_in_memory(
         &mut self,
-        ts_us: u64,
-        data: Vec<u8>,
+        packet: BufferedPacket,
         meta: Option<PacketFilterMeta>,
     ) {
-        self.push_raw_packet_capped(ts_us, data, meta, MAX_RAW_PACKETS);
+        self.push_raw_packet_capped(packet, meta, MAX_RAW_PACKETS);
     }
 
     /// Appends one packet into `raw_packets`, evicting the oldest entries once `cap` or
     /// `MAX_RAW_BUFFER_BYTES` is reached.
     pub fn push_raw_packet_capped(
         &mut self,
-        ts_us: u64,
-        mut data: Vec<u8>,
+        packet: BufferedPacket,
         meta: Option<PacketFilterMeta>,
         cap: usize,
     ) {
+        let (ts_us, mut data, original_len) = packet;
         let cap = cap.max(1);
         if data.len() > MAX_PACKET_BYTES {
             data.truncate(MAX_PACKET_BYTES);
@@ -570,7 +571,7 @@ impl RadAirState {
             && (self.raw_packets.len() >= cap
                 || self.raw_buffer_bytes.saturating_add(data.len()) > MAX_RAW_BUFFER_BYTES)
         {
-            let Some((_ev_ts, ev_data)) = self.raw_packets.pop_front() else {
+            let Some((_ev_ts, ev_data, _)) = self.raw_packets.pop_front() else {
                 break;
             };
             self.selected_packet_idx = match self.selected_packet_idx {
@@ -585,7 +586,7 @@ impl RadAirState {
             self.dropped_raw_packets = self.dropped_raw_packets.saturating_add(1);
         }
         self.raw_buffer_bytes = self.raw_buffer_bytes.saturating_add(data.len());
-        self.raw_packets.push_back((ts_us, data));
+        self.raw_packets.push_back((ts_us, data, original_len));
         self.raw_packet_meta.push_back(meta);
     }
 
@@ -632,7 +633,7 @@ impl RadAirState {
             self.status_notice = Some(msg);
             return;
         }
-        for (ts_us, pkt_bytes) in &self.raw_packets {
+        for (ts_us, pkt_bytes, _) in &self.raw_packets {
             if let Ok(frame) = parse_80211_frame(pkt_bytes, *ts_us, None) {
                 self.analyzer
                     .observe_eapol_from_raw_frame(pkt_bytes, &frame);
@@ -714,7 +715,7 @@ impl RadAirState {
         let mut finished = false;
         let mut dirty = false;
         let mut new_error: Option<ActionableCaptureError> = None;
-        let mut live_incoming: Vec<(u64, Vec<u8>, Option<PacketFilterMeta>)> = Vec::new();
+        let mut live_incoming: Vec<(BufferedPacket, Option<PacketFilterMeta>)> = Vec::new();
         let mut completed_recent_file: Option<PathBuf> = None;
 
         if let Some(ref mut w) = self.worker {
@@ -726,7 +727,11 @@ impl RadAirState {
                             self.product_state = ProductState::Loading(prog);
                         }
                     }
-                    Ok(CaptureEvent::Packet { ts_us, mut data }) => {
+                    Ok(CaptureEvent::Packet {
+                        ts_us,
+                        mut data,
+                        original_len,
+                    }) => {
                         if data.len() > MAX_PACKET_BYTES {
                             data.truncate(MAX_PACKET_BYTES);
                             data.shrink_to_fit();
@@ -736,12 +741,11 @@ impl RadAirState {
                             .ingest_radiotap_packet(&data, ts_us)
                             .map(|f| PacketFilterMeta::from_frame(&f));
                         if w.is_live {
-                            live_incoming.push((ts_us, data, meta));
+                            live_incoming.push(((ts_us, data, original_len), meta));
                             dirty = true;
                         } else {
                             let evicted = w.push_offline_packet(
-                                ts_us,
-                                data,
+                                (ts_us, data, original_len),
                                 meta,
                                 MAX_RAW_PACKETS,
                                 MAX_RAW_BUFFER_BYTES,
@@ -784,7 +788,7 @@ impl RadAirState {
                             self.raw_packets = std::mem::take(&mut w.received_packets);
                             self.raw_packet_meta = std::mem::take(&mut w.received_meta);
                             self.raw_buffer_bytes =
-                                self.raw_packets.iter().map(|(_, d)| d.len()).sum();
+                                self.raw_packets.iter().map(|(_, d, _)| d.len()).sum();
                         }
                         self.is_live_capturing = false;
                         self.is_stopping_live = false;
@@ -803,7 +807,7 @@ impl RadAirState {
                             self.raw_packets = std::mem::take(&mut w.received_packets);
                             self.raw_packet_meta = std::mem::take(&mut w.received_meta);
                             self.raw_buffer_bytes =
-                                self.raw_packets.iter().map(|(_, d)| d.len()).sum();
+                                self.raw_packets.iter().map(|(_, d, _)| d.len()).sum();
                             dirty = true;
                         }
                         self.is_live_capturing = false;
@@ -818,7 +822,7 @@ impl RadAirState {
                             self.raw_packets = std::mem::take(&mut w.received_packets);
                             self.raw_packet_meta = std::mem::take(&mut w.received_meta);
                             self.raw_buffer_bytes =
-                                self.raw_packets.iter().map(|(_, d)| d.len()).sum();
+                                self.raw_packets.iter().map(|(_, d, _)| d.len()).sum();
                             dirty = true;
                         }
                         self.is_live_capturing = false;
@@ -845,11 +849,11 @@ impl RadAirState {
         }
 
         let mut ring_wrote_any = false;
-        for (ts_us, data, meta) in live_incoming {
+        for ((ts_us, data, original_len), meta) in live_incoming {
             if !self.ring_record_failed
                 && let Some(ref mut ring) = self.ring_writer
             {
-                match ring.append_packet(ts_us, &data) {
+                match ring.append_packet_with_len(ts_us, &data, original_len) {
                     Ok(()) => {
                         self.ring_recorded_packets = self.ring_recorded_packets.saturating_add(1);
                         ring_wrote_any = true;
@@ -864,7 +868,7 @@ impl RadAirState {
                     }
                 }
             }
-            self.push_raw_packet_in_memory(ts_us, data, meta);
+            self.push_raw_packet_in_memory((ts_us, data, original_len), meta);
         }
         if ring_wrote_any
             && self.ring_last_flush.elapsed() >= std::time::Duration::from_secs(2)

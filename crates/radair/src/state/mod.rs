@@ -37,6 +37,8 @@ use wifi_core::{escape_csv_cell, provenance::sanitize_md_inline};
 use worker::ActiveWorker;
 
 pub const WORKER_CHANNEL_CAPACITY: usize = 4_096;
+pub type BufferedPacket = (u64, Vec<u8>, u32);
+
 pub const MAX_RAW_PACKETS: usize = 250_000;
 pub const MAX_PACKET_BYTES: usize = 65_536;
 pub const MAX_RAW_BUFFER_BYTES: usize = 256 * 1024 * 1024;
@@ -280,7 +282,7 @@ pub struct RadAirState {
     pub(crate) cached_network_rows: Option<NetworkRowsCache>,
     pub time_range_start_us: Option<u64>,
     pub time_range_end_us: Option<u64>,
-    pub raw_packets: VecDeque<(u64, Vec<u8>)>,
+    pub raw_packets: VecDeque<BufferedPacket>,
     pub(crate) raw_packet_meta: VecDeque<Option<PacketFilterMeta>>,
     pub(crate) raw_buffer_bytes: usize,
     pub trace_epoch: u64,
