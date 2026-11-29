@@ -46,6 +46,8 @@ Pre-built binaries with `SHA256SUMS.txt` and GitHub SLSA build provenance attest
 - **Linux (`x86_64`):** `radair_*.deb` / `radair-linux-x86_64.tar.gz` (includes GUI-free `radair-sensor`)
 - **macOS (Universal `arm64` + `x86_64`):** `RadAir-macos-universal.dmg`
 
+The `v0.4.4` Linux x86_64 desktop download requires glibc 2.43. On Ubuntu or Pop!_OS 24.04, build that version from source. Subsequent Linux packages target glibc 2.35. The release workflow runs the packaged desktop CLI on Ubuntu 22.04, 24.04, and 26.04 and replays the sample trace with the ARM64 sensor under emulation.
+
 ### Build from Source
 
 You can test the desktop UI and CLI without a wireless adapter using the built-in 3,156-frame capture:
