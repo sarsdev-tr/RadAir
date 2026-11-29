@@ -39,11 +39,12 @@ jobs:
           gh api "$api/actions/artifacts/$id/zip" > build.zip
           echo "$digest  build.zip" | sha256sum -c -
           mkdir subjects
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" --pattern '*-glibc2.35.*' -D subjects
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" --pattern '*-glibc2.35.deb' --pattern '*-glibc2.35.tar.gz' --pattern 'SHA256SUMS-linux-glibc2.35.txt' -D subjects
           for asset in "radair_${TAG#v}_amd64-glibc2.35.deb" radair-linux-x86_64-glibc2.35.tar.gz radair-sensor-linux-aarch64-glibc2.35.tar.gz; do
             unzip -p build.zip "linux/${asset/-glibc2.35/}" | cmp - "subjects/$asset"
           done
-          test "$(find subjects -type f | wc -l)" -eq 3
+          test "$(find subjects -type f | wc -l)" -eq 4
+          (cd subjects && sha256sum *.deb *.tar.gz | LC_ALL=C sort -k2 | cmp - SHA256SUMS-linux-glibc2.35.txt)
           jq -n --slurpfile run run.json --arg digest "$digest" --arg id "$id" '
             $run[0] as $r | {
               buildDefinition: {
