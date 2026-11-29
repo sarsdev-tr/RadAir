@@ -315,8 +315,6 @@ pub struct Wpa2Decryptor {
     ptk_key_order: VecDeque<(MacAddr, MacAddr)>,
     active_gtks: BTreeMap<(MacAddr, u8), SessionTk>,
     gtk_order: VecDeque<(MacAddr, u8)>,
-    active_igtks: BTreeMap<(MacAddr, u16), SessionTk>,
-    igtk_order: VecDeque<(MacAddr, u16)>,
     pub handshakes_captured: u64,
 }
 
@@ -384,9 +382,6 @@ impl Wpa2Decryptor {
         clear_bounded_map(&mut self.active_gtks, &mut self.gtk_order, |gtk| {
             gtk.zeroize();
         });
-        clear_bounded_map(&mut self.active_igtks, &mut self.igtk_order, |igtk| {
-            igtk.zeroize();
-        });
         self.handshakes_captured = 0;
     }
 
@@ -453,17 +448,6 @@ impl Wpa2Decryptor {
             MAX_ACTIVE_EAPOL_TKS,
             (bssid, key_id & 0x03),
             gtk,
-            |old| old.zeroize(),
-        );
-    }
-
-    fn insert_active_igtk(&mut self, bssid: MacAddr, key_id: u16, igtk: SessionTk) {
-        insert_bounded_fifo(
-            &mut self.active_igtks,
-            &mut self.igtk_order,
-            MAX_ACTIVE_EAPOL_TKS,
-            (bssid, key_id),
-            igtk,
             |old| old.zeroize(),
         );
     }
@@ -692,8 +676,8 @@ impl Wpa2Decryptor {
                     if let Some((key_id, gtk)) = kdes.gtk {
                         self.insert_active_gtk(ap_mac, key_id, gtk);
                     }
-                    if let Some((key_id, igtk)) = kdes.igtk {
-                        self.insert_active_igtk(ap_mac, key_id, igtk);
+                    if let Some((_, mut igtk)) = kdes.igtk {
+                        igtk.zeroize();
                     }
                     zeroize_slice(&mut unwrapped);
                 }
