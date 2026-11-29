@@ -105,6 +105,49 @@ fn what_if_cache_reuses_result_until_config_or_snapshot_changes() {
 }
 
 #[test]
+fn filtered_export_preserves_original_packet_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.pcapng");
+    let dest = dir.path().join("filtered.pcapng");
+    let bytes = wifi_core::synth_pcap::generate_sample_pcapng_bytes();
+    let packets = wifi_core::extract_raw_packets_from_bytes(&bytes).unwrap();
+    let (ts, packet) = &packets[0];
+    let original_len = packet.len() as u32 + 1000;
+    let file = std::fs::File::create(&source).unwrap();
+    wifi_capture::offline::write_packet_slices_to_pcapng(
+        &file,
+        [(*ts, packet.as_slice(), original_len)],
+        &wifi_capture::offline::build_write_metadata(None),
+    )
+    .unwrap();
+    drop(file);
+
+    let mut state = RadAirState::new_headless(RfPolicyProfile::Default);
+    state.start_loading_file(source);
+    let worker = state.worker.as_mut().unwrap();
+    worker.pending_recent_file = None;
+    worker.join_handle.take().unwrap().join().unwrap();
+    state.poll_worker(&egui::Context::default());
+    assert_eq!(state.raw_packets[0].2, original_len);
+    assert_eq!(state.export_filtered_pcapng_to_path(&dest).unwrap(), 1);
+
+    let file = std::fs::File::open(&dest).unwrap();
+    struct Length(Option<u32>);
+    impl wifi_core::CaptureVisitor for Length {
+        fn on_frame(&mut self, _: u64, _: &[u8]) -> std::ops::ControlFlow<()> {
+            panic!("expected original length");
+        }
+        fn on_frame_with_len(&mut self, _: u64, _: &[u8], len: u32) -> std::ops::ControlFlow<()> {
+            self.0 = Some(len);
+            std::ops::ControlFlow::Continue(())
+        }
+    }
+    let mut length = Length(None);
+    wifi_core::visit_capture_reader_controlled(file, &mut length).unwrap();
+    assert_eq!(length.0, Some(original_len));
+}
+
+#[test]
 fn exports_pcapng_to_path_and_reloads() {
     let mut state = RadAirState::new();
     state.load_sample_capture();
@@ -309,7 +352,7 @@ fn evicts_oldest_raw_packets_above_cap_in_memory() {
     let mut rt_ack = vec![0u8, 0, 8, 0, 0, 0, 0, 0];
     rt_ack.extend_from_slice(&[0xD4, 0x00, 0x00, 0x00, 1, 2, 3, 4, 5, 6]);
     for i in 0..5u64 {
-        state.push_raw_packet_capped(i * 1000, rt_ack.clone(), None, 2);
+        state.push_raw_packet_capped((i * 1000, rt_ack.clone(), rt_ack.len() as u32), None, 2);
     }
 
     assert_eq!(state.raw_packets.len(), 2);
@@ -383,7 +426,9 @@ fn applies_wpa2_psk_and_decrypts_ccmp_frame_via_state() {
             .analyzer
             .ingest_radiotap_packet(&bytes, ts)
             .map(|f| PacketFilterMeta::from_frame(&f));
-        state.raw_packets.push_back((ts, bytes));
+        state
+            .raw_packets
+            .push_back((ts, bytes.clone(), bytes.len() as u32));
         state.raw_packet_meta.push_back(meta);
     }
 
@@ -426,12 +471,16 @@ fn streams_remote_tcp_sensor_into_active_state() {
         if let Some(ref w) = state.worker {
             while let Ok(ev) = w.rx.try_recv() {
                 match ev {
-                    CaptureEvent::Packet { ts_us, data } => {
+                    CaptureEvent::Packet {
+                        ts_us,
+                        data,
+                        original_len,
+                    } => {
                         let meta = state
                             .analyzer
                             .ingest_radiotap_packet(&data, ts_us)
                             .map(|f| PacketFilterMeta::from_frame(&f));
-                        state.raw_packets.push_back((ts_us, data));
+                        state.raw_packets.push_back((ts_us, data, original_len));
                         state.raw_packet_meta.push_back(meta);
                     }
                     CaptureEvent::Completed { .. } | CaptureEvent::Error(_) => {
@@ -521,8 +570,8 @@ fn offline_worker_enforces_byte_cap_and_matching_stations_respects_time_slice() 
         received_meta: VecDeque::new(),
         received_bytes: 0,
     };
-    let evicted1 = worker.push_offline_packet(1, vec![0xAA; 600], None, 100, 1024);
-    let evicted2 = worker.push_offline_packet(2, vec![0xBB; 600], None, 100, 1024);
+    let evicted1 = worker.push_offline_packet((1, vec![0xAA; 600], 600), None, 100, 1024);
+    let evicted2 = worker.push_offline_packet((2, vec![0xBB; 600], 600), None, 100, 1024);
     assert_eq!(evicted1, 0);
     assert_eq!(evicted2, 1);
     assert_eq!(worker.received_packets.len(), 1);
@@ -646,7 +695,12 @@ fn ring_recorder_captures_live_stream_to_valid_pcapng() {
 
     let (tx, rx) = crossbeam_channel::unbounded();
     for (ts_us, data) in feed {
-        tx.send(CaptureEvent::Packet { ts_us, data }).expect("send");
+        tx.send(CaptureEvent::Packet {
+            ts_us,
+            original_len: data.len() as u32,
+            data,
+        })
+        .expect("send");
     }
     tx.send(CaptureEvent::Completed {
         total_packets: expected,
@@ -878,14 +932,14 @@ fn filter_dsl_kleene_negation_consistent_across_all_views() {
 fn selected_packet_idx_adjusts_on_eviction_and_oui_override_applies() {
     let mut state = RadAirState::new_headless(wifi_core::RfPolicyProfile::Default);
     for ts in [1_000u64, 2_000, 3_000] {
-        state.push_raw_packet_capped(ts, vec![0u8; 32], None, 3);
+        state.push_raw_packet_capped((ts, vec![0u8; 32], 32), None, 3);
     }
     state.selected_packet_idx = Some(2);
-    state.push_raw_packet_capped(4_000, vec![0u8; 32], None, 3);
+    state.push_raw_packet_capped((4_000, vec![0u8; 32], 32), None, 3);
     assert_eq!(state.selected_packet_idx, Some(1));
 
     state.selected_packet_idx = Some(0);
-    state.push_raw_packet_capped(5_000, vec![0u8; 32], None, 3);
+    state.push_raw_packet_capped((5_000, vec![0u8; 32], 32), None, 3);
     assert_eq!(state.selected_packet_idx, None);
     drop(state);
 
@@ -1016,7 +1070,8 @@ fn apply_wpa_psk_handles_datapad_handshake_and_protected_gtk_rotation() {
             .analyzer
             .ingest_radiotap_packet(&pkt, ts)
             .map(|f| PacketFilterMeta::from_frame(&f));
-        state.push_raw_packet_in_memory(ts, pkt, meta);
+        let len = pkt.len() as u32;
+        state.push_raw_packet_in_memory((ts, pkt, len), meta);
     }
 
     assert_eq!(state.analyzer.wpa_decryptor.active_key_count(), 0);
@@ -1142,6 +1197,7 @@ fn remote_label_strips_query_poll_respects_filter_debounce_and_pending_refresh()
     let (pkt_ts, pkt_data) = sample_pkts.into_iter().next().expect("at least one pkt");
     tx.send(CaptureEvent::Packet {
         ts_us: pkt_ts,
+        original_len: pkt_data.len() as u32,
         data: pkt_data,
     })
     .unwrap();
@@ -1203,7 +1259,7 @@ fn decrypt_cache_tracks_absolute_index_and_clears_on_eviction() {
     assert!(pkts.len() >= 4);
 
     for (ts, data) in pkts.iter().take(3) {
-        state.push_raw_packet_capped(*ts, data.clone(), None, 3);
+        state.push_raw_packet_capped((*ts, data.clone(), data.len() as u32), None, 3);
     }
     let raw0 = state.raw_packets[0].1.clone();
     let _ = state.cached_decrypted_packet(0, &raw0);
@@ -1218,7 +1274,7 @@ fn decrypt_cache_tracks_absolute_index_and_clears_on_eviction() {
 
     // Triggering front eviction must clear stale decrypt cache and increment dropped_raw_packets.
     let (ts3, data3) = &pkts[3];
-    state.push_raw_packet_capped(*ts3, data3.clone(), None, 3);
+    state.push_raw_packet_capped((*ts3, data3.clone(), data3.len() as u32), None, 3);
     assert!(state.dropped_raw_packets >= 1);
     assert!(state.cached_packet_decrypt.is_none());
 

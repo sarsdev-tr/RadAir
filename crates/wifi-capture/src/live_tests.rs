@@ -47,6 +47,7 @@ fn stdio_capture_event_framing_roundtrips_all_variants() {
         }),
         CaptureEvent::Packet {
             ts_us: 1_700_000_000_123_456,
+            original_len: 1024,
             data: vec![0x00, 0x00, 0x18, 0x00, 0x80, 0x00, 0xff],
         },
         CaptureEvent::Error(ActionableCaptureError {
@@ -101,7 +102,11 @@ fn stdio_capture_event_framing_roundtrips_all_variants() {
     ) {
         (
             CaptureEvent::Progress(p),
-            CaptureEvent::Packet { ts_us, data },
+            CaptureEvent::Packet {
+                ts_us,
+                data,
+                original_len,
+            },
             CaptureEvent::Error(err),
             CaptureEvent::Completed {
                 total_packets,
@@ -120,6 +125,7 @@ fn stdio_capture_event_framing_roundtrips_all_variants() {
             assert_eq!(p.total_bytes, 4096);
             assert_eq!(p.packets_read, 12);
             assert_eq!(*ts_us, 1_700_000_000_123_456);
+            assert_eq!(*original_len, 1024);
             assert_eq!(data, &[0x00, 0x00, 0x18, 0x00, 0x80, 0x00, 0xff]);
             assert_eq!(err.what_happened, "Test error");
             assert!(err.can_fallback_to_offline);
@@ -539,7 +545,10 @@ fn extract_pcap_packet_validates_bounds_and_timestamps() {
         len: payload.len() as u32,
     };
     let parsed = unsafe { extract_pcap_packet(&valid_hdr, payload.as_ptr()) };
-    assert_eq!(parsed, Some((10_000_250, payload.to_vec())));
+    assert_eq!(
+        parsed,
+        Some((10_000_250, payload.to_vec(), payload.len() as u32))
+    );
 
     let bad_zero = PcapPkthdr {
         ts: libc_timeval(10, 250),

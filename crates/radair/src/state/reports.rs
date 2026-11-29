@@ -121,9 +121,11 @@ impl RadAirState {
         self.write_export(path, |file| {
             offline::write_packet_slices_to_pcapng(
                 file,
-                indices
-                    .into_iter()
-                    .filter_map(|idx| self.raw_packets.get(idx).map(|(ts, d)| (*ts, d.as_slice()))),
+                indices.into_iter().filter_map(|idx| {
+                    self.raw_packets
+                        .get(idx)
+                        .map(|(ts, d, len)| (*ts, d.as_slice(), *len))
+                }),
                 &offline::build_write_metadata(None),
             )
             .map_err(|e| e.to_string())

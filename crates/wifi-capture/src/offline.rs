@@ -129,7 +129,21 @@ pub fn read_file_packets(
 /// Reads packets from a `.pcap` or `.pcapng` file while optionally computing SHA-256 and SHB/IDB provenance.
 pub fn read_file_packets_with_meta(
     path: &Path,
-    on_packet: impl FnMut(u64, Vec<u8>) -> bool,
+    mut on_packet: impl FnMut(u64, Vec<u8>) -> bool,
+    on_progress: impl FnMut(CaptureProgress),
+    compute_metadata: bool,
+) -> Result<(u64, u64, CaptureFileMetadata), ActionableCaptureError> {
+    read_file_packets_with_lengths(
+        path,
+        |ts, data, _| on_packet(ts, data),
+        on_progress,
+        compute_metadata,
+    )
+}
+
+fn read_file_packets_with_lengths(
+    path: &Path,
+    on_packet: impl FnMut(u64, Vec<u8>, u32) -> bool,
     on_progress: impl FnMut(CaptureProgress),
     compute_metadata: bool,
 ) -> Result<(u64, u64, CaptureFileMetadata), ActionableCaptureError> {
@@ -165,7 +179,7 @@ pub fn read_file_packets_with_meta(
 
     impl<F, P> wifi_core::CaptureVisitor for OfflineVisitor<'_, F, P>
     where
-        F: FnMut(u64, Vec<u8>) -> bool,
+        F: FnMut(u64, Vec<u8>, u32) -> bool,
         P: FnMut(CaptureProgress),
     {
         fn on_shb(&mut self, shb: &SectionHeaderBlock<'_>) {
@@ -177,7 +191,16 @@ pub fn read_file_packets_with_meta(
         }
 
         fn on_frame(&mut self, ts_us: u64, data: &[u8]) -> std::ops::ControlFlow<()> {
-            if !(self.on_packet)(ts_us, bounded_packet_vec(data)) {
+            self.on_frame_with_len(ts_us, data, data.len() as u32)
+        }
+
+        fn on_frame_with_len(
+            &mut self,
+            ts_us: u64,
+            data: &[u8],
+            original_len: u32,
+        ) -> std::ops::ControlFlow<()> {
+            if !(self.on_packet)(ts_us, bounded_packet_vec(data), original_len) {
                 return std::ops::ControlFlow::Break(());
             }
             self.packet_count += 1;
@@ -271,10 +294,17 @@ pub fn stream_capture_file(
     tx: &Sender<CaptureEvent>,
 ) -> Result<u64, ActionableCaptureError> {
     let mut channel_closed = false;
-    let (count, duration_ms, meta) = read_file_packets_with_meta(
+    let (count, duration_ms, meta) = read_file_packets_with_lengths(
         path,
-        |ts_us, data| {
-            if tx.send(CaptureEvent::Packet { ts_us, data }).is_err() {
+        |ts_us, data, original_len| {
+            if tx
+                .send(CaptureEvent::Packet {
+                    ts_us,
+                    data,
+                    original_len,
+                })
+                .is_err()
+            {
                 channel_closed = true;
                 false
             } else {
@@ -547,13 +577,19 @@ pub fn export_packet_slices_to_pcapng_with_meta<'a>(
         requires_elevation: false,
     })?;
 
-    write_packet_slices_to_pcapng(&file, packets, meta)
+    write_packet_slices_to_pcapng(
+        &file,
+        packets
+            .into_iter()
+            .map(|(ts, bytes)| (ts, bytes, bytes.len().min(u32::MAX as usize) as u32)),
+        meta,
+    )
 }
 
 /// Serializes packets to an open output file.
 pub fn write_packet_slices_to_pcapng<'a>(
     file: &File,
-    packets: impl IntoIterator<Item = (u64, &'a [u8])>,
+    packets: impl IntoIterator<Item = (u64, &'a [u8], u32)>,
     meta: &PcapNgWriteMetadata,
 ) -> Result<usize, ActionableCaptureError> {
     use std::io::Write;
@@ -579,11 +615,11 @@ pub fn write_packet_slices_to_pcapng<'a>(
         })?;
 
     let mut written = 0usize;
-    for (ts_us, data) in packets {
+    for (ts_us, data, original_len) in packets {
         let epb = EnhancedPacketBlock {
             interface_id: 0,
             timestamp: Duration::from_micros(ts_us),
-            original_len: data.len().min(u32::MAX as usize) as u32,
+            original_len: original_len.max(data.len().min(u32::MAX as usize) as u32),
             data: Cow::Borrowed(data),
             options: vec![],
         };
@@ -794,10 +830,20 @@ impl PcapNgSpillWriter {
     }
 
     pub fn append_packet(&mut self, ts_us: u64, data: &[u8]) -> Result<(), ActionableCaptureError> {
+        self.append_packet_with_len(ts_us, data, data.len().min(u32::MAX as usize) as u32)
+    }
+
+    /// Appends the captured bytes and preserves the original packet length.
+    pub fn append_packet_with_len(
+        &mut self,
+        ts_us: u64,
+        data: &[u8],
+        original_len: u32,
+    ) -> Result<(), ActionableCaptureError> {
         let epb = EnhancedPacketBlock {
             interface_id: 0,
             timestamp: Duration::from_micros(ts_us),
-            original_len: data.len().min(u32::MAX as usize) as u32,
+            original_len: original_len.max(data.len().min(u32::MAX as usize) as u32),
             data: Cow::Borrowed(data),
             options: vec![],
         };
@@ -903,6 +949,16 @@ impl PcapNgRingWriter {
     }
 
     pub fn append_packet(&mut self, ts_us: u64, data: &[u8]) -> Result<(), ActionableCaptureError> {
+        self.append_packet_with_len(ts_us, data, data.len().min(u32::MAX as usize) as u32)
+    }
+
+    /// Appends the captured bytes and preserves the original packet length.
+    pub fn append_packet_with_len(
+        &mut self,
+        ts_us: u64,
+        data: &[u8],
+        original_len: u32,
+    ) -> Result<(), ActionableCaptureError> {
         let approx_block = (data.len() as u64).saturating_add(40);
         if self.active.is_none()
             || self.current_bytes.saturating_add(approx_block) > self.max_bytes_per_file
@@ -910,7 +966,7 @@ impl PcapNgRingWriter {
             self.rotate()?;
         }
         if let Some(ref mut w) = self.active {
-            w.append_packet(ts_us, data)?;
+            w.append_packet_with_len(ts_us, data, original_len)?;
             self.current_bytes = self.current_bytes.saturating_add(approx_block);
         }
         Ok(())
@@ -956,9 +1012,7 @@ fn scan_existing_ring_files(
 }
 
 /// Computes the `.dwell.csv` sidecar path paired with a `.pcap` or `.pcapng` trace file.
-pub fn dwell_sidecar_path(capture_path: &Path) -> std::path::PathBuf {
-    std::path::PathBuf::from(format!("{}.dwell.csv", capture_path.display()))
-}
+pub use wifi_core::output::dwell_sidecar_path;
 
 /// Writes channel dwell segments as a CSV sidecar (`start_ts_us,end_ts_us,band,channel,width_mhz,ok`).
 pub fn write_dwell_csv(
@@ -1146,10 +1200,14 @@ pub(crate) fn run_headless_capture_to_file_internal(
             stop_flag.store(true, Ordering::Relaxed);
         }
         match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(CaptureEvent::Packet { ts_us, data }) => {
+            Ok(CaptureEvent::Packet {
+                ts_us,
+                data,
+                original_len,
+            }) => {
                 deadline.get_or_insert_with(|| Instant::now() + effective_dur);
                 last_pkt_ts = last_pkt_ts.max(ts_us);
-                if let Err(e) = writer.append_packet(ts_us, &data) {
+                if let Err(e) = writer.append_packet_with_len(ts_us, &data, original_len) {
                     write_err = Some(e);
                     stop_flag.store(true, Ordering::Relaxed);
                     break;
@@ -1302,7 +1360,7 @@ pub(crate) fn run_sensor_stream_from_receiver(
                 Duration::from_millis(50)
             };
             match rx.recv_timeout(wait) {
-                Ok(CaptureEvent::Packet { ts_us, data }) => {
+                Ok(CaptureEvent::Packet { ts_us, data, .. }) => {
                     if started.is_none() {
                         let s = Instant::now();
                         started = Some(s);
@@ -1648,6 +1706,7 @@ mod tests {
         let rt_ack = vec![0u8, 0, 8, 0, 0, 0, 0, 0, 0xD4, 0, 0, 0, 1, 2, 3, 4, 5, 6];
         tx.send(CaptureEvent::Packet {
             ts_us: 1_000,
+            original_len: rt_ack.len() as u32,
             data: rt_ack,
         })
         .unwrap();
@@ -1695,6 +1754,7 @@ mod tests {
         .unwrap();
         tx.send(CaptureEvent::Packet {
             ts_us: t0 + 1_000,
+            original_len: rt_ack.len() as u32,
             data: rt_ack.clone(),
         })
         .unwrap();
@@ -1714,6 +1774,7 @@ mod tests {
                     late_packet_us = crate::now_us() + 60_000_000;
                     tx.send(CaptureEvent::Packet {
                         ts_us: late_packet_us,
+                        original_len: rt_ack.len() as u32,
                         data: rt_ack.clone(),
                     })
                     .unwrap();

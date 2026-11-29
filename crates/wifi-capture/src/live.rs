@@ -1029,7 +1029,7 @@ unsafe extern "C" {
 unsafe fn extract_pcap_packet(
     hdr_ptr: *const PcapPkthdr,
     data_ptr: *const u8,
-) -> Option<(u64, Vec<u8>)> {
+) -> Option<(u64, Vec<u8>, u32)> {
     if (hdr_ptr as usize).is_multiple_of(std::mem::align_of::<PcapPkthdr>()) {
         // SAFETY: `hdr_ptr` alignment was verified and libpcap guarantees valid `PcapPkthdr` when `rc == 1`.
         let hdr = unsafe { &*hdr_ptr };
@@ -1049,7 +1049,7 @@ unsafe fn extract_pcap_packet(
             // SAFETY: `caplen` passed bounds validation (`1..=65_535`, `<= len`).
             let bytes =
                 unsafe { std::slice::from_raw_parts(data_ptr, hdr.caplen as usize) }.to_vec();
-            return Some((us, bytes));
+            return Some((us, bytes, hdr.len));
         }
     }
 
@@ -1076,7 +1076,7 @@ unsafe fn extract_pcap_packet(
                 // SAFETY: `caplen` passed t64 bounds validation (`1..=65_535`, `<= len`).
                 let bytes =
                     unsafe { std::slice::from_raw_parts(data_ptr, t64.caplen as usize) }.to_vec();
-                return Some((us, bytes));
+                return Some((us, bytes, t64.len));
             }
         }
     }
@@ -1182,12 +1182,18 @@ fn pump_live_packets(
         }
         if rc == 1 && !hdr_ptr.is_null() && !data_ptr.is_null() {
             // SAFETY: `rc == 1` guarantees non-null `hdr_ptr` and `data_ptr` valid until the next pcap call.
-            let Some((ts_us, slice)) = (unsafe { extract_pcap_packet(hdr_ptr, data_ptr) }) else {
+            let Some((ts_us, slice, original_len)) =
+                (unsafe { extract_pcap_packet(hdr_ptr, data_ptr) })
+            else {
                 continue;
             };
             total += 1;
             if tx
-                .send(CaptureEvent::Packet { ts_us, data: slice })
+                .send(CaptureEvent::Packet {
+                    ts_us,
+                    data: slice,
+                    original_len,
+                })
                 .is_err()
             {
                 stop_flag.store(true, Ordering::Relaxed);
@@ -2088,9 +2094,17 @@ fn read_opt_str<R: Read>(r: &mut R) -> std::io::Result<Option<String>> {
 
 pub(crate) fn write_capture_event<W: Write>(w: &mut W, ev: &CaptureEvent) -> std::io::Result<()> {
     match ev {
-        CaptureEvent::Packet { ts_us, data } => {
-            w.write_all(&[1u8])?;
+        CaptureEvent::Packet {
+            ts_us,
+            data,
+            original_len,
+        } => {
+            let truncated = *original_len != data.len() as u32;
+            w.write_all(&[if truncated { 8 } else { 1 }])?;
             w.write_all(&ts_us.to_le_bytes())?;
+            if truncated {
+                w.write_all(&original_len.to_le_bytes())?;
+            }
             write_len_bytes(w, data)
         }
         CaptureEvent::Completed {
@@ -2154,11 +2168,19 @@ pub(crate) fn read_capture_event<R: Read>(r: &mut R) -> std::io::Result<Option<C
     }
 
     match tag[0] {
-        1 => {
+        1 | 8 => {
             let mut ts_buf = [0u8; 8];
             r.read_exact(&mut ts_buf)?;
+            let original_len = if tag[0] == 8 {
+                let mut len = [0u8; 4];
+                r.read_exact(&mut len)?;
+                Some(u32::from_le_bytes(len))
+            } else {
+                None
+            };
             let data = read_len_bytes(r)?;
             Ok(Some(CaptureEvent::Packet {
+                original_len: original_len.unwrap_or(data.len() as u32),
                 ts_us: u64::from_le_bytes(ts_buf),
                 data,
             }))
