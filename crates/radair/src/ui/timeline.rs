@@ -13,7 +13,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     if bucket_count == 0 {
         return;
     }
-    let alert_buckets = state.cached_alert_buckets().clone();
+    state.cached_alert_buckets();
 
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
@@ -66,6 +66,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                             .color(ThemeTokens::TEXT_MUTED)
                     };
                 ui.add(egui::Label::new(range_text).truncate());
+                let alert_buckets = &state.cached_alert_buckets.as_ref().unwrap().buckets;
                 if !alert_buckets.is_empty() {
                     let has_crit = alert_buckets
                         .values()
@@ -121,14 +122,27 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         };
         let slot_w = (bar_rect.width() - 4.0) / span as f32;
 
-        for (slot_pos, (&idx, b)) in buckets.iter().enumerate() {
+        let alerts = &state.cached_alert_buckets.as_ref().unwrap().buckets;
+        let mut iter = buckets.iter().enumerate().peekable();
+        while let Some((slot_pos, (&idx, mut b))) = iter.next() {
             let rel = if use_compressed {
                 slot_pos
             } else {
                 (idx - min_idx) as usize
             };
-            let x0 = bar_rect.min.x + 2.0 + rel as f32 * slot_w;
-            let bar_w = (slot_w - 1.5).max(2.0);
+            let pixel = (rel as f32 * slot_w).floor();
+            let mut severity = alerts.get(&idx).copied();
+            let mut end_idx = idx;
+            while let Some(&(pos, (&next_idx, next))) = iter.peek() {
+                let next_rel = if use_compressed { pos } else { (next_idx - min_idx) as usize };
+                if (next_rel as f32 * slot_w).floor() != pixel { break; }
+                if next.totals.total_airtime_us > b.totals.total_airtime_us { b = next; }
+                severity = severity.into_iter().chain(alerts.get(&next_idx).copied()).min();
+                end_idx = next_idx;
+                iter.next();
+            }
+            let x0 = bar_rect.min.x + 2.0 + pixel;
+            let bar_w = (slot_w - 1.5).max(1.0);
             let h_avail = bar_rect.height() - 6.0;
 
             let total_h = (b.totals.total_airtime_us as f32 / max_airtime) * h_avail;
@@ -188,7 +202,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             }
 
             // WIDS / High-Retry Alert Marker strip at top of bucket slot
-            if let Some(&sev) = alert_buckets.get(&idx) {
+            if let Some(sev) = severity {
                 let alert_col = ThemeTokens::severity_color(sev);
                 painter.rect_filled(
                     Rect::from_min_max(
@@ -212,7 +226,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             if let (Some(s), Some(e)) = (state.time_range_start_us, state.time_range_end_us) {
                 let s_b = s / wifi_core::BUCKET_DURATION_US;
                 let e_b = e / wifi_core::BUCKET_DURATION_US;
-                if idx >= s_b && idx <= e_b {
+                if end_idx >= s_b && idx <= e_b {
                     painter.rect_filled(
                         Rect::from_min_max(
                             Pos2::new(x0, bar_rect.min.y + 1.0),
@@ -253,7 +267,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                 buckets.get(&idx).map(|b| (idx, b))
             };
             b_opt.map(|(idx, b)| {
-                let alert_line = match alert_buckets.get(&idx) {
+                let alert_line = match alerts.get(&idx) {
                     Some(sev) => format!("\nALERT [{}]: Inspect this second!", sev.label()),
                     None => String::new(),
                 };
