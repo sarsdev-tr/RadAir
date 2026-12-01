@@ -334,6 +334,9 @@ fn shift_timestamp(ts_us: u64, offset_us: i64) -> u64 {
 
 /// Merges multiple 802.11 Radiotap captures into one multi-IDB `.pcapng` trace, aligning
 /// timestamps via shared beacon `(BSSID, TSF)` pairs and deduplicating overlapping captures.
+///
+/// `dedup_window_us` is inclusive (`aligned_ts` difference `<= dedup_window_us`), so `0`
+/// deduplicates identical frames that share the same aligned timestamp.
 pub fn merge_pcapng_files(
     sources: &[MergeSourceSpec],
     out_path: &Path,
@@ -661,6 +664,49 @@ mod tests {
             })
             .unwrap();
             assert_eq!(bodies, [0, 1]);
+        }
+    }
+
+    #[test]
+    fn merge_dedup_window_boundary_is_inclusive() {
+        let dir = tempfile::tempdir().unwrap();
+        let sources = ["first", "second"].map(|name| MergeSourceSpec {
+            path: dir.path().join(name),
+            adapter_name: name.into(),
+        });
+        let bssid = [2, 0, 0, 0, 0, 1];
+        let mut mpdu = vec![0x08, 0, 0, 0];
+        mpdu.extend_from_slice(&[2, 0, 0, 0, 0, 2]);
+        mpdu.extend_from_slice(&bssid);
+        mpdu.extend_from_slice(&bssid);
+        mpdu.extend_from_slice(&[0x10, 0, 0]);
+
+        for (ts_first, ts_second, window, expected_deduped, expected_output) in [
+            (10_000u64, 15_000u64, 5_000u64, 1u64, 1u64),
+            (10_000, 15_001, 5_000, 0, 2),
+            (10_000, 10_000, 0, 1, 1),
+            (10_000, 10_001, 0, 0, 2),
+        ] {
+            for (spec, time) in [(&sources[0], ts_first), (&sources[1], ts_second)] {
+                let data = build_radiotap_frame(
+                    SynthRadio {
+                        tsft_us: time,
+                        freq_mhz: 2412,
+                        rssi_dbm: -45,
+                        bad_fcs: false,
+                        ampdu_ref: None,
+                        phy: SynthPhy::Legacy { rate_500kbps: 12 },
+                    },
+                    &mpdu,
+                );
+                write_pcapng_pkts(&spec.path, &[(time, data)]);
+            }
+
+            let output = tempfile::tempfile().unwrap();
+            let report = merge_into(&sources, &output, window, false).unwrap();
+            assert_eq!(report.adapters[1].tsf_offset_us, 0);
+            assert_eq!(report.deduped_frames, expected_deduped);
+            assert_eq!(report.output_frames, expected_output);
         }
     }
 
