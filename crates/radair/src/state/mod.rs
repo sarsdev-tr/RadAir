@@ -40,7 +40,7 @@ pub const WORKER_CHANNEL_CAPACITY: usize = 4_096;
 pub type BufferedPacket = (u64, Vec<u8>, u32);
 
 pub const MAX_RAW_PACKETS: usize = 250_000;
-pub const MAX_PACKET_BYTES: usize = 65_536;
+pub const MAX_PACKET_BYTES: usize = 65_535;
 pub const MAX_RAW_BUFFER_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

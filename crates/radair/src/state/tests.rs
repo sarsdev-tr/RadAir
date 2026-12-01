@@ -362,6 +362,51 @@ fn evicts_oldest_raw_packets_above_cap_in_memory() {
 }
 
 #[test]
+fn push_raw_packet_capped_truncates_oversized_data_and_preserves_original_len() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("oversized.pcapng");
+    let mut state = RadAirState::new_headless(wifi_core::RfPolicyProfile::Default);
+    let mut oversized = vec![0u8; MAX_PACKET_BYTES + 128];
+    oversized[..18].copy_from_slice(&[
+        0, 0, 8, 0, 0, 0, 0, 0, 0xD4, 0x00, 0x00, 0x00, 1, 2, 3, 4, 5, 6,
+    ]);
+    let original_len = (MAX_PACKET_BYTES + 512) as u32;
+    let meta = wifi_core::parse_80211_frame(&oversized, 1_000, None)
+        .ok()
+        .map(|f| PacketFilterMeta::from_frame(&f));
+    assert!(meta.is_some());
+
+    state.push_raw_packet_capped((1_000, oversized, original_len), meta, 4);
+
+    assert_eq!(state.raw_packets.len(), 1);
+    assert_eq!(state.raw_packets[0].1.len(), MAX_PACKET_BYTES);
+    assert_eq!(state.raw_buffer_bytes, MAX_PACKET_BYTES);
+    assert_eq!(state.raw_packets[0].2, original_len);
+
+    assert_eq!(state.export_filtered_pcapng_to_path(&dest).unwrap(), 1);
+
+    let file = std::fs::File::open(&dest).unwrap();
+    struct Observed(Vec<(usize, u32)>);
+    impl wifi_core::CaptureVisitor for Observed {
+        fn on_frame(&mut self, _: u64, _: &[u8]) -> std::ops::ControlFlow<()> {
+            panic!("expected original length");
+        }
+        fn on_frame_with_len(
+            &mut self,
+            _: u64,
+            data: &[u8],
+            len: u32,
+        ) -> std::ops::ControlFlow<()> {
+            self.0.push((data.len(), len));
+            std::ops::ControlFlow::Continue(())
+        }
+    }
+    let mut observed = Observed(Vec::new());
+    wifi_core::visit_capture_reader_controlled(file, &mut observed).unwrap();
+    assert_eq!(observed.0, vec![(MAX_PACKET_BYTES, original_len)]);
+}
+
+#[test]
 fn applies_wpa2_psk_and_decrypts_ccmp_frame_via_state() {
     use wifi_core::crypto_wpa::{derive_ptk, encrypt_ccmp_mpdu, hmac_sha1, pbkdf2_hmac_sha1};
 
