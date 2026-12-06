@@ -371,7 +371,7 @@ pub enum CipherSuite {
     VendorSpecific([u8; 4]),
 }
 
-/// Authentication and Key Management (AKM) suite (`Encryption/KeyManagement` from Acrylic REA).
+/// Authentication and Key Management (AKM) suite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AkmSuite {
     Dot1X,
@@ -395,7 +395,7 @@ pub enum AkmSuite {
     VendorSpecific([u8; 4]),
 }
 
-/// 802.11 protocol amendments supported by an AP (`AmendmentType` from WiFi Explorer Pro REA).
+/// 802.11 protocol amendments supported by an AP.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AmendmentFlags {
     pub dot11d: bool, // Country

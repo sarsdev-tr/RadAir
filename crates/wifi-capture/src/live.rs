@@ -2,7 +2,7 @@
 //! Dynamic `libloading`-backed `wpcap.dll` / `libpcap` live 802.11 capture loop.
 //!
 //! Avoids compile-time dependency on Npcap Developer SDK `.lib` files on Windows
-//! while seamlessly binding `wpcap.dll` when Npcap Runtime is installed.
+//! while loading `wpcap.dll` dynamically when Npcap Runtime is installed.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 #[cfg(target_os = "linux")]

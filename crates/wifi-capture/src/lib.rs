@@ -81,9 +81,9 @@ impl CaptureProgress {
     }
 }
 
-/// Synsation 3-part actionable error state (What happened / Why / What to do next).
+/// Structured capture error with summary, cause, and recovery guidance.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{what_happened} — {why_it_happened}")]
+#[error("{what_happened}: {why_it_happened}")]
 pub struct ActionableCaptureError {
     pub what_happened: String,
     pub why_it_happened: String,
@@ -202,7 +202,7 @@ mod tests {
 
     #[test]
     fn offline_streaming_and_pcapng_export_roundtrip() {
-        let dir = std::env::temp_dir().join("radair_phase4_test");
+        let dir = std::env::temp_dir().join("radair_capture_dir_test");
         std::fs::create_dir_all(&dir).unwrap();
         let src_path = dir.join("in.pcapng");
         let dst_path = dir.join("out.pcapng");

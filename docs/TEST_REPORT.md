@@ -4,9 +4,7 @@ All 225 workspace tests passed on Linux. The merge tests cover protected dwell f
 
 The release workflow tests Linux, Windows, and macOS before packaging. Earlier hardware measurements and benchmark results retain their original versions.
 
-> **Privacy & Reproducibility Guarantee:** All live residential captures (`86,591` frames on Linux `MT7612U`) were analyzed with `--anonymize-macs radair-field-2026 --keep-oui --deterministic`. No real household/neighbor SSIDs or un-anonymized individual MAC addresses appear anywhere in this document or repository.
-
----
+All live residential captures (`86,591` frames on Linux `MT7612U`) were analyzed with `--anonymize-macs radair-field-2026 --keep-oui --deterministic`. No real household/neighbor SSIDs or un-anonymized individual MAC addresses appear anywhere in this document or repository.
 
 ## 1. Release verification summary
 
@@ -22,8 +20,6 @@ The release workflow tests Linux, Windows, and macOS before packaging. Earlier h
 | **Live Competitor Race (`Kismet 2026.10.R1`)** | **VERIFIED** | `CH 6`, `CH 36`, `All-Band Hopper` (`20 s` process tree): `radair-sensor` **`9.9-11.9 MiB` RSS** (`1.0-1.1 MiB` Private) / `0.04-0.09 s` CPU vs Kismet `62.9-63.4 MiB` RSS (`26.9-27.5 MiB` Private) / `0.71-0.76 s` CPU (`31-32` procs, `43.60 MiB` installed) |
 | **Real Residential Field Traces (`86,591` Frames)** | **VERIFIED** | Fixed `5 GHz CH 64` (Idle + Active Load) & `16`-CH hopper (`0` parse errors): `11a` MAE **`1.76-3.36 us` (`1.44-3.47%`)**, `48` unique QBSS BSSIDs (`CH 11` **`36.27 pp`** unexplained -> `CH 56` `0.86 pp`), hopper Evil-Twin FPs **`12 -> 0`**, `0.00%` high-entropy Vendor-IE alerts |
 
----
-
 ## 2. Test environments and binary sizes
 
 | Platform | CPU / RAM | OS / Kernel | Release Binary Size | Reference Tools Installed |
@@ -38,8 +34,6 @@ The release workflow tests Linux, Windows, and macOS before packaging. Earlier h
 | :--- | ---: | ---: | ---: | :--- |
 | `radair` | `18.61 MiB` (`19,515,120 B`) | **`14.81 MiB`** (`15,524,864 B`) | **-20.4%** | `5.89 s` -> **`5.75 s`** |
 | `radair-sensor` | `3.62 MiB` (`3,797,920 B`) | **`3.09 MiB`** (`3,240,064 B`) | **-14.7%** | -- |
-
----
 
 ## 3. Automated functionality and accuracy checks
 
@@ -60,13 +54,11 @@ Linux and macOS passed **`11 / 11` checks** (`tshark 4.2.2` / `4.6.10`). Windows
 | `Vendor-IE FP/TP baseline` | `0.020 s` | -- | `0.023 s` | `static_fp = 0`, `mutating_tp = 2` |
 | `tshark sample PHY MAE cross-check` | `0.257 s` | -- | `0.163-0.166 s` | Linux rerun with TShark 4.2.2 measured `0.00 us` MAE for 11a/11b and `6.00 us` for 11n |
 
-### B. Synthetic multi-PHY, What-If and vendor IE accuracy ([ACCURACY.md](ACCURACY.md))
+### B. Synthetic multi-PHY, What-If, and Vendor-IE accuracy ([ACCURACY.md](ACCURACY.md))
 
 - On Linux, the 3,156-frame sample yielded `0.00 us` MAE for 11a/11b and `6.00 us` for 11n against TShark 4.2.2. The separate six-PHY trace (`72` frames) aligns on `11a`/`11b` (`0.00 us`), `11g` (`+6.00 us` Clause 19 signal extension), `11n` (`0.00 us` payload and non-A-MPDU MAE), `11ac` (`2.00 us` payload MAE), and `11ax` (`16` HE frames vs. blank durations in `tshark 4.2.2`).
 - What-If Before/After validation (`760`-frame pair) achieves `0.01 pp` mean channel error across `4/4` entities (`+17.32 pp` predicted vs. `+17.33 pp` measured), and the Vendor-IE `0xDD` baseline records `0/5` static false positives and `2/2` mutating detections.
 - Full per-PHY calibration tables and methodology live in [ACCURACY.md](ACCURACY.md).
-
----
 
 ## 4. Cross-platform offline CLI and GUI performance ([PERFORMANCE.md](PERFORMANCE.md))
 
@@ -76,16 +68,12 @@ Full `100k`, `300k`, and `1M` mixed-PHY `.pcapng` CLI benchmarks and desktop GUI
 - On `1,000,000`-frame CSV export (`radair frames`), RadAir is `5.2x` faster with `8.1x` less peak RSS than `tshark 4.2.2` on Linux (`7.58 s` / `42.4 MiB`), and `~1.8x` faster with `5.0-6.1x` less peak memory than `tshark 4.6.10` on Apple M2 (`7.41-7.69 s` / `40.1-48.0 MiB`).
 - Desktop GUI idle overhead stays at `0.0%` CPU on all three operating systems (`152.2 MiB` RSS / `48.4 MiB` Private on Linux, `102.1 MiB` WS on Windows 11, `94.0-95.1 MiB` RSS on Apple M2).
 
----
-
 ## 5. Live monitor capture and Kismet benchmarks ([PERFORMANCE.md](PERFORMANCE.md))
 
 Full per-channel (`CH 6`, `CH 36`, `All-Band Hopper`) process-tree measurements for `radair capture`, `radair-sensor`, `Kismet 2026.10.R1`, `tshark`, `tcpdump`, and `airodump-ng` on Linux `MT7612U` (`wlx90de80b6a540`) live in [PERFORMANCE.md](PERFORMANCE.md):
 
 - Across `20 s` full process-tree runs, `radair-sensor` uses `9.9-11.9 MiB` Peak RSS (`1.0-1.1 MiB` Private Dirty, `0.04-0.09 s` CPU, `2` procs, `3.09 MiB` installed) compared to `Kismet 2026.10.R1` at `62.9-63.4 MiB` Peak RSS (`26.9-27.5 MiB` Private Dirty, `0.71-0.76 s` CPU, `31-32` procs, `43.60 MiB` installed).
 - Platform live-capture status for Windows 11 + `MT7612U` (`Error 50` passive capture of `4,420` frames in `15.18 s` at `10.7 MiB` WS, `Experimental`) and macOS Apple M2 `en0` (`0` raw frames in Sequoia `rfmon`, `Experimental`) is tracked alongside [HARDWARE_MATRIX.md](HARDWARE_MATRIX.md).
-
----
 
 ## 6. Residential field captures and QBSS validation ([ACCURACY.md](ACCURACY.md))
 
@@ -94,8 +82,6 @@ Anonymized over-the-air residential captures on Linux `MT7612U` (`86,591` frames
 - Repeated deterministic `--anonymize-macs` runs on the `79,926`-frame load trace produce byte-identical SHA-256 JSON reports (`f47fd31adafb2f97d0d7bcb0924f75828f7837e9a8a1c5efa25ca9416ad07e56`).
 - Over-the-air `tshark 4.2.2` calibration yields `1.76-3.36 us` (`1.44-3.47%`) `11a` MAE after restoring the `4 B` hardware FCS stripped by `mt76x2u`, and `48` QBSS BSSIDs confirm expected occupancy gaps (`36.27 pp` on `2.4 GHz CH 11` down to `0.86 pp` on `5 GHz CH 56`).
 - Real-air `diff` (`CH 64` Idle vs. Load) captures `+10.7 pp` utilization and `-54.7 pp` beacon overhead (`[HIGH_MGMT_>25%]` resolved), `216` Vendor-IE streams produce `0.00%` high-entropy alerts, and DS/HT channel attribution cuts hopper Evil-Twin false positives from `12` to `0`.
-
----
 
 ## 7. Release fixes and unverified hardware scope
 

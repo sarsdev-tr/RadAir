@@ -2112,7 +2112,7 @@ fn what_if_separates_11b_mgmt_retry_from_11n_mgmt_retry_and_syncs_inactive_filte
 }
 
 #[test]
-fn phase3_parses_reason_action_mbssid_decloak_roaming_tsf_skew_and_sticky_client() {
+fn parses_reason_action_mbssid_decloak_roaming_tsf_skew_and_sticky_client() {
     use synth_pcap::{SynthPhy, SynthRadio, build_radiotap_frame};
 
     let mut analyzer = CaptureAnalyzer::new(FcsFilterMode::AcceptEverything);

@@ -1,10 +1,8 @@
-# Third-Party Notices and Attribution
+# Third-party notices and attribution
 
-**RadAir** is free software licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**, Copyright (C) 2026 Mustafa Semih Arslan. See [LICENSE](LICENSE) for full terms.
+RadAir is free software licensed under the GNU General Public License v3.0 or later (`GPL-3.0-or-later`), Copyright (C) 2026 Mustafa Semih Arslan. See [LICENSE](LICENSE) for full terms.
 
----
-
-## 1. Rust Crate Dependencies (383 Packages Audited)
+## 1. Rust crate dependencies (383 packages audited)
 
 The table below reflects the output of `python3 scripts/license_audit.py --markdown` against `Cargo.lock` (permissive and GPLv3-compatible licenses only):
 
@@ -37,27 +35,23 @@ The table below reflects the output of `python3 scripts/license_audit.py --markd
 | `Zlib` | 3 |
 | `Zlib OR Apache-2.0 OR MIT` | 7 |
 
----
-
-## 2. Specific Third-Party Component & Font Notices
+## 2. Specific third-party component and font notices
 
 ### `epaint_default_fonts` 0.31.1 (`(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0`)
 - Used by `egui`/`eframe` when compiled with the `gui` feature (`radair` binary only; omitted from GUI-free `radair-sensor` builds via `--no-default-features`).
-- Embeds unmodified fallback font files licensed under the **SIL Open Font License 1.1 (`OFL-1.1`)** and the **Ubuntu Font Licence 1.0**.
+- Embeds unmodified fallback font files licensed under the SIL Open Font License 1.1 (`OFL-1.1`) and the Ubuntu Font Licence 1.0.
 
-### IEEE MA-L, MA-M, and MA-S OUI Registry (`assets/oui_core.tsv`, `assets/oui_compact.bin`)
+### IEEE MA-L, MA-M, and MA-S OUI registry (`assets/oui_core.tsv`, `assets/oui_compact.bin`)
 - Derived from public IEEE Registration Authority MA-L, MA-M, and MA-S assignment records (`standards-oui.ieee.org`) with curated Wi-Fi vendor short names in `crates/wifi-oui`.
 
-### Vendor-IE Signature Dictionary (`assets/vendor_ies.toml`)
+### Vendor-IE signature dictionary (`assets/vendor_ies.toml`)
 - Authored independently from public IEEE 802.11 specifications, Wi-Fi Alliance public specifications, and publicly documented `0xDD` OUI element formats.
 
-### `libpcap` (Linux / macOS Runtime Packet Capture)
-- Dynamically linked/loaded at runtime; `libpcap` is distributed under the **3-Clause BSD License**.
+### `libpcap` (Linux / macOS runtime packet capture)
+- Dynamically linked/loaded at runtime; `libpcap` is distributed under the 3-Clause BSD License.
 
----
+## 3. Npcap redistribution notice (Windows only)
 
-## 3. Npcap Redistribution Notice (Windows Only)
-
-- **Npcap is NOT bundled, embedded, or redistributed with RadAir.**
+- Npcap is NOT bundled, embedded, or redistributed with RadAir.
 - Npcap is proprietary software distributed by Nmap Software LLC under its own license (`https://npcap.com/#license`).
-- On Windows, offline trace analysis and headless CLI operation require zero third-party capture drivers. Users who wish to run **experimental** local live capture on Windows must install Npcap separately from `https://npcap.com/` with the `Support raw 802.11 traffic (and monitor mode)` option enabled.
+- On Windows, offline trace analysis and headless CLI operation require zero third-party capture drivers. Users who wish to run experimental local live capture on Windows must install Npcap separately from `https://npcap.com/` with the `Support raw 802.11 traffic (and monitor mode)` option enabled.

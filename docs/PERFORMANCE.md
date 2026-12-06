@@ -1,8 +1,8 @@
-# RadAir Performance Benchmark & Competitor Comparison
+# RadAir performance benchmark and competitor comparison
 
-Measured across **Linux (`x86_64`)**, **Windows 11 (`AMD64`)**, and **macOS (`arm64` Apple Silicon)** using [`scripts/bench_competitors.py`](../scripts/bench_competitors.py) and native platform benchmark runs.
+Measured across Linux (`x86_64`), Windows 11 (`AMD64`), and macOS (`arm64` Apple Silicon) using [`scripts/bench_competitors.py`](../scripts/bench_competitors.py) and native platform benchmark runs.
 
-## Test Environments & Binary Footprint (Measured 2026-11-24 / 2026-11-25)
+## Test environments and binary footprint (measured 2026-11-24 / 2026-11-25)
 
 | Platform | CPU / RAM | OS / Kernel | `radair` Binary Size | Local Competitors / Reference Tools |
 | :--- | :--- | :--- | ---: | :--- |
@@ -12,9 +12,7 @@ Measured across **Linux (`x86_64`)**, **Windows 11 (`AMD64`)**, and **macOS (`ar
 
 *(Linux release profile impact `[profile.release]` (`opt-level = 3`, `lto = "thin"`, `strip = "symbols"`): `radair` reduced from `18.61 MiB` to `14.81 MiB` (-20.4%) and `radair-sensor` from `3.62 MiB` to `3.05-3.09 MiB`, while 1M analyze time tightened from `5.89 s` to `5.75 s`.)*
 
----
-
-## 1. Cross-Platform Offline CLI Benchmark (Mixed-PHY `.pcapng`)
+## 1. Cross-platform offline CLI benchmark (mixed-PHY `.pcapng`)
 
 Input traces generated deterministically via `radair bench-gen` (`11a` beacons, `11ac` VHT 80 MHz A-MPDU, `11b` 2 Mbps CCK retries, `11ax` HE 80 MHz 2SS).
 
@@ -33,11 +31,8 @@ Input traces generated deterministically via `radair bench-gen` (`11a` beacons, 
 | `1,000,000` frames (`1020.4 MiB`) | `tshark -T fields` (802.11 CSV export) | 39.79 s / 342.0 MiB (`4.2.2`) | -- | 13.44-13.52 s / 239.9-293.0 MiB (`4.6.10`) |
 | `1,000,000` frames (`1020.4 MiB`) | `tcpdump -n -r` (raw dump only, zero RF analytics) | 3.53 s / 5.9 MiB | -- | 2.22-2.23 s / 2.1-2.2 MiB |
 
-Key takeaways:
-- On Linux (`1,000,000` frames), `radair frames` is **5.2x faster** (`7.58 s` vs `39.79 s`) with **8.1x less RAM** (`42.4 MiB` vs `342.0 MiB`) than `tshark 4.2.2`.
-- Even on Apple Silicon (`M2`) against newer `tshark 4.6.10`, `radair frames` remains **1.75-1.82x faster** (`7.41-7.69 s` vs `13.44-13.52 s`) with **5.0-6.1x less peak memory** (`40.1-48.0 MiB` vs `239.9-293.0 MiB`).
-
----
+- On Linux (`1,000,000` frames), `radair frames` is 5.2x faster (`7.58 s` vs `39.79 s`) with 8.1x less RAM (`42.4 MiB` vs `342.0 MiB`) than `tshark 4.2.2`.
+- On Apple Silicon (`M2`) against `tshark 4.6.10`, `radair frames` is 1.75-1.82x faster (`7.41-7.69 s` vs `13.44-13.52 s`) with 5.0-6.1x less peak memory (`40.1-48.0 MiB` vs `239.9-293.0 MiB`).
 
 ### Merge memory and runtime on Linux (2026-11-30)
 
@@ -56,9 +51,7 @@ A separate three-run comparison merged two copies of a 500,000-frame trace. Befo
 
 On the 100,000-frame trace, `radair frames --format csv --deterministic` took 0.76 s and 23.9 MiB peak RSS. The eight-field TShark export configured in the benchmark script took 4.07 s and 153.9 MiB. The CSV schemas differ.
 
----
-
-## 2. Live Desktop GUI Benchmark (Linux Wayland, Windows 11, macOS M2)
+## 2. Live desktop GUI benchmark (Linux Wayland, Windows 11, macOS M2)
 
 | Scenario | App | Linux RSS (Priv) / CPU / Idle | Windows 11 WS (Priv) / CPU / Idle | macOS M2 RSS / CPU / Idle |
 | :--- | :--- | ---: | ---: | ---: |
@@ -69,9 +62,7 @@ On the 100,000-frame trace, `radair frames --format csv --deterministic` took 0.
 | `300,000` frames (`306.1 MiB`) | **RadAir GUI** | **458.6 MiB** (`354.1` Priv) / **2.60 s** / 0.0% | **397.6 MiB** (`418.5` Priv) / **4.67 s** / 0% | **391.5-416.4 MiB** / **4.74-4.75 s** / 0.0% |
 | `300,000` frames (`306.1 MiB`) | Wireshark GUI | 559.1 MiB (`324.7` Priv) / 4.78 s / 0.0% | -- | 421.3-421.9 MiB / 4.22-4.23 s / 0.0-0.3% |
 
----
-
-## 3. Live Monitor-Mode Capture Benchmark & Field Observations
+## 3. Live monitor-mode capture benchmark and field observations
 
 ### A. Linux MT7612U (`wlx90de80b6a540`, `15 s` sequential per tool)
 
@@ -90,7 +81,7 @@ Measured via `scripts/bench_competitors.py --mode live --iface wlx90de80b6a540 -
 | **5 GHz CH 36** | `tcpdump` (monitor iface) | 15.02 | 9.1 | 0.00 | 3,458 | 507.2 | Raw dump baseline (no RF/WIDS analytics) |
 | **5 GHz CH 36** | `airodump-ng` | 16.17 | 8.2 | 15.28 | 2,272 | 117.1 | Busy terminal redraw loop (~102x more CPU than `radair`) |
 
-### 3B. Live Process-Tree Benchmark: RadAir vs Kismet `2026.10.R1` (`wlx90de80b6a540`, `20 s` per tool)
+### 3B. Live process-tree benchmark: RadAir vs Kismet `2026.10.R1` (`wlx90de80b6a540`, `20 s` per tool)
 
 Measured by sampling the full descendant process tree (`/proc` every `0.25 s`: `Private_Dirty`, `Pss`, `VmRSS`, process count, cumulative CPU seconds) and reading packet/device counts from Kismet's SQLite `.kismet` database. Installed disk footprint: `radair-sensor` **`3.09 MiB`** vs `kismet*` packages **`43.60 MiB`** (`44,651 KB`).
 
@@ -110,18 +101,16 @@ Measured by sampling the full descendant process tree (`/proc` every `0.25 s`: `
 | **All-Band Hopper** | `radair-sensor` | 21.41 | **11.9** | **7.2** | **1.1** | **0.04** | 2 | 368 | `1.7 KB` JSONL |
 | **All-Band Hopper** | `kismet` (`2026.10.R1`) | 20.68 | 63.4 | 39.0 | 27.5 | 0.76 | 31 | 234 | `844.0 KB` SQLite (`51` dev) |
 
-*(Note: Under full-tree monitoring, `radair-sensor` consumes **5.3-6.4x less Peak RSS** [`9.9-11.9 MiB` vs `62.9-63.4 MiB`], **24-27x less Private Dirty RAM** [`1.0-1.1 MiB` vs `26.9-27.5 MiB`], **8-19x less CPU** [`0.04-0.09 s` vs `0.71-0.76 s`], and **14.1x less installed disk space** [`3.09 MiB` vs `43.60 MiB`] than `Kismet 2026.10.R1`, which also loads ADS-B ICAO and multi-PHY decoders at startup.)*
+*(Under full-tree monitoring, `radair-sensor` consumes 5.3-6.4x less Peak RSS [`9.9-11.9 MiB` vs `62.9-63.4 MiB`], 24-27x less Private Dirty RAM [`1.0-1.1 MiB` vs `26.9-27.5 MiB`], 8-19x less CPU [`0.04-0.09 s` vs `0.71-0.76 s`], and 14.1x less installed disk space [`3.09 MiB` vs `43.60 MiB`] than `Kismet 2026.10.R1`, which also loads ADS-B ICAO and multi-PHY decoders at startup.)*
 
-### 3C. Windows 11 & macOS Hardware Live-Capture Findings (Measured 2026-11-24 / 2026-11-25)
+### 3C. Windows 11 and macOS hardware live-capture findings (measured 2026-11-24 / 2026-11-25)
 
-- **Windows 11 (`DESKTOP-DKLQGFT`, MediaTek MT7612U `Wi-Fi 2`, Admin + Npcap):** Re-verified 2026-11-25 with rebuilt `radair.exe` (`9,951,744 B`): offline functional/accuracy suite scored **`9/9 PASS`** (`0.085-0.268 s`, including `--psk --fail-on-wids` `rc=2` with `eapol_handshakes=1` and What-If `max_error_pp=0.01`) and `1M analyze` completed in **`6.46 s`** (`154,727` frames/s, `42.1 MiB` PeakWS). In live capture, `WlanSetInterface` fixed-channel tuning returned `ERROR_NOT_SUPPORTED (50)`, so `live.rs` emitted a non-fatal warning and passively captured **`4,420` live 802.11 frames (`894.6 KB` `.pcapng`) in `15.18 s`** at **`10.7 MiB` PeakWS** and **`0.38 s` CPU** (status remains `Experimental` because the Windows NDIS driver rejects channel switching).
-- **macOS Sequoia (`Apple M2`, built-in `en0`, `15 s`):** `radair capture` ran cleanly for `15.08-15.13 s` at `6.0-6.4 MiB` RSS and `0.0 s` CPU with zero crashes, producing a valid `.pcapng` header (`0.1 KB`, `0` raw frames) because Apple Silicon `en0` in Sequoia drops raw `rfmon` frame streaming while associated/controlled by macOS networking.
+- Windows 11 (`DESKTOP-DKLQGFT`, MediaTek MT7612U `Wi-Fi 2`, Admin + Npcap): Re-verified 2026-11-25 with rebuilt `radair.exe` (`9,951,744 B`): offline functional/accuracy suite scored `9/9 PASS` (`0.085-0.268 s`, including `--psk --fail-on-wids` `rc=2` with `eapol_handshakes=1` and What-If `max_error_pp=0.01`) and `1M analyze` completed in `6.46 s` (`154,727` frames/s, `42.1 MiB` PeakWS). In live capture, `WlanSetInterface` fixed-channel tuning returned `ERROR_NOT_SUPPORTED (50)`, so `live.rs` emitted a non-fatal warning and passively captured `4,420` live 802.11 frames (`894.6 KB` `.pcapng`) in `15.18 s` at `10.7 MiB` PeakWS and `0.38 s` CPU (status remains `Experimental` because the Windows NDIS driver rejects channel switching).
+- macOS Sequoia (`Apple M2`, built-in `en0`, `15 s`): `radair capture` ran cleanly for `15.08-15.13 s` at `6.0-6.4 MiB` RSS and `0.0 s` CPU with zero crashes, producing a valid `.pcapng` header (`0.1 KB`, `0` raw frames) because Apple Silicon `en0` in Sequoia drops raw `rfmon` frame streaming while associated/controlled by macOS networking.
 
----
-
-## 4. Why Memory Remains Bounded
+## 4. Why memory remains bounded
 
 1. Headless `radair analyze` (~34-43 MiB on 1.02 GiB) streams single-pass statistics into bounded maps (`MAX_TIME_BUCKETS = 3,600`, `MAX_QBSS_SAMPLES = 250,000`, `MAX_SEQ_TRACKERS = 32,768`, `MAX_TRACKED_BSSIDS = 4,096`) without retaining raw packet buffers (summary commands reject packet-level filters such as `decrypted:true`, which belong on `radair frames`).
-2. **Streaming `radair frames` (~40-48 MiB on 1M rows):** Streams parsed `FrameExportRow` CSV/JSONL rows directly through a `128 KiB` `BufWriter` in O(1) memory.
-3. **Interactive GUI Buffer (`256 MiB` Cap + Disk Spill):** Keeps up to `MAX_RAW_PACKETS = 250,000` (`MAX_RAW_BUFFER_BYTES = 256 MiB`) in memory for instant interactive Filter DSL queries and WPA2/WPA3 decryption before spilling evicted packets to disk via `PcapNgSpillWriter`.
-4. **Live Capture Footprint (~6-12 MiB RSS):** Headless `radair capture` and `radair-sensor` stream live Radiotap frames directly out of `libpcap` into bounded spill/interval writers without loading GUI/OpenGL stacks or Wireshark dissector tables.
+2. Streaming `radair frames` (~40-48 MiB on 1M rows): Streams parsed `FrameExportRow` CSV/JSONL rows directly through a `128 KiB` `BufWriter` in O(1) memory.
+3. Interactive GUI Buffer (`256 MiB` Cap + Disk Spill): Keeps up to `MAX_RAW_PACKETS = 250,000` (`MAX_RAW_BUFFER_BYTES = 256 MiB`) in memory for instant interactive Filter DSL queries and WPA2/WPA3 decryption before spilling evicted packets to disk via `PcapNgSpillWriter`.
+4. Live Capture Footprint (~6-12 MiB RSS): Headless `radair capture` and `radair-sensor` stream live Radiotap frames directly out of `libpcap` into bounded spill/interval writers without loading GUI/OpenGL stacks or Wireshark dissector tables.

@@ -14,7 +14,8 @@ use crate::state::{RadAirState, SelectedEntity, TreemapColorMode, TreemapDrillLe
 use crate::theme::ThemeTokens;
 use crate::ui::help_text::{MetricHelpKey, help_text};
 use crate::ui::widgets::{
-    confidence_color, explain_banner, industrial_button, status_dot_label, truncate_label,
+    confidence_color, explain_banner, friendly_observation_name, industrial_button,
+    status_dot_label, truncate_label,
 };
 
 #[derive(Clone)]
@@ -42,7 +43,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     let active_tree = state.active_tree();
     let active_observations = state.active_observations();
 
-    // 1. Compact 5-card KPI Strip (Progressive Disclosure Level 0 metrics)
+    // Compact 5-card KPI summary strip
     explain_banner(ui, state.config.explain_mode, MetricHelpKey::ViewTreemap);
     show_kpi_strip(
         ui,
@@ -645,7 +646,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                             let mut tip = String::new();
                             for (i, o) in grp.items.iter().take(4).enumerate() {
                                 if i > 0 {
-                                    tip.push_str("\n—\n");
+                                    tip.push_str("\n---\n");
                                 }
                                 tip.push_str(&format!("{}\n{}", o.title, o.recommendation));
                             }
@@ -658,8 +659,8 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                                     egui::Button::new(
                                         RichText::new(label).monospace().size(11.0).color(col),
                                     )
-                                    .fill(col.gamma_multiply(0.14))
-                                    .stroke(Stroke::new(1.0_f32, col))
+                                    .fill(col.gamma_multiply(0.10))
+                                    .stroke(Stroke::new(1.0_f32, col.gamma_multiply(0.55)))
                                     .corner_radius(CornerRadius::same(2))
                                     .min_size(egui::vec2(0.0, 22.0)),
                                 )
@@ -703,7 +704,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                                             for obs in &grp.items {
                                                 let col = ThemeTokens::severity_color(obs.severity);
                                                 let item_label = format!(
-                                                    "[CH {}] {} — {}",
+                                                    "[CH {}] {} - {}",
                                                     obs.channel,
                                                     friendly_observation_name(obs.kind),
                                                     truncate_label(&obs.title, 44)
@@ -745,27 +746,6 @@ fn observation_target(obs: &Observation) -> SelectedEntity {
         SelectedEntity::Bssid(bssid)
     } else {
         SelectedEntity::Channel(obs.band, obs.channel)
-    }
-}
-
-fn friendly_observation_name(kind: ObservationKind) -> &'static str {
-    match kind {
-        ObservationKind::BusyBssid => "Busy AP",
-        ObservationKind::TopTalker => "Top Talker",
-        ObservationKind::HighRetryRate => "High Retry",
-        ObservationKind::HighMgmtOverhead => "High Mgmt",
-        ObservationKind::NonStandard24Ghz => "Non-Std 2.4G",
-        ObservationKind::Wide24GhzChannel => "Wide 2.4G 40M",
-        ObservationKind::WeakSecurity => "Weak Security",
-        ObservationKind::SecurityMismatch => "Security Mismatch",
-        ObservationKind::HpPrinterDirectRisk => "HP Wi-Fi Direct",
-        ObservationKind::DeauthFlood => "Deauth Flood",
-        ObservationKind::BeaconFlood => "Beacon Flood",
-        ObservationKind::AuthFlood => "Auth Flood",
-        ObservationKind::EvilTwinSuspect => "Evil Twin",
-        ObservationKind::TsfEvilTwin => "TSF Evil Twin",
-        ObservationKind::StickyClient => "Sticky Client",
-        ObservationKind::MissingPmf => "Missing PMF",
     }
 }
 

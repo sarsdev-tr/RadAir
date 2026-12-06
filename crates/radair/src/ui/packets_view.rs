@@ -60,6 +60,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         .corner_radius(CornerRadius::ZERO)
         .inner_margin(Margin::symmetric(8, 5))
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             let titles = [
                 "#",
                 "Time (s)",
@@ -240,6 +241,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                     .corner_radius(CornerRadius::ZERO)
                     .inner_margin(Margin::symmetric(8, 3))
                     .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         weighted_row(ui, 22.0, &PKT_COL_WEIGHTS, |idx, col_ui| match idx {
                             0 => {
                                 col_ui.add(

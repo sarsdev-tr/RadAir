@@ -236,7 +236,7 @@ fn combine_windows_monitor_and_npcap_error_does_not_inject_admin_from_npcap_boil
     let npcap_err = ActionableCaptureError {
         what_happened: "Failed to activate live capture (pcap_activate error).".into(),
         why_it_happened: "libpcap/Npcap pcap_activate failed (code -6: interface not up).".into(),
-        // Generic boilerplate contains "Administrator" — must NOT trigger UAC
+        // Generic boilerplate contains "Administrator": must NOT trigger UAC
         what_to_do_next:
             "Run with Administrator/root privileges and verify your adapter supports Monitor Mode."
                 .into(),

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Synsation Part 08 Empty State: displays detected RF hardware + clear primary actions.
+//! Empty state view showing detected wireless hardware and primary entry actions.
 
 use egui::{CornerRadius, Margin, RichText, Stroke, Ui};
 
 use crate::state::RadAirState;
 use crate::theme::ThemeTokens;
-use crate::ui::widgets::{industrial_button, primary_button, status_dot_label};
+use crate::ui::widgets::{
+    industrial_button, industrial_button_height, primary_button, status_dot_label,
+};
 
 pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     egui::ScrollArea::vertical()
@@ -35,23 +37,18 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                 );
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new(
-                        format!(
-                            "Open a .pcap/.pcapng trace, load the built-in {} RF capture frames, or start live Monitor Mode capture on a supported wireless adapter.",
-                            wifi_core::synth_pcap::SAMPLE_PACKET_COUNT
-                        ),
-                    )
-                    .size(13.0)
-                    .color(ThemeTokens::TEXT_SECONDARY),
+                    RichText::new("Analyze 802.11 airtime, spectrum overlap, and 0xDD vendor elements.")
+                        .size(13.0)
+                        .color(ThemeTokens::TEXT_SECONDARY),
                 );
 
                 ui.add_space(16.0);
                 ui.horizontal_wrapped(|ui| {
                     let sample_btn_label = format!(
-                        "Load Sample Trace ({} Frames)",
+                        "Load Sample ({})",
                         wifi_core::synth_pcap::SAMPLE_PACKET_COUNT
                     );
-                    if primary_button(ui, &sample_btn_label, 36.0)
+                    if primary_button(ui, &sample_btn_label, 30.0)
                         .on_hover_text(
                             "Load built-in synthetic 802.11 capture with RF congestion, WIDS alerts, IE clusters, and WPA2-PSK frames",
                         )
@@ -59,7 +56,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                     {
                         state.load_sample_capture();
                     }
-                    if industrial_button(ui, "Open .pcap / .pcapng", false)
+                    if industrial_button_height(ui, "Open Capture...", false, 30.0)
                         .on_hover_text("Open a local .pcap, .pcapng, or .cap capture file (Ctrl+O)")
                         .clicked()
                         && let Some(path) = rfd::FileDialog::new()
@@ -77,7 +74,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                             .unwrap_or("Monitor Mode is not supported on this interface.");
                         let clicked = ui
                             .add_enabled_ui(can_capture, |ui| {
-                                industrial_button(ui, "Start Live Monitor Capture", false)
+                                industrial_button_height(ui, "Start Live Capture", false, 30.0)
                                     .on_hover_text("Start live 802.11 capture in Monitor Mode on the selected interface")
                                     .on_disabled_hover_text(disabled_note)
                                     .clicked()
@@ -87,7 +84,12 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                             state.start_live_capture();
                         }
                     }
-                    if industrial_button(ui, "Remote Sensor (SSH / TCP)", state.show_remote_modal)
+                    if industrial_button_height(
+                        ui,
+                        "Remote Sensor",
+                        state.show_remote_modal,
+                        30.0,
+                    )
                         .on_hover_text("Stream live Radiotap frames from a remote Linux sensor or FIFO pipe")
                         .clicked()
                     {

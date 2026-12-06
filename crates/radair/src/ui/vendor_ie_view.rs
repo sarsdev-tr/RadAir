@@ -52,7 +52,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                 )
                 .on_hover_text(
                     "Tracks byte-level differences across 0xDD Vendor-IE payloads for each (BSSID, OUI, Type) stream. \
-                     Shannon Entropy (0.0–8.0 bits/byte) flags encrypted or random telemetry (>6.5 b/B).",
+                     Shannon Entropy (0.0-8.0 bits/byte) flags encrypted or random telemetry (>6.5 b/B).",
                 );
             });
         });
@@ -65,6 +65,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         .corner_radius(CornerRadius::ZERO)
         .inner_margin(Margin::symmetric(8, 5))
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             weighted_row(ui, 20.0, &VENDOR_COL_WEIGHTS, |idx, col_ui| match idx {
                 0 => {
                     col_ui
@@ -205,6 +206,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                     .corner_radius(CornerRadius::ZERO)
                     .inner_margin(Margin::symmetric(8, 4))
                     .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         weighted_row(ui, 38.0, &VENDOR_COL_WEIGHTS, |idx, col_ui| match idx {
                             0 => {
                                 if rec.has_mutating_bytes() {

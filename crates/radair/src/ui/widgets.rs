@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Shared 8-state industrial widgets, semantic badges, progress bar and 3-part error banner.
+//! Shared desktop UI widgets, status badges, progress bar, and error banner.
 
 use egui::{Button, Color32, CornerRadius, Margin, RichText, Stroke, Ui};
 use wifi_capture::{ActionableCaptureError, CaptureProgress};
-use wifi_core::{ConfidenceBadgeInfo, ConfidenceLevel};
+use wifi_core::{ConfidenceBadgeInfo, ConfidenceLevel, ObservationKind};
 
 use crate::theme::ThemeTokens;
 use crate::ui::help_text::{MetricHelpKey, help_text};
@@ -30,6 +30,16 @@ pub fn industrial_button(ui: &mut Ui, label: &str, active: bool) -> egui::Respon
 /// Compact secondary button (`22px` height) for dense toolbars and inline action strips.
 pub fn compact_button(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
     industrial_button_sized(ui, label, active, 22.0)
+}
+
+/// Secondary crisp-bordered industrial button with an explicit minimum height.
+pub fn industrial_button_height(
+    ui: &mut Ui,
+    label: &str,
+    active: bool,
+    height: f32,
+) -> egui::Response {
+    industrial_button_sized(ui, label, active, height)
 }
 
 fn styled_industrial_button(label: &str, active: bool, min_height: f32) -> Button<'_> {
@@ -155,6 +165,7 @@ pub fn weighted_row(
                 egui::vec2(col_w, row_height),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |cell_ui| {
+                    cell_ui.set_min_size(egui::vec2(col_w, row_height));
                     let clip = cell_ui.max_rect().intersect(parent_clip);
                     cell_ui.set_clip_rect(clip);
                     cell_ui.set_max_width(col_w);
@@ -175,6 +186,28 @@ fn status_badge(ui: &mut Ui, text: &str, color: Color32) {
         .show(ui, |ui| {
             ui.label(RichText::new(text).monospace().size(11.0).color(color));
         });
+}
+
+/// Human-readable short name for an RF or WIDS observation kind.
+pub fn friendly_observation_name(kind: ObservationKind) -> &'static str {
+    match kind {
+        ObservationKind::BusyBssid => "Busy AP",
+        ObservationKind::TopTalker => "Top Talker",
+        ObservationKind::HighRetryRate => "High Retry",
+        ObservationKind::HighMgmtOverhead => "High Mgmt",
+        ObservationKind::NonStandard24Ghz => "Non-Std 2.4G",
+        ObservationKind::Wide24GhzChannel => "Wide 2.4G 40M",
+        ObservationKind::WeakSecurity => "Weak Security",
+        ObservationKind::SecurityMismatch => "Security Mismatch",
+        ObservationKind::HpPrinterDirectRisk => "HP Wi-Fi Direct",
+        ObservationKind::DeauthFlood => "Deauth Flood",
+        ObservationKind::BeaconFlood => "Beacon Flood",
+        ObservationKind::AuthFlood => "Auth Flood",
+        ObservationKind::EvilTwinSuspect => "Evil Twin",
+        ObservationKind::TsfEvilTwin => "TSF Evil Twin",
+        ObservationKind::StickyClient => "Sticky Client",
+        ObservationKind::MissingPmf => "Missing PMF",
+    }
 }
 
 /// Maps `ConfidenceLevel` to industrial semantic status color.
@@ -219,7 +252,7 @@ pub fn explain_banner(ui: &mut Ui, enabled: bool, key: MetricHelpKey) {
     ui.add_space(4.0);
 }
 
-/// Determinate loading progress bar with live byte + packet counters (Synsation Parts 02–04).
+/// Determinate loading progress bar with live byte and packet counters.
 pub fn loading_progress_panel(ui: &mut Ui, prog: &CaptureProgress, label: &str) {
     ui.centered_and_justified(|ui| {
         egui::Frame::new()
@@ -257,7 +290,7 @@ pub fn loading_progress_panel(ui: &mut Ui, prog: &CaptureProgress, label: &str) 
     });
 }
 
-/// Synsation 3-part actionable error banner (What happened / Why / What to do next + recovery actions).
+/// Actionable error banner displaying summary, cause, next step, and recovery actions.
 pub enum ErrorBannerAction {
     None,
     OpenOfflineFile,

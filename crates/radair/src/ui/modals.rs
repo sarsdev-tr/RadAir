@@ -9,7 +9,7 @@ use crate::ui::widgets::industrial_button;
 
 pub(crate) const FILTER_DSL_HELP: &str = "Boolean logic: () grouping · space / AND / && = AND · OR / || = OR · ! / - = NOT · quotes for spaces\n\
 Example: (band:5 OR band:6) !ssid:\"Guest WiFi\" rssi>=-70\n\
-• Free text (eduroam, Apple) — matches SSID, BSSID, or vendor\n\
+• Free text (eduroam, Apple) - matches SSID, BSSID, or vendor\n\
 • ssid:\"name\" · bssid:<hex> · sta:<mac> · vendor:<name>\n\
 • ch:<num> · band:2.4|5|6 · bw:20|40|80|160|320 · phy:11b|n|ac|ax|be\n\
 • sec:open|wep|wpa2|wpa3|weak · rssi>-65 · rssi>=-70 · rssi<-80 · rssi<=-85\n\
@@ -17,6 +17,23 @@ Example: (band:5 OR band:6) !ssid:\"Guest WiFi\" rssi>=-70\n\
 • ie:0xdd · oui:0050f2 · type:mgmt|data|ctrl · subtype:deauth · decrypted:true";
 
 pub fn show_all_modals(ctx: &egui::Context, state: &mut RadAirState) {
+    let any_open = state.show_about_modal
+        || state.show_filter_help
+        || state.show_wpa_modal
+        || state.show_remote_modal
+        || state.show_diff_modal;
+    if any_open {
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("modal_backdrop_scrim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .interactable(false)
+            .show(ctx, |ui| {
+                ui.allocate_exact_size(screen.size(), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(screen, 0.0, Color32::from_black_alpha(150));
+            });
+    }
     if state.show_about_modal {
         show_about_modal(ctx, state);
     }
@@ -34,11 +51,21 @@ pub fn show_all_modals(ctx: &egui::Context, state: &mut RadAirState) {
     }
 }
 
+fn modal_frame(ctx: &egui::Context) -> egui::Frame {
+    egui::Frame::window(&ctx.style())
+        .fill(ThemeTokens::BG_PANEL)
+        .stroke(egui::Stroke::new(1.0_f32, ThemeTokens::BORDER_STRONG))
+        .inner_margin(egui::Margin::same(14))
+}
+
 fn show_about_modal(ctx: &egui::Context, state: &mut RadAirState) {
     let mut open = state.show_about_modal;
     let mut close_clicked = false;
     egui::Window::new("About RadAir")
         .open(&mut open)
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .frame(modal_frame(ctx))
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .collapsible(false)
         .resizable(false)
@@ -46,7 +73,7 @@ fn show_about_modal(ctx: &egui::Context, state: &mut RadAirState) {
         .show(ctx, |ui| {
             ui.label(
                 RichText::new(format!(
-                    "RadAir {} -- IEEE 802.11 Airtime, Treemap & Vendor-IE Studio",
+                    "RadAir {} - IEEE 802.11 Airtime, Treemap & Vendor-IE Analyzer",
                     env!("CARGO_PKG_VERSION")
                 ))
                 .strong()
@@ -83,7 +110,7 @@ fn show_about_modal(ctx: &egui::Context, state: &mut RadAirState) {
             );
             ui.label(
                 RichText::new(
-                    "Ctrl+O: Open trace   ·   Ctrl+F: Focus filter   ·   1–5: Switch view\n\
+                    "Ctrl+O: Open trace   ·   Ctrl+F: Focus filter   ·   1-5: Switch view\n\
                      Space: Live capture start/stop   ·   Backspace: Treemap up   ·   Esc: Close drawer/dialog",
                 )
                 .monospace()
@@ -106,6 +133,9 @@ fn show_filter_help_modal(ctx: &egui::Context, state: &mut RadAirState) {
     let mut close_clicked = false;
     egui::Window::new("Filter DSL v2 Reference")
         .open(&mut open)
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .frame(modal_frame(ctx))
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .collapsible(false)
         .resizable(false)
@@ -128,6 +158,9 @@ fn show_wpa_modal(ctx: &egui::Context, state: &mut RadAirState) {
     let mut close_clicked = false;
     egui::Window::new("WPA2/WPA3 Keyring (CCMP / GCMP-128 / GCMP-256)")
         .open(&mut open)
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .frame(modal_frame(ctx))
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .collapsible(false)
         .resizable(false)
@@ -202,6 +235,9 @@ fn show_remote_modal(ctx: &egui::Context, state: &mut RadAirState) {
     let mut close_clicked = false;
     egui::Window::new("Remote 802.11 Sensor (SSH / TCP / Pipe)")
         .open(&mut open)
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .frame(modal_frame(ctx))
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .collapsible(false)
         .resizable(false)
@@ -273,6 +309,9 @@ fn show_diff_modal(ctx: &egui::Context, state: &mut RadAirState) {
     let mut close_clicked = false;
     egui::Window::new("Before / After RF Trace Diff")
         .open(&mut open)
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .frame(modal_frame(ctx))
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .collapsible(false)
         .resizable(true)

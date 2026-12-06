@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Locked DESIGN.md Industrial Tactical Telemetry tokens (`#0B0D10` dark slate, 0px/2px geometry, 1px hairline borders).
+//! Dark slate UI theme tokens (`#0B0D10` background, 0px/2px corners, 1px hairline borders).
 
 use egui::{
     Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Shadow, Stroke, Style,
@@ -7,7 +7,7 @@ use egui::{
 };
 use wifi_core::{Band, FrameKind, ObservationSeverity};
 
-/// Exact color constants matching `DESIGN.md` YAML front matter.
+/// Color constants for the desktop dark theme.
 pub struct ThemeTokens;
 
 impl ThemeTokens {
@@ -70,7 +70,7 @@ impl ThemeTokens {
     }
 }
 
-/// Applies DESIGN.md fonts (system UI & tabular monospace fallback) and `egui::Style`.
+/// Applies desktop fonts (system UI & tabular monospace fallback) and `egui::Style`.
 pub fn apply_industrial_theme(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
@@ -172,7 +172,7 @@ pub fn apply_industrial_theme(ctx: &egui::Context) {
     visuals.popup_shadow = Shadow::NONE;
     visuals.window_stroke = Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE);
 
-    // 1px constant borders across all interaction states -> zero layout shift!
+    // 1px constant borders across all interaction states to avoid layout shift.
     let r2 = CornerRadius::same(2);
     visuals.widgets.noninteractive.bg_fill = ThemeTokens::BG_PANEL;
     visuals.widgets.noninteractive.weak_bg_fill = ThemeTokens::BG_PANEL;

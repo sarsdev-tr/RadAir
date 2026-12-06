@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Progressive Disclosure Level 1: 360px Right Context Inspector Drawer (hidden when nothing is selected).
+//! 360px right-hand context inspector drawer (hidden when nothing is selected).
 
 use egui::{Margin, RichText, Stroke, Ui};
 use wifi_core::{ByteRole, DecodedIe, MacAddr, VendorIeKey, confidence_for_channel};
@@ -9,7 +9,7 @@ use crate::theme::ThemeTokens;
 use crate::ui::help_text::{MetricHelpKey, help_text};
 use crate::ui::widgets::{
     compact_button, compact_copy_button, confidence_badge, copy_text_with_notice, explain_banner,
-    industrial_button, status_dot_label, truncate_label,
+    friendly_observation_name, industrial_button, status_dot_label, truncate_label,
 };
 
 pub fn show(ui: &mut Ui, state: &mut RadAirState) {
@@ -438,7 +438,7 @@ fn show_bssid_inspector(ui: &mut Ui, state: &mut RadAirState, bssid: MacAddr) {
                 );
                 for cl in &node.clients {
                     let lbl = format!(
-                        "{} ({}) — {:.1}% · Retry {:.0}%",
+                        "{} ({}) - {:.1}% · Retry {:.0}%",
                         cl.vendor_short,
                         cl.mac,
                         cl.airtime_pct_of_channel,
@@ -934,7 +934,7 @@ fn show_vendor_ie_inspector(ui: &mut Ui, state: &mut RadAirState, key: VendorIeK
             kv_row(
                 ui,
                 "Entropy",
-                &format!("{:.2} bits/byte (0–8 scale)", rec.entropy_bits),
+                &format!("{:.2} bits/byte (0-8 scale)", rec.entropy_bits),
             );
         }
         InspectorTab::AirtimePhy => {
@@ -949,7 +949,7 @@ fn show_vendor_ie_inspector(ui: &mut Ui, state: &mut RadAirState, key: VendorIeK
             kv_row(
                 ui,
                 "Entropy",
-                &format!("{:.2} bits/byte (0–8 scale)", rec.entropy_bits),
+                &format!("{:.2} bits/byte (0-8 scale)", rec.entropy_bits),
             );
             if !rec.fields.is_empty() {
                 ui.add_space(6.0);
@@ -1000,8 +1000,8 @@ fn render_ie_entry(
 ) {
     let summary_trunc = truncate_label(&ie.summary, 36);
     let header = match ie.ext_id {
-        Some(ext) => format!("[0xFF/0x{ext:02X}] {} — {summary_trunc}", ie.name),
-        None => format!("[0x{:02X}] {} — {summary_trunc}", ie.tag_id, ie.name),
+        Some(ext) => format!("[0xFF/0x{ext:02X}] {} - {summary_trunc}", ie.name),
+        None => format!("[0x{:02X}] {} - {summary_trunc}", ie.tag_id, ie.name),
     };
     egui::CollapsingHeader::new(RichText::new(header).monospace().size(11.5))
         .id_salt(("ie_item", bssid, idx, ie.tag_id, ie.ext_id))
@@ -1176,7 +1176,7 @@ fn show_matching_observations(
         .collect();
 
     if matches.is_empty() {
-        status_dot_label(ui, "Healthy — no alerts", ThemeTokens::STATUS_HEALTHY);
+        status_dot_label(ui, "Healthy - no alerts", ThemeTokens::STATUS_HEALTHY);
         return;
     }
 
@@ -1189,13 +1189,18 @@ fn show_matching_observations(
     ui.add_space(4.0);
     for obs in matches {
         let col = ThemeTokens::severity_color(obs.severity);
-        egui::Frame::new()
-            .fill(col.gamma_multiply(0.10))
-            .stroke(Stroke::new(1.0_f32, col))
-            .inner_margin(Margin::same(8))
+        let resp = egui::Frame::new()
+            .fill(ThemeTokens::BG_ELEVATED)
+            .stroke(Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE))
+            .inner_margin(Margin {
+                left: 11,
+                right: 8,
+                top: 8,
+                bottom: 8,
+            })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                status_dot_label(ui, obs.kind.code(), col);
+                status_dot_label(ui, friendly_observation_name(obs.kind), col);
                 ui.add_space(3.0);
                 ui.add(egui::Label::new(RichText::new(&obs.title).strong().size(12.0)).wrap());
                 ui.add(
@@ -1214,7 +1219,16 @@ fn show_matching_observations(
                     )
                     .wrap(),
                 );
-            });
+            })
+            .response;
+        ui.painter().rect_filled(
+            egui::Rect::from_min_max(
+                resp.rect.min,
+                egui::pos2(resp.rect.min.x + 3.0, resp.rect.max.y),
+            ),
+            egui::CornerRadius::ZERO,
+            col,
+        );
         ui.add_space(4.0);
     }
 }

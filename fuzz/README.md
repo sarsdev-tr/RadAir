@@ -1,4 +1,4 @@
-# RadAir Fuzzing Targets
+# RadAir fuzzing targets
 
 Isolated [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) harness for RadAir's untrusted packet, filter, JSON, and WPA/WPA3 decryption decoders (`wifi-core`).
 

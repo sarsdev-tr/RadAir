@@ -72,7 +72,7 @@ pub fn build_radiotap_frame(radio: SynthRadio, mpdu_without_fcs: &[u8]) -> Vec<u
     // Bit 2: RATE (1B @ off 17)
     // Bit 3: CHANNEL (4B @ off 18)
     // Bit 5: DBM_ANTSIGNAL (1B @ off 22)
-    // Bit 11: ANTENNA (1B @ off 23) -> puts us cleanly on 4-byte boundary (offset 24)!
+    // Bit 11: ANTENNA (1B @ off 23) aligns to a 4-byte boundary (offset 24)
     // Optional: Bit 19 MCS (3B @ off 24), Bit 20 A-MPDU (8B @ off 24, align 4), Bit 21 VHT (12B @ off 24, align 2)
     let mut present: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 11);
 
@@ -589,7 +589,7 @@ fn demo_corp_voice_pmk() -> &'static [u8; 32] {
 }
 
 /// Generates a complete 10-second synthetic `.pcapng` buffer containing all
-/// Phase 1 reference RF, airtime, observation, and `0xDD` test scenarios.
+/// Reference RF, airtime, observation, and `0xDD` test scenarios.
 pub fn generate_sample_pcapng_bytes() -> Vec<u8> {
     let mut out = Vec::with_capacity(256 * 1024);
     {
@@ -616,7 +616,7 @@ pub fn generate_sample_pcapng_bytes() -> Vec<u8> {
                 .expect("write EPB block");
         };
 
-        // --- Scenario 1: Ch 36 (5180 MHz, VHT80) Multi-BSSID Enterprise AP + Busy AP (>50% airtime) ---
+        // Scenario 1: Ch 36 (5180 MHz, VHT80) Multi-BSSID Enterprise AP + Busy AP (>50% airtime)
         let ch36_radio = SynthRadio {
             tsft_us: 1_000_000,
             freq_mhz: 5180,
@@ -686,7 +686,7 @@ pub fn generate_sample_pcapng_bytes() -> Vec<u8> {
             }
         }
 
-        // --- Scenario 2: Ch 1 (2412 MHz, 40 MHz Wide + HP Wi-Fi Direct Printer + Weak Security) ---
+        // Scenario 2: Ch 1 (2412 MHz, 40 MHz Wide + HP Wi-Fi Direct Printer + Weak Security)
         let bssid_printer = [0x90, 0xDE, 0x80, 0x11, 0x22, 0x33];
         for sec in 0u64..10 {
             let ts = sec * 1_000_000 + 20_000;
@@ -713,7 +713,7 @@ pub fn generate_sample_pcapng_bytes() -> Vec<u8> {
             push_pkt(ts, build_radiotap_frame(r, &beacon));
         }
 
-        // --- Scenario 3: Ch 3 (Non-Standard 2.4 GHz) + Ch 6 (Security Mismatch + Top Talker + >40% Retry + Bad FCS) ---
+        // Scenario 3: Ch 3 (Non-Standard 2.4 GHz) + Ch 6 (Security Mismatch + Top Talker + >40% Retry + Bad FCS)
         let bssid_ch3 = [0x00, 0x18, 0x0A, 0x44, 0x55, 0x66];
         let bssid_ch6_sec = [0xF8, 0xE7, 0x1E, 0xAA, 0xBB, 0x01];
         let bssid_ch6_open = [0xF8, 0xE7, 0x1E, 0xAA, 0xBB, 0x02];
@@ -823,7 +823,7 @@ pub fn generate_sample_pcapng_bytes() -> Vec<u8> {
                 );
             }
 
-            // Ch 6 High Retry client (8 frames/sec = 80 frames total, 50% retries -> > 40% HighRetryRate!)
+            // Ch 6 High Retry client (8 frames/sec = 80 frames total, 50% retries -> > 40% HighRetryRate)
             for k in 0u64..8 {
                 let ts = base + 600_000 + k * 10_000;
                 let retry = k % 2 == 1;
@@ -856,7 +856,7 @@ pub fn generate_sample_pcapng_bytes() -> Vec<u8> {
                 );
             }
 
-            // --- Scenario 4: Unknown 0xDD Mutation (OUI = DE:AD:BE, byte index 4 increments 1..=10) ---
+            // Scenario 4: Unknown 0xDD Mutation (OUI = DE:AD:BE, byte index 4 increments 1..=10)
             let b_unk = build_beacon_mpdu(BeaconConfig {
                 bssid: [0xDE, 0xAD, 0xBE, 0x00, 0x00, 0x01],
                 ssid: "VendorLab-TestAP",
@@ -907,7 +907,7 @@ pub fn generate_sample_pcapng_bytes() -> Vec<u8> {
             );
         }
 
-        // --- Scenario 5: Decryptable WPA2-PSK Demo on 'Corp-Voice' (Ch 36, passphrase: "radair2026") ---
+        // Scenario 5: Decryptable WPA2-PSK Demo on 'Corp-Voice' (Ch 36, passphrase: "radair2026")
         let psk_sta = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01];
         let anonce = [0x3Au8; 32];
         let snonce = [0x7Bu8; 32];
@@ -1074,7 +1074,7 @@ pub fn generate_sample_pcapng_bytes() -> Vec<u8> {
             ),
         );
 
-        // --- Scenario 6: Probe Requests (2 Randomized MACs clustering via IE fingerprint) & Deauth Flood ---
+        // Scenario 6: Probe Requests (2 Randomized MACs clustering via IE fingerprint) & Deauth Flood
         let rand_sta_1 = [0x02, 0xA1, 0xB2, 0xC3, 0xD4, 0x01];
         let rand_sta_2 = [0x02, 0xA1, 0xB2, 0xC3, 0xD4, 0x02];
         for (step, sec) in (2u64..=5).enumerate() {

@@ -127,6 +127,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         .corner_radius(CornerRadius::ZERO)
         .inner_margin(Margin::symmetric(8, 5))
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             weighted_row(ui, 20.0, &BSSID_COL_WEIGHTS, |idx, col_ui| match idx {
                 0 => hdr(col_ui, state, NetworkSortColumn::Status, "Status"),
                 1 => hdr(col_ui, state, NetworkSortColumn::Ssid, "SSID / AP"),
@@ -176,6 +177,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                             .stroke(Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE))
                             .inner_margin(Margin::symmetric(8, 4))
                             .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
                                 ui.set_min_height(38.0);
                                 ui.set_max_height(38.0);
                                 ui.horizontal_centered(|ui| {
@@ -313,6 +315,7 @@ fn draw_bssid_row(
         .corner_radius(CornerRadius::ZERO)
         .inner_margin(Margin::symmetric(8, 4))
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             weighted_row(ui, 38.0, &BSSID_COL_WEIGHTS, |idx, col_ui| match idx {
                 0 => {
                     let retry = b.counters.retry_pct();
@@ -607,6 +610,7 @@ fn show_stations_and_clusters(ui: &mut Ui, state: &mut RadAirState) {
         .corner_radius(CornerRadius::ZERO)
         .inner_margin(Margin::symmetric(8, 5))
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             let titles = [
                 "Station MAC",
                 "Vendor (OUI)",
@@ -668,6 +672,7 @@ fn show_stations_and_clusters(ui: &mut Ui, state: &mut RadAirState) {
                     .corner_radius(CornerRadius::ZERO)
                     .inner_margin(Margin::symmetric(8, 4))
                     .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         weighted_row(ui, 28.0, &STATION_COL_WEIGHTS, |idx, col_ui| match idx {
                             0 => {
                                 col_ui.horizontal(|ui| {

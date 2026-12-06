@@ -62,7 +62,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                         RichText::new(format!("Full ({bucket_count}s)"))
                             .monospace()
                             .size(11.0)
-                            .color(ThemeTokens::TEXT_MUTED)
+                            .color(ThemeTokens::TEXT_SECONDARY)
                     };
                 ui.add(egui::Label::new(range_text).truncate());
                 let alert_buckets = state.cached_alert_buckets();
@@ -165,7 +165,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                         Pos2::new(x0 + bar_w, bottom),
                     ),
                     CornerRadius::ZERO,
-                    ThemeTokens::TREEMAP_DATA,
+                    ThemeTokens::TREEMAP_DATA.gamma_multiply(0.82),
                 );
             }
             if mgmt_h > 0.5 {

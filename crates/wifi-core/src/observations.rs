@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Deterministic RF health and airtime observation rules (`MetaGeek.WiFiAnalytics.Core` thresholds).
+//! Deterministic RF health and airtime observation rules.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -78,7 +78,7 @@ impl ObservationKind {
     }
 }
 
-/// Actionable health observation following Synsation's "What / Why / What Next" structure.
+/// Actionable RF health observation with summary, cause, and recommended next step.
 #[derive(Debug, Clone)]
 pub struct Observation {
     pub kind: ObservationKind,
@@ -213,7 +213,7 @@ impl ObservationPolicy {
     }
 
     /// Returns `Some(true)` if `ssid` has an allowlist and `bssid` matches one of its prefixes,
-    /// `Some(false)` if `ssid` has an allowlist and `bssid` is NOT listed (unauthorized rogue!),
+    /// `Some(false)` if `ssid` has an allowlist and `bssid` is NOT listed (unauthorized AP),
     /// or `None` if no allowlist is configured for `ssid`.
     pub fn check_authorized_bssid(&self, ssid: &str, bssid: MacAddr) -> Option<bool> {
         let allowed = self.authorized_aps.get(ssid)?;
@@ -368,7 +368,7 @@ impl ObservationEngine {
                         });
                     }
 
-                    // 5. Non-Standard 2.4 GHz Channel (outside 1, 6, 11 — or 13 ETSI / 14 JP)
+                    // Non-standard 2.4 GHz channel (outside 1, 6, 11, or 13 ETSI / 14 JP)
                     if ch.band == Band::Band24Ghz && ch.channel > 0 {
                         let country = b.meta.country_code.as_deref().unwrap_or("");
                         let is_etsi = matches!(

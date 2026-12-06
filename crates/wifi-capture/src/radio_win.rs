@@ -368,9 +368,9 @@ pub fn enumerate_adapters() -> Vec<WirelessAdapter> {
                 };
 
                 let status_note = if !has_npcap {
-                    "Npcap (wpcap.dll / Packet.dll) not found — install Npcap with Raw 802.11 support for live capture".into()
+                    "Npcap (wpcap.dll / Packet.dll) not found - install Npcap with Raw 802.11 support for live capture".into()
                 } else {
-                    "Npcap ready (Experimental Windows Monitor Mode — requires Npcap Raw 802.11 & Admin)"
+                    "Npcap ready (Experimental Windows Monitor Mode - requires Npcap Raw 802.11 & Admin)"
                         .into()
                 };
 

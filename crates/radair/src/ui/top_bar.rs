@@ -272,7 +272,7 @@ fn show_capture_menu(ui: &mut Ui, state: &mut RadAirState) {
         let resp = ui.menu_button(format!("Adapter: {adapter_label}"), |ui| {
             for (idx, ad) in state.adapters.iter().enumerate() {
                 let selected = idx == state.selected_adapter_idx;
-                let text = format!("{} — {}", ad.name, ad.status_note);
+                let text = format!("{} - {}", ad.name, ad.status_note);
                 if ui
                     .selectable_label(selected, &ad.description)
                     .on_hover_text(text)

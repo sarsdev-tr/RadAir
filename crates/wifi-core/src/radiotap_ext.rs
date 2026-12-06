@@ -242,7 +242,7 @@ pub fn parse_radiotap(raw: &[u8]) -> Result<RadiotapInfo, CoreError> {
                             }
                         }
                         5 => {
-                            // DBM_ANTSIGNAL (align 1, 1B signed) — preserve first/combined word value
+                            // DBM_ANTSIGNAL (align 1, 1B signed): preserve first/combined word value
                             let Some(pos) = take_field(rt_slice, &mut cursor, 1, 1) else {
                                 return Err(CoreError::TruncatedFrame(
                                     "radiotap DBM_ANTSIGNAL truncated",
@@ -253,7 +253,7 @@ pub fn parse_radiotap(raw: &[u8]) -> Result<RadiotapInfo, CoreError> {
                             }
                         }
                         6 => {
-                            // DBM_ANTNOISE (align 1, 1B signed) — preserve first/combined word value
+                            // DBM_ANTNOISE (align 1, 1B signed): preserve first/combined word value
                             let Some(pos) = take_field(rt_slice, &mut cursor, 1, 1) else {
                                 return Err(CoreError::TruncatedFrame(
                                     "radiotap DBM_ANTNOISE truncated",
@@ -272,7 +272,7 @@ pub fn parse_radiotap(raw: &[u8]) -> Result<RadiotapInfo, CoreError> {
                             }
                         }
                         11 => {
-                            // ANTENNA (align 1, 1B) — preserve first/combined word value
+                            // ANTENNA (align 1, 1B): preserve first/combined word value
                             let Some(pos) = take_field(rt_slice, &mut cursor, 1, 1) else {
                                 return Err(CoreError::TruncatedFrame(
                                     "radiotap ANTENNA truncated",

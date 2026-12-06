@@ -32,7 +32,7 @@ pub fn derive_nontransmitted_bssid(
     MacAddr(out)
 }
 
-/// Named IEEE 802.11 Information Element identifiers (`MetaGeek` + `WiFi Explorer Pro` + `Acrylic` REA).
+/// Named IEEE 802.11 Information Element identifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IeId {
     Ssid,

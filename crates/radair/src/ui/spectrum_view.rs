@@ -217,7 +217,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         }
         ui.separator();
         ui.label(
-            RichText::new("Click any channel curve to inspect BSSID · Trapezoid width = Channel BW (20–320 MHz)")
+            RichText::new("Channel BW: 20-320 MHz · Click curve to inspect")
                 .size(11.5)
                 .color(ThemeTokens::TEXT_SECONDARY),
         );
@@ -472,7 +472,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
 
         cols[0].label(
             RichText::new(format!(
-                "Channel Overlap Matrix — {} (CCI / ACI)",
+                "Channel Overlap Matrix - {} (CCI / ACI)",
                 band.label()
             ))
             .size(11.0)

@@ -892,7 +892,7 @@ impl RadAirState {
         }
 
         if let Some(err) = new_error {
-            // Keep previously loaded data intact if any (Synsation Part 07: Help recover without wiping)
+            // Keep previously loaded data intact if any so the user can recover without losing state
             self.product_state = ProductState::Error(err);
         }
 

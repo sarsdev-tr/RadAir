@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! RadAir Studio — Industrial 802.11 Airtime, Treemap & Vendor-IE Analysis Desktop Application.
+//! RadAir desktop application for 802.11 airtime, treemap, and Vendor-IE analysis.
 
 mod config;
 mod headless;
@@ -353,7 +353,7 @@ impl eframe::App for RadAirApp {
                 });
         }
 
-        // Level 1 Progressive Disclosure: 360px Right Inspector Drawer (hidden when nothing is selected)
+        // 360px right-hand context inspector drawer (hidden when nothing is selected)
         if self.state.selected != state::SelectedEntity::None {
             egui::SidePanel::right("context_inspector")
                 .default_width(360.0)
@@ -499,7 +499,7 @@ fn build_viewport_builder() -> egui::ViewportBuilder {
         .with_inner_size([1440.0, 860.0])
         .with_min_inner_size([1024.0, 640.0])
         .with_drag_and_drop(true)
-        .with_title("RadAir — 802.11 Airtime, Treemap & Vendor-IE Studio");
+        .with_title("RadAir - 802.11 Airtime, Treemap & Vendor-IE Analyzer");
     if let Ok(icon) = eframe::icon_data::from_png_bytes(APP_ICON_PNG) {
         viewport = viewport.with_icon(icon);
     }

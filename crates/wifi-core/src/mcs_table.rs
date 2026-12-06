@@ -100,7 +100,7 @@ pub fn vht_kbps(bw_mhz: u16, mcs: u8, nss: u8, short_gi: bool) -> u32 {
     base_1ss * streams
 }
 
-/// Returns HE (802.11ax) physical data rate in kbps (`gi_ns` ∈ `{800, 1600, 3200}`).
+/// Returns HE (802.11ax) physical data rate in kbps (`gi_ns` in `{800, 1600, 3200}`).
 pub fn he_kbps(bw_mhz: u16, mcs: u8, nss: u8, gi_ns: u16) -> u32 {
     let idx = usize::from(mcs.min(11));
     let streams = u32::from(nss.clamp(1, 8));
@@ -120,7 +120,7 @@ pub fn he_kbps(bw_mhz: u16, mcs: u8, nss: u8, gi_ns: u16) -> u32 {
     scaled * streams
 }
 
-/// Returns EHT (802.11be) physical data rate in kbps (extends HE with 320 MHz, 16SS & MCS 12–15).
+/// Returns EHT (802.11be) physical data rate in kbps (extends HE with 320 MHz, 16SS & MCS 12-15).
 pub fn eht_kbps(bw_mhz: u16, mcs: u8, nss: u8, gi_ns: u16) -> u32 {
     let bw_scale = if bw_mhz >= 320 { 2u64 } else { 1u64 };
     let effective_bw = if bw_mhz >= 320 { 160 } else { bw_mhz };

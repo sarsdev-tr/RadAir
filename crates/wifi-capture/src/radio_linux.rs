@@ -231,7 +231,7 @@ fn collect_unbound_recoverable_usb(bound_usb_dirs: &BTreeSet<PathBuf>) -> Vec<Ra
             adapter: WirelessAdapter {
                 id_guid: recover_id.clone(),
                 name: format!("USB {vid}:{pid} ({name}, Driver Recovery)"),
-                description: format!("{hw_label} — USB {vid}:{pid} ({driver_mod} recovery needed)"),
+                description: format!("{hw_label} - USB {vid}:{pid} ({driver_mod} recovery needed)"),
                 npf_device_name: recover_id,
                 current_mode: CaptureMode::Normal,
                 current_channel: None,
@@ -284,8 +284,8 @@ pub fn enumerate_adapters() -> Vec<WirelessAdapter> {
                 .or_else(|| read_hw_label(&device_dir.join("..")));
 
             let description = match hw_label {
-                Some(hw) => format!("{iface} — {hw} ({driver})"),
-                None => format!("{iface} — {driver}"),
+                Some(hw) => format!("{iface} - {hw} ({driver})"),
+                None => format!("{iface} - {driver}"),
             };
 
             let is_mon = read_trimmed(&entry.path().join("type")).is_some_and(|t| t == "803");
@@ -295,10 +295,10 @@ pub fn enumerate_adapters() -> Vec<WirelessAdapter> {
             let monitor_supported = query_phy_supports_monitor(&iface).unwrap_or(true);
 
             let status_note = if !monitor_supported {
-                format!("Linux {driver} — phy does not list nl80211 '* monitor' interface mode")
+                format!("Linux {driver} - phy does not list nl80211 '* monitor' interface mode")
             } else if is_connected {
                 format!(
-                    "Linux {driver} — Active network connection (Monitor Mode may disconnect Wi-Fi)"
+                    "Linux {driver} - Active network connection (Monitor Mode may disconnect Wi-Fi)"
                 )
             } else {
                 format!("Linux native {driver} driver (Monitor Mode ready)")
@@ -350,7 +350,7 @@ fn validate_adapter_ident(ident: &str) -> Result<(), ActionableCaptureError> {
     } else {
         Err(ActionableCaptureError {
             what_happened: format!("Rejected unsafe or invalid adapter identifier: {ident}"),
-            why_it_happened: "Interface names must be 1–64 ASCII characters in [A-Za-z0-9_.:-] without leading '-'.".into(),
+            why_it_happened: "Interface names must be 1-64 ASCII characters in [A-Za-z0-9_.:-] without leading '-'.".into(),
             what_to_do_next: "Refresh the detected interface list and choose a valid adapter.".into(),
             can_fallback_to_offline: true,
         requires_elevation: false,

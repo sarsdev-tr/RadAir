@@ -669,7 +669,7 @@ impl RadAirState {
                     .collect();
                 let _ = writeln!(
                     md,
-                    "{}. **{}** — {} *Affected:* {} *Action:* {}",
+                    "{}. **{}**: {} *Affected:* {} *Action:* {}",
                     item.rank,
                     sanitize_md_inline(item.title),
                     sanitize_md_inline(&item.summary),
@@ -689,7 +689,7 @@ impl RadAirState {
                 let reason = anonymize_macs_in_text(&obs.reason, pseudo.as_ref());
                 let _ = writeln!(
                     md,
-                    "- **[{}] {}** — {} *Action:* {}",
+                    "- **[{}] {}**: {} *Action:* {}",
                     sanitize_md_inline(obs.severity.label()),
                     sanitize_md_inline(&title),
                     sanitize_md_inline(&reason),
