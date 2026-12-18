@@ -8,11 +8,11 @@ use wifi_core::{BssidNode, MacAddr};
 use crate::state::{
     NetworkRow, NetworkSortColumn, NetworksSubView, RadAirState, SelectedEntity, resolve_bssid_row,
 };
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, semibold_family};
 use crate::ui::help_text::MetricHelpKey;
 use crate::ui::widgets::{
-    compact_copy_button, copy_text_with_notice, explain_banner, industrial_button,
-    status_dot_label, weighted_row,
+    copy_text_with_notice, explain_banner, hover_copy_icon_button, industrial_button,
+    segmented_control, status_dot_label, weighted_row,
 };
 
 const BSSID_COL_WEIGHTS: [f32; 8] = [0.75, 1.55, 1.80, 1.05, 0.70, 0.75, 1.15, 1.35];
@@ -44,45 +44,32 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     };
 
     ui.horizontal_wrapped(|ui| {
-        if industrial_button(
-            ui,
-            "Physical AP Grouped (10-Nibble)",
-            state.networks_subview == NetworksSubView::GroupedAp,
-        )
-        .on_hover_text(
-            "Groups co-located virtual BSSIDs sharing the same first 10 MAC hex nibbles (40-bit prefix) on the same RF band.",
-        )
-        .clicked()
-        {
-            state.networks_subview = NetworksSubView::GroupedAp;
-        }
-        if industrial_button(
-            ui,
-            "Flat BSSID Table",
-            state.networks_subview == NetworksSubView::FlatBssid,
-        )
-        .on_hover_text("Flat sortable list of all observed BSSIDs across channels")
-        .clicked()
-        {
-            state.networks_subview = NetworksSubView::FlatBssid;
-        }
         let sta_tab_lbl = match cached_counts {
-            Some((vis_cnt, _)) => format!("Stations & IE Clusters ({vis_cnt})"),
-            None => format!("Stations & IE Clusters ({total_stations})"),
+            Some((vis_cnt, _)) => format!("Stations ({vis_cnt})"),
+            None => format!("Stations ({total_stations})"),
         };
-        if industrial_button(
+        let _ = segmented_control(
             ui,
-            &sta_tab_lbl,
-            state.networks_subview == NetworksSubView::StationsProbes,
-        )
-        .on_hover_text(
-            "Inspects client stations, Probe Request SSID histories, and IE-fingerprinted Randomized-MAC clusters.",
-        )
-        .clicked()
-        {
-            state.networks_subview = NetworksSubView::StationsProbes;
-        }
-        ui.separator();
+            &[
+                (
+                    NetworksSubView::GroupedAp,
+                    "Grouped AP",
+                    "Groups co-located virtual BSSIDs sharing the same first 10 MAC hex nibbles on the same RF band",
+                ),
+                (
+                    NetworksSubView::FlatBssid,
+                    "Flat BSSID",
+                    "Flat sortable list of all observed BSSIDs across channels",
+                ),
+                (
+                    NetworksSubView::StationsProbes,
+                    sta_tab_lbl.as_str(),
+                    "Inspects client stations, Probe Request SSID histories, and IE-fingerprinted Randomized-MAC clusters",
+                ),
+            ],
+            &mut state.networks_subview,
+        );
+        ui.add_space(6.0);
         let summary_txt = match cached_counts {
             Some((vis_cnt, cl_cnt)) => {
                 let sta_summary = if vis_cnt != total_stations {
@@ -120,10 +107,10 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         return;
     }
 
-    // Header Row (Exact 8 clickable sortable columns)
-    egui::Frame::new()
-        .fill(ThemeTokens::BG_ELEVATED)
-        .stroke(Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE))
+    // Header Row (Exact 8 clickable sortable columns, borderless tonal strip)
+    let hdr_resp = egui::Frame::new()
+        .fill(ThemeTokens::BG_CANVAS)
+        .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::ZERO)
         .inner_margin(Margin::symmetric(8, 5))
         .show(ui, |ui| {
@@ -139,7 +126,13 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                 7 => hdr(col_ui, state, NetworkSortColumn::Airtime, "Airtime / Retry"),
                 _ => {}
             });
-        });
+        })
+        .response;
+    ui.painter().hline(
+        hdr_resp.rect.x_range(),
+        hdr_resp.rect.bottom(),
+        Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE),
+    );
 
     state.ensure_network_rows_cache();
     static EMPTY_CRITICAL: BTreeSet<MacAddr> = BTreeSet::new();
@@ -157,7 +150,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     let (clicked_bssid, copy_action) = egui::ScrollArea::vertical()
         .id_salt("networks_scroll")
         .auto_shrink([false, false])
-        .show_rows(ui, 46.0, rows.len(), |ui, row_range| {
+        .show_rows(ui, 40.0, rows.len(), |ui, row_range| {
             let mut clicked: Option<wifi_core::MacAddr> = None;
             let mut copy_req: Option<(&'static str, String)> = None;
             for vis_idx in row_range {
@@ -172,21 +165,26 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                         band,
                         airtime_pct,
                     } => {
-                        egui::Frame::new()
+                        let ap_resp = egui::Frame::new()
                             .fill(ThemeTokens::BG_INPUT)
-                            .stroke(Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE))
-                            .inner_margin(Margin::symmetric(8, 4))
+                            .stroke(Stroke::NONE)
+                            .inner_margin(Margin::symmetric(8, 3))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.set_min_height(38.0);
-                                ui.set_max_height(38.0);
+                                ui.set_min_height(34.0);
+                                ui.set_max_height(34.0);
                                 ui.horizontal_centered(|ui| {
                                     let ssid_cnt_lbl = if count == 1 {
                                         "1 SSID".to_owned()
                                     } else {
                                         format!("{count} SSIDs")
                                     };
-                                    status_dot_label(ui, &ssid_cnt_lbl, ThemeTokens::ACCENT_PRIMARY);
+                                    ui.label(
+                                        RichText::new(&ssid_cnt_lbl)
+                                            .size(11.0)
+                                            .family(semibold_family())
+                                            .color(ThemeTokens::ACCENT_PRIMARY),
+                                    );
                                     let ap_lbl = format!(
                                         "Physical Radio {key}  ·  CH {ch} ({})  ·  Total Airtime {airtime_pct:.1}%",
                                         band.label()
@@ -202,7 +200,13 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                                     )
                                     .on_hover_text(&ap_lbl);
                                 });
-                            });
+                            })
+                            .response;
+                        ui.painter().hline(
+                            ap_resp.rect.x_range(),
+                            ap_resp.rect.bottom(),
+                            Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE),
+                        );
                     }
                     NetworkRow::Bssid {
                         ch_idx,
@@ -212,6 +216,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                         if let Some(node) = resolve_bssid_row(tree, ch_idx, ap_idx, bssid_idx) {
                             let (row_clicked, row_copy) = draw_bssid_row(
                                 ui,
+                                vis_idx,
                                 node,
                                 selected_bssid == Some(node.meta.bssid),
                                 critical_bssids.contains(&node.meta.bssid),
@@ -240,35 +245,59 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
 
 fn hdr(ui: &mut Ui, state: &mut RadAirState, col: NetworkSortColumn, text: &str) {
     let is_active = state.sort_column == col;
-    let label = if is_active {
-        let arrow = if state.sort_descending {
-            " ▼"
-        } else {
-            " ▲"
-        };
-        format!("{text}{arrow}")
-    } else {
-        text.to_owned()
-    };
     let color = if is_active {
         ThemeTokens::ACCENT_PRIMARY
     } else {
         ThemeTokens::TEXT_SECONDARY
     };
     let resp = ui
-        .add(
-            egui::Label::new(RichText::new(label).size(11.0).strong().color(color))
-                .sense(Sense::click())
-                .truncate(),
-        )
-        .on_hover_text("Click to sort");
-    if resp.clicked() {
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let lbl_resp = ui.add(
+                egui::Label::new(RichText::new(text).size(11.0).strong().color(color))
+                    .sense(Sense::click())
+                    .truncate(),
+            );
+            let arrow_clicked = if is_active {
+                let (arrow_rect, arrow_resp) =
+                    ui.allocate_exact_size(egui::vec2(8.0, 12.0), Sense::click());
+                let c = arrow_rect.center();
+                let s = 3.2_f32;
+                let stroke = Stroke::new(1.3_f32, color);
+                if state.sort_descending {
+                    ui.painter().line_segment(
+                        [egui::pos2(c.x - s, c.y - 1.5), egui::pos2(c.x, c.y + 2.0)],
+                        stroke,
+                    );
+                    ui.painter().line_segment(
+                        [egui::pos2(c.x, c.y + 2.0), egui::pos2(c.x + s, c.y - 1.5)],
+                        stroke,
+                    );
+                } else {
+                    ui.painter().line_segment(
+                        [egui::pos2(c.x - s, c.y + 2.0), egui::pos2(c.x, c.y - 1.5)],
+                        stroke,
+                    );
+                    ui.painter().line_segment(
+                        [egui::pos2(c.x, c.y - 1.5), egui::pos2(c.x + s, c.y + 2.0)],
+                        stroke,
+                    );
+                }
+                arrow_resp.clicked()
+            } else {
+                false
+            };
+            lbl_resp.clicked() || arrow_clicked
+        })
+        .inner;
+    if resp {
         state.toggle_sort(col);
     }
 }
 
 fn draw_bssid_row(
     ui: &mut Ui,
+    vis_idx: usize,
     b: &BssidNode,
     is_selected: bool,
     has_critical_obs: bool,
@@ -276,47 +305,29 @@ fn draw_bssid_row(
     let mut copy_req: Option<(&'static str, String)> = None;
     let bssid_str = b.meta.bssid.to_string();
     let row_rect =
-        egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 46.0));
-    let row_resp = ui.interact(
-        row_rect,
-        ui.make_persistent_id(("bssid_row", b.meta.bssid)),
-        Sense::click(),
-    );
-    row_resp.context_menu(|ui| {
-        if ui.button("Copy BSSID").clicked() {
-            copy_req = Some(("BSSID", bssid_str.clone()));
-            ui.close_menu();
-        }
-        if ui.button("Copy SSID").clicked() {
-            copy_req = Some(("SSID", b.meta.ssid.clone()));
-            ui.close_menu();
-        }
-        if ui.button("Copy Vendor (OUI)").clicked() {
-            copy_req = Some(("Vendor (OUI)", b.meta.vendor_short.clone()));
-            ui.close_menu();
-        }
-    });
+        egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 40.0));
+    let row_id = ui.make_persistent_id(("bssid_row", b.meta.bssid));
+    let row_resp = ui.interact(row_rect, row_id, Sense::click());
+    let row_hovered = row_resp.hovered();
     let fill = if is_selected {
         ThemeTokens::ACCENT_PRIMARY.gamma_multiply(0.14)
-    } else if row_resp.hovered() {
+    } else if row_hovered {
         ThemeTokens::BG_HOVER
-    } else {
+    } else if vis_idx % 2 == 1 {
         ThemeTokens::BG_PANEL
-    };
-    let border = if is_selected {
-        ThemeTokens::BORDER_FOCUS
     } else {
-        ThemeTokens::BORDER_HAIRLINE
+        ThemeTokens::BG_CANVAS
     };
 
-    egui::Frame::new()
+    let frame_resp = egui::Frame::new()
         .fill(fill)
-        .stroke(Stroke::new(1.0_f32, border))
+        .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::ZERO)
-        .inner_margin(Margin::symmetric(8, 4))
+        .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            weighted_row(ui, 38.0, &BSSID_COL_WEIGHTS, |idx, col_ui| match idx {
+            ui.style_mut().interaction.selectable_labels = false;
+            weighted_row(ui, 34.0, &BSSID_COL_WEIGHTS, |idx, col_ui| match idx {
                 0 => {
                     let retry = b.counters.retry_pct();
                     if has_critical_obs || b.airtime_pct_of_channel > 50.0 || retry > 40.0 {
@@ -330,7 +341,11 @@ fn draw_bssid_row(
                         )
                         .on_hover_text("RF/security warning alerts observed on this BSSID");
                     } else {
-                        status_dot_label(col_ui, "OK", ThemeTokens::STATUS_HEALTHY);
+                        col_ui.label(
+                            RichText::new("OK")
+                                .size(11.0)
+                                .color(ThemeTokens::TEXT_MUTED),
+                        );
                     }
                 }
                 1 => {
@@ -365,7 +380,7 @@ fn draw_bssid_row(
                                 .truncate(),
                             )
                             .on_hover_text(&bssid_str);
-                            if compact_copy_button(ui, "Copy BSSID to clipboard") {
+                            if hover_copy_icon_button(ui, row_hovered, "Copy BSSID to clipboard") {
                                 copy_req = Some(("BSSID", bssid_str.clone()));
                             }
                         });
@@ -504,7 +519,34 @@ fn draw_bssid_row(
                 }
                 _ => {}
             });
-        });
+        })
+        .response;
+
+    if is_selected {
+        ui.painter().rect_filled(
+            egui::Rect::from_min_max(
+                frame_resp.rect.min,
+                egui::pos2(frame_resp.rect.min.x + 2.0, frame_resp.rect.max.y),
+            ),
+            CornerRadius::ZERO,
+            ThemeTokens::ACCENT_PRIMARY,
+        );
+    }
+
+    row_resp.context_menu(|ui| {
+        if ui.button("Copy BSSID").clicked() {
+            copy_req = Some(("BSSID", bssid_str.clone()));
+            ui.close_menu();
+        }
+        if ui.button("Copy SSID").clicked() {
+            copy_req = Some(("SSID", b.meta.ssid.clone()));
+            ui.close_menu();
+        }
+        if ui.button("Copy Vendor (OUI)").clicked() {
+            copy_req = Some(("Vendor (OUI)", b.meta.vendor_short.clone()));
+            ui.close_menu();
+        }
+    });
 
     (row_resp.clicked(), copy_req)
 }
@@ -604,9 +646,9 @@ fn show_stations_and_clusters(ui: &mut Ui, state: &mut RadAirState) {
         return;
     }
 
-    egui::Frame::new()
-        .fill(ThemeTokens::BG_ELEVATED)
-        .stroke(Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE))
+    let sta_hdr_resp = egui::Frame::new()
+        .fill(ThemeTokens::BG_CANVAS)
+        .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::ZERO)
         .inner_margin(Margin::symmetric(8, 5))
         .show(ui, |ui| {
@@ -633,13 +675,20 @@ fn show_stations_and_clusters(ui: &mut Ui, state: &mut RadAirState) {
                     );
                 }
             });
-        });
+        })
+        .response;
+    ui.painter().hline(
+        sta_hdr_resp.rect.x_range(),
+        sta_hdr_resp.rect.bottom(),
+        Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE),
+    );
 
-    let clicked_sta = egui::ScrollArea::vertical()
+    let (clicked_sta, sta_copy_action) = egui::ScrollArea::vertical()
         .id_salt("stations_probes_scroll")
         .auto_shrink([false, false])
-        .show_rows(ui, 36.0, stations.len(), |ui, row_range| {
+        .show_rows(ui, 32.0, stations.len(), |ui, row_range| {
             let mut clicked = None;
+            let mut copy_req: Option<(&'static str, String)> = None;
             for vis_idx in row_range {
                 let Some(sta) = stations.get(vis_idx) else {
                     continue;
@@ -647,33 +696,43 @@ fn show_stations_and_clusters(ui: &mut Ui, state: &mut RadAirState) {
                 let is_sel = selected_mac == Some(sta.mac);
                 let row_rect = egui::Rect::from_min_size(
                     ui.cursor().min,
-                    egui::vec2(ui.available_width(), 36.0),
+                    egui::vec2(ui.available_width(), 32.0),
                 );
                 let row_resp = ui.interact(
                     row_rect,
                     ui.make_persistent_id(("station_row", sta.mac)),
                     Sense::click(),
                 );
+                let row_hovered = row_resp.hovered();
+                let mac_lbl = sta.mac.to_string();
+                let vendor_copy = sta.vendor_short.clone();
+                row_resp.context_menu(|ui| {
+                    if ui.button("Copy Station MAC").clicked() {
+                        copy_req = Some(("Station MAC", mac_lbl.clone()));
+                        ui.close_menu();
+                    }
+                    if ui.button("Copy Vendor (OUI)").clicked() {
+                        copy_req = Some(("Vendor (OUI)", vendor_copy.clone()));
+                        ui.close_menu();
+                    }
+                });
                 let fill = if is_sel {
                     ThemeTokens::ACCENT_PRIMARY.gamma_multiply(0.14)
-                } else if row_resp.hovered() {
+                } else if row_hovered {
                     ThemeTokens::BG_HOVER
-                } else {
+                } else if vis_idx % 2 == 1 {
                     ThemeTokens::BG_PANEL
-                };
-                let border = if is_sel {
-                    ThemeTokens::BORDER_FOCUS
                 } else {
-                    ThemeTokens::BORDER_HAIRLINE
+                    ThemeTokens::BG_CANVAS
                 };
-                egui::Frame::new()
+                let sta_frame = egui::Frame::new()
                     .fill(fill)
-                    .stroke(Stroke::new(1.0_f32, border))
+                    .stroke(Stroke::NONE)
                     .corner_radius(CornerRadius::ZERO)
-                    .inner_margin(Margin::symmetric(8, 4))
+                    .inner_margin(Margin::symmetric(8, 3))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        weighted_row(ui, 28.0, &STATION_COL_WEIGHTS, |idx, col_ui| match idx {
+                        weighted_row(ui, 26.0, &STATION_COL_WEIGHTS, |idx, col_ui| match idx {
                             0 => {
                                 col_ui.horizontal(|ui| {
                                     let (mac_tag, mac_col, mac_tip) = if sta.is_randomized_mac {
@@ -690,7 +749,6 @@ fn show_stations_and_clusters(ui: &mut Ui, state: &mut RadAirState) {
                                         )
                                     };
                                     status_dot_label(ui, mac_tag, mac_col).on_hover_text(mac_tip);
-                                    let mac_lbl = sta.mac.to_string();
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(&mac_lbl)
@@ -701,6 +759,13 @@ fn show_stations_and_clusters(ui: &mut Ui, state: &mut RadAirState) {
                                         .truncate(),
                                     )
                                     .on_hover_text(&mac_lbl);
+                                    if hover_copy_icon_button(
+                                        ui,
+                                        row_hovered,
+                                        "Copy Station MAC to clipboard",
+                                    ) {
+                                        copy_req = Some(("Station MAC", mac_lbl.clone()));
+                                    }
                                 });
                             }
                             1 => {
@@ -807,15 +872,29 @@ fn show_stations_and_clusters(ui: &mut Ui, state: &mut RadAirState) {
                             }
                             _ => {}
                         });
-                    });
+                    })
+                    .response;
+                if is_sel {
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_max(
+                            sta_frame.rect.min,
+                            egui::pos2(sta_frame.rect.min.x + 2.0, sta_frame.rect.max.y),
+                        ),
+                        CornerRadius::ZERO,
+                        ThemeTokens::ACCENT_PRIMARY,
+                    );
+                }
                 if row_resp.clicked() {
                     clicked = Some(sta.mac);
                 }
             }
-            clicked
+            (clicked, copy_req)
         })
         .inner;
 
+    if let Some((label, value)) = sta_copy_action {
+        copy_text_with_notice(ui.ctx(), &mut state.status_notice, label, &value);
+    }
     if let Some(mac) = clicked_sta.or(clicked_cluster_mac) {
         state.select_entity(SelectedEntity::ProbeStation(mac), false);
     }

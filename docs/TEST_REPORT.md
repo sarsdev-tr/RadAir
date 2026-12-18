@@ -1,8 +1,8 @@
-# RadAir `v0.4.7` test report
+# RadAir `v0.5.0` test report
 
-All 225 workspace tests passed on Linux. The merge tests cover protected dwell files, interface limits, clock alignment, and packet content checks in both memory and temporary files. The desktop export test opens a capture with a truncated frame and checks the original packet length after export.
+All `248` workspace tests (`82` `radair`, `7` `radair-sensor`, `2` `golden_cli`, `1` `output_safety`, `45` `wifi-capture`, `105` `wifi-core`, `6` `wifi-oui`) pass on Linux under `--locked`, alongside `233` passing workspace tests on Windows (`79` `radair`, `35` `wifi-capture`, `103` `wifi-core`, and matching counts on the remaining suites). Formatting, Clippy (`0` warnings), GUI-free `radair-sensor` compilation, rustdoc (`0` warnings), and `python3 scripts/license_audit.py` (`383` packages) also pass on both platforms. Regression tests cover PCAPNG interface-table bounds, dwell saturation, What-If beacon validation, `11v`/`11k` roaming order, `anonymize-macs` key checks, `O_NOFOLLOW` output safety, Unix special mode bit stripping, symlink-to-input rejection, bounded `config.toml` saves and dangling symlink protection, fixed system tool path resolution, remote FIFOs, streaming sensor replays, extreme `trend` timestamps, empty-state controls, `Networks` row click selection, mutating-first Vendor-IE ordering, delayed cursor tooltips, and `1440x860` / `1024x640` popup rendering.
 
-The release workflow tests Linux, Windows, and macOS before packaging. Earlier hardware measurements and benchmark results retain their original versions.
+The GitHub Actions workflow runs Linux, Windows, and macOS validation and packaging before publishing releases. Earlier macOS and live monitor-mode hardware measurements keep their tested platform versions.
 
 All live residential captures (`86,591` frames on Linux `MT7612U`) were analyzed with `--anonymize-macs radair-field-2026 --keep-oui --deterministic`. No real household/neighbor SSIDs or un-anonymized individual MAC addresses appear anywhere in this document or repository.
 
@@ -10,12 +10,13 @@ All live residential captures (`86,591` frames on Linux `MT7612U`) were analyzed
 
 | Verification Domain | Status | Primary Evidence |
 | :--- | :---: | :--- |
-| **Workspace Tests & Lints** | **PASS** | **`225 / 225`** unit, UI smoke (`1440x860`, `1024x640`, `1024x260`), seeded adversarial smoke, & golden CLI tests across workspace binaries (`0` failed, `0` ignored); `0` Clippy warnings (Linux + `x86_64-pc-windows-gnu`); `0` rustdoc warnings |
+| **Workspace Tests & Lints** | **PASS** | **`248 / 248`** on Linux and **`233 / 233`** on Windows (`--locked` unit, UI smoke `1440x860` / `1024x640` / `1024x260`, seeded adversarial smoke, & golden CLI tests; `0` failed, `0` ignored); `0` Clippy warnings; `0` rustdoc warnings; macOS runs in `.github/workflows/release.yml` |
 | **License & Distribution Hygiene** | **PASS** | `GPL-3.0-or-later`, **`383`** workspace/third-party packages audited (`LICENSE AUDIT PASSED`), strict ASCII docs/scripts, `0` privacy leaks |
-| **Airtime Calibration (`tshark 4.2.2` & `4.6.10`)** | **PASS** | `sample_capture.pcapng` (`3,156` frames): Linux TShark 4.2.2 MAE of `0.00 us` for `11a` and `11b`, and `6.00 us` for `11n`; What-If **`0.01 pp`** error; Vendor-IE **`0.00%` static FPR** |
+| **Airtime Calibration (`tshark 4.2.2` & `4.6.10`)** | **PASS** | `sample_capture.pcapng` (`3,156` frames, re-verified `v0.5.0`): Linux TShark 4.2.2 MAE of `0.00 us` for `11a` and `11b`, and `6.00 us` for `11n`; What-If **`0.01 pp`** error; Vendor-IE **`0.00%` static FPR** |
 | **Linux Live Monitor (`MT7612U`)** | **VERIFIED** | `v0.2.1` `wlx90de80b6a540` `pkexec` `--hop all` (`131` frames, `8` CHs) + `radair-sensor` `--hop 5g` (`2x4 s`, `403` frames); `CH 6`/`CH 36` `9.9-13.9 MiB` RSS, `<0.2 s` CPU; automatic `managed` restoration |
 | **macOS Apple M2 Offline & GUI** | **VERIFIED** | `8.68 MiB` binary, **`11 / 11` PASS**, `1M` analyze `6.39-6.41 s` / `34.2-34.8 MiB` RSS, `1M` frames `~1.8x` faster & `5-6x` lighter than `tshark 4.6.10` |
-| **Windows 11 Offline & GUI** | **VERIFIED** | `9.49 MiB` standalone `.exe` (zero extra DLLs), **`9 / 9` PASS**, `1M` analyze **`6.46 s`** (`154,727` fps) / `42.1 MiB` PeakWS, GUI idle `0%` CPU |
+| **Linux Offline & GUI (`v0.5.0`)** | **VERIFIED** | `16.32 MiB` binary (incl. embedded IBM Plex fonts), **`11 / 11` PASS**, `1M` analyze **`7.97 s`** (`125,475` fps) / `34.4 MiB` RSS, GUI idle **`103.5 MiB` RSS** / **`0.0%` CPU** |
+| **Windows 11 Offline & GUI (`v0.5.0`)** | **VERIFIED** | `10.38 MiB` standalone `.exe` (incl. embedded IBM Plex fonts), **`10 / 10` PASS**, `1M` analyze **`8.05 s`** (`124,177` fps) / `33.2 MiB` PeakWS, GUI idle `0.0%` CPU |
 | **Windows 11 & macOS M2 Live Wi-Fi** | **EXPERIMENTAL** | Windows `MT7612U` `Error 50` passive fallback captured **`4,420` live frames (`894.6 KB`, `10.7 MiB` PeakWS, `0.38 s` CPU)** *(driver blocks channel switching)*; macOS `en0` Sequoia yields `0` raw frames |
 | **Live Competitor Race (`Kismet 2026.10.R1`)** | **VERIFIED** | `CH 6`, `CH 36`, `All-Band Hopper` (`20 s` process tree): `radair-sensor` **`9.9-11.9 MiB` RSS** (`1.0-1.1 MiB` Private) / `0.04-0.09 s` CPU vs Kismet `62.9-63.4 MiB` RSS (`26.9-27.5 MiB` Private) / `0.71-0.76 s` CPU (`31-32` procs, `43.60 MiB` installed) |
 | **Real Residential Field Traces (`86,591` Frames)** | **VERIFIED** | Fixed `5 GHz CH 64` (Idle + Active Load) & `16`-CH hopper (`0` parse errors): `11a` MAE **`1.76-3.36 us` (`1.44-3.47%`)**, `48` unique QBSS BSSIDs (`CH 11` **`36.27 pp`** unexplained -> `CH 56` `0.86 pp`), hopper Evil-Twin FPs **`12 -> 0`**, `0.00%` high-entropy Vendor-IE alerts |
@@ -24,8 +25,8 @@ All live residential captures (`86,591` frames on Linux `MT7612U`) were analyzed
 
 | Platform | CPU / RAM | OS / Kernel | Release Binary Size | Reference Tools Installed |
 | :--- | :--- | :--- | ---: | :--- |
-| **Linux (`pop-os`)** | AMD Ryzen 5 6600H (12 threads) / `14.81 GiB` | Pop!_OS 24.04 (`Linux 7.0.11`, `x86_64`) | `radair`: **`14.81 MiB`** (`15,524,864 B`) / `radair-sensor`: **`3.09 MiB`** (`3,240,064 B`) | `Kismet 2026.10.R1` (`43.60 MiB`), `tshark 4.2.2`, `Wireshark 4.2.2`, `tcpdump 4.99.4`, `airodump-ng` |
-| **Windows 11 (`DESKTOP-DKLQGFT`)** | AMD Ryzen 5 6600H (12 threads) / `15.19 GiB` | Windows 11 IoT Enterprise LTSC (`10.0.26100`, `AMD64`) | `radair.exe`: **`9.49 MiB`** (`9,951,744 B`, standalone PE32+) | Npcap (`wpcap.dll` + `Packet.dll`); no Wireshark/TShark |
+| **Linux (`pop-os`, `v0.5.0`)** | AMD Ryzen 5 6600H (12 threads) / `14.81 GiB` | Pop!_OS 24.04 (`Linux 7.2.15`, `x86_64`) | `radair`: **`16.32 MiB`** (`17,117,640 B`, incl. embedded IBM Plex fonts) / `radair-sensor`: **`3.59 MiB`** (`3,759,160 B`) | `Kismet 2026.10.R1` (`43.60 MiB`), `tshark 4.2.2`, `Wireshark 4.2.2`, `tcpdump 4.99.4`, `airodump-ng` |
+| **Windows 11 (`DESKTOP-DKLQGFT`, `v0.5.0`)** | AMD Ryzen 5 6600H (12 threads) / `15.19 GiB` | Windows 11 IoT Enterprise LTSC (`10.0.26100`, `AMD64`) | `radair.exe`: **`10.38 MiB`** (`10,880,000 B`, standalone PE32+) / `radair-sensor.exe`: **`3.32 MiB`** (`3,476,480 B`) | Npcap (`wpcap.dll` + `Packet.dll`); no Wireshark/TShark |
 | **macOS (`arm64`)** | Apple M2 (8 cores) / `8.0 GiB` | macOS Sequoia (`Darwin 24.0.0`, `arm64`) | **`8.68 MiB`** (`9,100,912 B`, native Mach-O) | `tshark 4.6.10`, `Wireshark 4.6.10`, `tcpdump 4.99.1` |
 
 ### Release profile optimization (Linux, `opt-level = 3`, `lto = "thin"`, `strip = "symbols"`)
@@ -38,21 +39,21 @@ All live residential captures (`86,591` frames on Linux `MT7612U`) were analyzed
 ## 3. Automated functionality and accuracy checks
 
 ### A. Cross-platform CLI checks
-Linux and macOS passed **`11 / 11` checks** (`tshark 4.2.2` / `4.6.10`). Windows 11 passed **`9 / 9` native checks** (TShark/Python cross-checks are omitted on the Windows test host where TShark is absent):
+Linux (`v0.5.0`) and macOS (earlier build) passed **`11 / 11` checks** (`tshark 4.2.2` / `4.6.10`). Windows 11 passed **`10 / 10` native checks** on `v0.5.0` via `scripts/bench_competitors.py --full-suite` (TShark cross-check is omitted on the Windows test host where TShark is absent):
 
-| Test Case | Linux Wall | Windows 11 Wall | macOS M2 Wall | Verified Output |
+| Test Case | Linux (`v0.5.0`) Wall | Windows 11 (`v0.5.0`) Wall | macOS M2 Wall | Verified Output |
 | :--- | ---: | ---: | ---: | :--- |
-| `radair --version` | `0.001 s` | `0.085 s` | `0.003 s` | `RadAir 0.4.1`, `rc=0` |
-| `analyze --sample --psk Corp-Voice:radair2026 --fail-on-wids` | `0.066 s` | `0.152 s` | `0.080-0.088 s` | `rc=2`, `eapol_handshakes=1` |
-| `diff --sample --sample` | `0.099 s` | `0.177 s` | `0.123-0.124 s` | `0` delta, `rc=0` |
-| `frames --sample CSV` | `0.079 s` | `0.154 s` | `0.106 s` | `3,156` frames + headers, `rc=0` |
-| `qbss --sample CSV` | `0.056-0.058 s` | `0.137 s` | `0.069-0.071 s` | Deterministic output, `rc=0` |
-| `timeline --sample CSV` | `0.056-0.058 s` | `0.131 s` | `0.069-0.071 s` | Deterministic output, `rc=0` |
-| `unexplained --sample JSON` | `0.056-0.058 s` | `0.137 s` | `0.069-0.071 s` | Deterministic output, `rc=0` |
-| `vendor-ie --sample CSV` | `0.056-0.058 s` | `0.138 s` | `0.069-0.071 s` | Deterministic output, `rc=0` |
-| `What-If predict+validate` (`bench-gen --whatif-pair`) | `0.047 s` | `0.268 s` | `0.050 s` | `4` entities, `max_error_pp = 0.01` (`< 2.0`) |
-| `Vendor-IE FP/TP baseline` | `0.020 s` | -- | `0.023 s` | `static_fp = 0`, `mutating_tp = 2` |
-| `tshark sample PHY MAE cross-check` | `0.257 s` | -- | `0.163-0.166 s` | Linux rerun with TShark 4.2.2 measured `0.00 us` MAE for 11a/11b and `6.00 us` for 11n |
+| `radair --version` | `0.004 s` | `0.078 s` | `0.003 s` | `RadAir 0.5.0`, `rc=0` |
+| `analyze --sample --psk Corp-Voice:radair2026 --fail-on-wids` | `0.212 s` | `0.172 s` | `0.080-0.088 s` | `rc=2`, `eapol_handshakes=1` |
+| `diff --sample --sample` | `0.322 s` | `0.203 s` | `0.123-0.124 s` | `0` delta, `rc=0` |
+| `frames --sample CSV` | `0.263 s` | `0.172 s` | `0.106 s` | `3,156` frames + headers, `rc=0` |
+| `qbss --sample CSV` | `0.179 s` | `0.156 s` | `0.069-0.071 s` | Deterministic output, `rc=0` |
+| `timeline --sample CSV` | `0.183 s` | `0.141 s` | `0.069-0.071 s` | Deterministic output, `rc=0` |
+| `unexplained --sample JSON` | `0.184 s` | `0.156 s` | `0.069-0.071 s` | Deterministic output, `rc=0` |
+| `vendor-ie --sample CSV` | `0.184 s` | `0.156 s` | `0.069-0.071 s` | Deterministic output, `rc=0` |
+| `What-If predict+validate` (`bench-gen --whatif-pair`) | `0.169 s` | `0.297 s` | `0.050 s` | `4` entities, `max_error_pp = 0.01` (`< 2.0`) |
+| `Vendor-IE FP/TP baseline` | `0.100 s` | `0.281 s` | `0.023 s` | `static_fp = 0`, `mutating_tp = 2` |
+| `tshark sample PHY MAE cross-check` | `0.775 s` | -- | `0.163-0.166 s` | Linux `v0.5.0` rerun with TShark 4.2.2 measured `0.00 us` MAE for 11a/11b and `6.00 us` for 11n |
 
 ### B. Synthetic multi-PHY, What-If, and Vendor-IE accuracy ([ACCURACY.md](ACCURACY.md))
 
@@ -64,9 +65,9 @@ Linux and macOS passed **`11 / 11` checks** (`tshark 4.2.2` / `4.6.10`). Windows
 
 Full `100k`, `300k`, and `1M` mixed-PHY `.pcapng` CLI benchmarks and desktop GUI (`Idle`, `100k`, `300k`) measurements across Linux, Windows 11, and macOS Apple M2 live in [PERFORMANCE.md](PERFORMANCE.md):
 
-- On `1,000,000` frames (`1,020.4 MiB`), `radair analyze` finishes in `5.75 s` / `42.7 MiB` RSS on Linux, `6.46 s` (`154,727` fps) / `42.1 MiB` PeakWS on Windows 11, and `6.39-6.41 s` / `34.2-34.8 MiB` RSS on Apple M2.
-- On `1,000,000`-frame CSV export (`radair frames`), RadAir is `5.2x` faster with `8.1x` less peak RSS than `tshark 4.2.2` on Linux (`7.58 s` / `42.4 MiB`), and `~1.8x` faster with `5.0-6.1x` less peak memory than `tshark 4.6.10` on Apple M2 (`7.41-7.69 s` / `40.1-48.0 MiB`).
-- Desktop GUI idle overhead stays at `0.0%` CPU on all three operating systems (`152.2 MiB` RSS / `48.4 MiB` Private on Linux, `102.1 MiB` WS on Windows 11, `94.0-95.1 MiB` RSS on Apple M2).
+- On `1,000,000` frames (`1,020.4 MiB`), `radair analyze` finishes in `7.97 s` (`125,475` fps) / `34.4 MiB` RSS on Linux (`v0.5.0`, `2026-12-18`), `8.05 s` (`124,177` fps) / `33.2 MiB` PeakWS on Windows 11 (`v0.5.0`, `2026-12-18`), and `6.39-6.41 s` / `34.2-34.8 MiB` RSS on Apple M2 (`2026-11-24`).
+- On `1,000,000`-frame CSV export (`radair frames`), RadAir is `5.1x` faster with `9.7x` less peak RSS than `tshark 4.2.2` on Linux (`10.42 s` / `35.3 MiB` vs `53.17 s` / `342.5 MiB` on `v0.5.0`), finishes in `10.95 s` / `32.8 MiB` PeakWS on Windows 11 (`v0.5.0`), and runs `~1.8x` faster with `5.0-6.1x` less peak memory than `tshark 4.6.10` on Apple M2 (`7.41-7.69 s` / `40.1-48.0 MiB`).
+- Desktop GUI idle overhead stays at `0.0%` CPU on all three operating systems (`103.5 MiB` RSS / `33.2 MiB` Private on Linux `v0.5.0`, `98.2 MiB` WS / `119.7 MiB` Private on Windows 11 `v0.5.0`, `94.0-95.1 MiB` RSS on Apple M2).
 
 ## 5. Live monitor capture and Kismet benchmarks ([PERFORMANCE.md](PERFORMANCE.md))
 
@@ -84,6 +85,14 @@ Anonymized over-the-air residential captures on Linux `MT7612U` (`86,591` frames
 - Real-air `diff` (`CH 64` Idle vs. Load) captures `+10.7 pp` utilization and `-54.7 pp` beacon overhead (`[HIGH_MGMT_>25%]` resolved), `216` Vendor-IE streams produce `0.00%` high-entropy alerts, and DS/HT channel attribution cuts hopper Evil-Twin false positives from `12` to `0`.
 
 ## 7. Release fixes and unverified hardware scope
+
+### Fixes verified for `v0.5.0`
+
+All `248` workspace and golden CLI tests pass on Linux and `233` pass on Windows under `--locked` after the `v0.5.0` audit, UI overhaul, `Networks` row-selection fix, and Unix security regression additions. Release checks pass on both platforms (`11/11` on Linux with `tshark 4.2.2`, `10/10` on Windows), covering `100k/300k/1M` CLI and `Idle/100k/300k` GUI benchmarks, `compare_wireshark.py` (`0.00 us` 11a/11b MAE, `6.00 us` 11n MAE on `sample_capture.pcapng`), `vendor_ie_fp_rate.py` (`0.00%` static FPR), `calc_beacon_overhead.py` (`372.0 us`, `1.45%`), and the refreshed 18-image gallery in `docs/screenshots/`. Core parser checks reject oversized blocks and interface tables before allocating packet buffers, while key tests verify buffer zeroing, constant-time tag checks, and blank anonymization keys. Unix output and config tests verify `& 0o777` special mode bit stripping, symlink-to-input rejection, and dangling `config.toml` symlink protection. Capture tests cover the 32-bit Linux header probe, fixed system binary paths with `geteuid()`, isolated multi-adapter stop flags, offline tail read errors, and remote pipe FIFOs. Desktop and CLI tests verify streaming sensor replays, `trend` timestamp filtering, positional `--capture-worker` rules, bounded config loads, embedded IBM Plex font startup, `Networks` BSSID row click selection, mutating-first Vendor-IE caches, delayed cursor tooltips, and live-verified `1440x860` / `1024x640` popup rendering.
+
+### Fixes verified for `v0.4.7`
+
+All 225 workspace tests passed on Linux before `v0.5.0`. The merge tests cover protected dwell files, interface limits, clock alignment, and packet content checks in memory and temporary files, and the desktop export test verifies that truncated frames keep their original length.
 
 ### Fixes verified for `v0.4.4`
 

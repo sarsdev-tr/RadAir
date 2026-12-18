@@ -43,7 +43,7 @@ Live Monitor Mode capture is verified on Linux for 2.4 GHz and 5 GHz (+DFS) usin
 Pre-built binaries with `SHA256SUMS.txt` and GitHub SLSA build provenance attestations are published on the [**Releases**](https://github.com/sarsdev-tr/RadAir/releases/latest) page (see [CHANGELOG.md](CHANGELOG.md) for per-version release notes):
 
 - Windows x86_64 users can download `RadAir.exe` or `radair-windows-x86_64.zip`.
-- Linux x86_64 users can install the [Debian package](https://github.com/sarsdev-tr/RadAir/releases/download/v0.4.7/radair_0.4.7_amd64.deb) or unpack the [portable archive](https://github.com/sarsdev-tr/RadAir/releases/latest/download/radair-linux-x86_64.tar.gz). Both include the GUI-free sensor.
+- Linux x86_64 users can install the [Debian package](https://github.com/sarsdev-tr/RadAir/releases/download/v0.5.0/radair_0.5.0_amd64.deb) or unpack the [portable archive](https://github.com/sarsdev-tr/RadAir/releases/latest/download/radair-linux-x86_64.tar.gz). Both include the GUI-free sensor.
 - The macOS disk image, `RadAir-macos-universal.dmg`, runs on Intel and Apple Silicon.
 
 Linux packages target glibc 2.35 or newer. The release workflow runs the packaged CLI on Ubuntu 22.04, 24.04, and 26.04 and checks the ARM64 sensor under emulation. If you need version 0.4.4 on Ubuntu or Pop!_OS 24.04, use its [glibc 2.35 compatibility package](https://github.com/sarsdev-tr/RadAir/releases/download/v0.4.4/radair_0.4.4_amd64-glibc2.35.deb).
@@ -94,15 +94,15 @@ RadAir is split into four Rust crates with no external cryptography crates:
 | [`crates/wifi-oui`](crates/wifi-oui) | Embedded IEEE MA-L, MA-M, and MA-S OUI database (`assets/oui_compact.bin`, 32,500+ OUIs with TSV runtime overrides) and `0xDD` Vendor-IE signature definitions (`assets/vendor_ies.toml`). |
 | [`crates/wifi-core`](crates/wifi-core) | Radiotap and 802.11 frame parser (`11k/11v/11r/11w` actions, TSF, 6 GHz Multiple BSSID `0x47`, hidden SSID de-cloaking, Wi-Fi 7 MLO/EHT), microsecond PHY airtime math (`11b/a/g/n/ac/ax/be` up to `40 MHz` VHT and `16` EHT streams), pure-Rust CCMP-128/CCMP-256/GCMP-128/GCMP-256 (with 802.11w MFP) and SHA-1/SHA-256 KDF decryption, 1-second time buckets, 10-nibble Physical AP grouping, station forensics, What-If simulator, 16 RF/WIDS rules, Filter DSL v2, trace diffing, and synthetic `.pcapng` generation. |
 | [`crates/wifi-capture`](crates/wifi-capture) | Streaming `.pcap`/`.pcapng` reader and exporter, `>250k` packet disk spill (`PcapNgSpillWriter`), rotating ring-buffer writer (`PcapNgRingWriter`), Linux `iw`/`libpcap`/`pkexec` capture manager, Windows `wlanapi.dll`/`wpcap.dll` bridge, macOS `networksetup`/BPF backend, and remote sensor streaming (`ssh://`, `tcp://`, `fifo://`). |
-| [`crates/radair`](crates/radair) | `eframe`/`egui` desktop UI (five views, timeline scrubber, right context inspector, `config.toml` persistence, WPA keyring modal, remote sensor modal, report exports) and the headless CLI commands (`analyze`, `diff`, `frames`, `qbss`, `timeline`, `unexplained`, `whatif`, `validate`, `vendor-ie`, `capture`, `capture-multi`, `merge`, `bench-gen`, `sensor`, `trend`). |
+| [`crates/radair`](crates/radair) | `eframe`/`egui` desktop UI (embedded IBM Plex typography, OKLCH dark palette, five views, timeline scrubber, inspector drawer, `config.toml` persistence, WPA keyring modal, remote sensor modal, report exports) and the headless CLI commands (`analyze`, `diff`, `frames`, `qbss`, `timeline`, `unexplained`, `whatif`, `validate`, `vendor-ie`, `capture`, `capture-multi`, `merge`, `bench-gen`, `sensor`, `trend`). |
 
 ## Views and features
 
-1. `[1] Airtime Treemap`: Microsecond-weighted squarified treemap with drill-down (`All Channels -> Channel -> Physical AP -> BSSID -> Station`), health/band/frame-type color modes, a dwell-normalized What-If simulator with bootstrap 95% confidence intervals, and confidence indicators based on dwell coverage, sequence-gap loss, and rate-missing frames.
-2. `[2] BSSIDs & Channels`: Sortable table grouped by 10-nibble Physical AP MAC prefix, with per-channel airtime share, retry rates, probe SSID histories, `11k/11v/11r` roaming logs, and band-scoped LAA IE fingerprinting.
-3. `[3] 0xDD Vendor-IE`: Matrix of `0xDD` and proprietary tags (`0x80..0xFF`) showing per-byte mutation masks (`MUTATING`, `STATIC`, zero padding), Shannon entropy (`0.0-8.0` bits/byte), ASCII extraction, and TLV decoding.
-4. `[4] Raw Frames`: Three-pane workflow pairing a virtualized frame table with an interactive protocol tree, synchronized Radiotap, 802.11 MAC header, payload, and FCS hex dissector, and inline decrypted WPA2/WPA3 payload previews.
-5. `[5] RF Spectrum`: 2.4, 5, and 6 GHz channel-overlap graph (20-320 MHz), Co-Channel (CCI) and Adjacent-Channel (ACI) interference matrix, Unexplained Occupancy (`QBSS Load` minus computed PHY airtime), and per-second RSSI trend sparklines.
+1. `[1] Airtime Treemap`: Microsecond-weighted squarified treemap with nested SSID sub-blocks, drill-down (`All Channels -> Channel -> Physical AP -> BSSID -> Station`), health/band/frame-type color modes, a single tonal KPI strip, a dwell-normalized What-If simulator with bootstrap 95% confidence intervals, and channel confidence indicators.
+2. `[2] BSSIDs & Channels`: Sortable borderless table with hover copy actions grouped by 10-nibble Physical AP MAC prefix, tracking per-channel airtime share, retry rates, probe SSID histories, `11k/11v/11r` roaming logs, and band-scoped LAA IE fingerprinting.
+3. `[3] 0xDD Vendor-IE`: Mutating-first matrix of `0xDD` and proprietary tags (`0x80..0xFF`) showing per-byte mutation masks (`MUTATING`, `STATIC`, zero padding), Shannon entropy (`0.0-8.0` bits/byte), ASCII extraction, and TLV decoding.
+4. `[4] Raw Frames`: Three-pane workflow pairing a virtualized frame table with an interactive protocol tree, active frame flags, synchronized Radiotap, 802.11 MAC header, payload, and lavender `4B FCS` hex dissector, plus inline decrypted WPA2/WPA3 previews.
+5. `[5] RF Spectrum`: 2.4, 5, and 6 GHz raised-cosine channel-overlap graph (20-320 MHz) with live frequency/RSSI crosshair, Co-Channel (CCI) and Adjacent-Channel (ACI) interference matrix, Unexplained Occupancy (`QBSS Load` minus computed PHY airtime) with stacked gap bars, and `Min / Avg / Max` RSSI sparklines.
 
 RadAir also runs 16 deterministic WIDS and RF health checks (deauth, management advertisement, and auth floods, evil twins, TSF clock skew, sticky clients, missing PMF, and `config.toml` SSID allowlists) and supports pure-Rust CCMP-128, CCMP-256, GCMP-128, and GCMP-256 decryption (data frames and 802.11w protected management frames) using `PSK`, `PMK`, or direct `TK` keys.
 
@@ -118,7 +118,7 @@ To keep measurement behavior predictable, RadAir stays out of:
 
 ## Keyboard shortcuts and Filter DSL v2
 
-Shortcuts: `Ctrl+O` opens a file, `Ctrl+F` focuses the filter box, `1` through `5` switch views, `Up` / `Down` step through items, `Backspace` moves up in the treemap, `Space` starts or stops live capture, and `Esc` closes modals or the inspector drawer.
+Shortcuts: `Ctrl+O` opens a file, `Ctrl+F` focuses the filter box and opens operator autocomplete, `1` through `5` switch views, `Up` / `Down` step through items, `Backspace` moves up in the treemap, `Space` starts or stops live capture, and `Esc` closes modals, popups, or the inspector drawer.
 
 Filter DSL v2 (`space` = AND, `OR`/`||` = OR, `!`/`-` = NOT, quotes for spaces) accepts:
 
@@ -127,7 +127,7 @@ Filter DSL v2 (`space` = AND, `OR`/`||` = OR, `!`/`-` = NOT, quotes for spaces) 
 - `sec:open|wep|wpa2|wpa3|weak`, `rssi>-65`, `rssi<-80`, `retry>40`, `airtime>10`
 - `ie:0xdd`, `oui:0050f2`, `warn:any`, `wids:any`, `type:mgmt|data|ctrl`, `subtype:deauth`, `decrypted:true`
 
-For packet-level filters such as `type:mgmt`, `subtype:deauth`, `sta:<mac>`, or `decrypted:true`, use the Packets view or `radair frames --filter`. Summary commands reject these filters. To validate a What-If scenario that filters by MAC address, save the scenario with the original addresses and anonymize the validation output when sharing it. For a scenario saved with anonymized addresses, pass the same `--anonymize-macs` key and `--keep-oui` setting to `validate`. Use the original before capture.
+For packet-level filters such as `type:mgmt`, `subtype:deauth`, `sta:<mac>`, or `decrypted:true`, use the Packets view or `radair frames --filter`. Summary commands reject these filters. `--anonymize-macs` rejects empty or whitespace-only keys. To validate a What-If scenario that filters by MAC address, save the scenario with the original addresses and anonymize the validation output when sharing it. For a scenario saved with anonymized addresses, pass the same `--anonymize-macs` key and `--keep-oui` setting to `validate`. Use the original before capture.
 
 ## Headless CLI and unattended sensor
 
@@ -168,7 +168,7 @@ Merge accepts up to 256 input captures and 2,000,000 input frames per run. It pr
 
 The merge report includes the number of unique shared beacon timestamps for each source. The first capture is the reference. Other captures with zero matches keep their original timestamps and receive no clock correction. The deduplication step compares complete 802.11 frames across adapters and keeps packets with different contents. The `--dedup-window-us` limit is inclusive, so `0` removes identical frames that share the same aligned timestamp.
 
-Filtered PCAPNG exports preserve the original packet length for truncated frames. Exports preserve existing target file permissions and report an error if the chosen destination is a symbolic link with a missing target.
+Filtered PCAPNG exports preserve the original packet length for truncated frames. Exports preserve regular file permissions (clearing Unix special mode bits), reject read-only targets on Windows, and return an error if the chosen destination is a symbolic link with a missing target.
 
 ## Confidence thresholds and validation docs
 

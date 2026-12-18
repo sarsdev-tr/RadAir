@@ -46,11 +46,23 @@ fn sha1_compress_padded(padded: &[u8]) -> [u8; 20] {
         h[2] = h[2].wrapping_add(c);
         h[3] = h[3].wrapping_add(d);
         h[4] = h[4].wrapping_add(e);
+        for word in &mut w {
+            // SAFETY: `word` is a valid aligned mutable reference to a stack `u32`.
+            unsafe {
+                core::ptr::write_volatile(word, 0);
+            }
+        }
     }
 
     let mut out = [0u8; 20];
     for (idx, word) in h.iter().enumerate() {
         out[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    for word in &mut h {
+        // SAFETY: `word` is a valid aligned mutable reference to a stack `u32`.
+        unsafe {
+            core::ptr::write_volatile(word, 0);
+        }
     }
     out
 }
@@ -67,7 +79,9 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
             plen += 1;
         }
         stack[plen..plen + 8].copy_from_slice(&bit_len.to_be_bytes());
-        return sha1_compress_padded(&stack[..plen + 8]);
+        let out = sha1_compress_padded(&stack[..plen + 8]);
+        zeroize_slice(&mut stack[..plen + 8]);
+        return out;
     }
 
     let mut padded = Vec::with_capacity(data.len() + 72);
@@ -77,7 +91,9 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
         padded.push(0);
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
-    sha1_compress_padded(&padded)
+    let out = sha1_compress_padded(&padded);
+    zeroize_slice(&mut padded);
+    out
 }
 
 /// Computes HMAC-SHA1 per RFC 2104 (zero-allocation stack path for inputs <= 128 bytes).
@@ -143,6 +159,9 @@ pub fn pbkdf2_hmac_sha1(passphrase: &str, ssid: &str, iterations: u32) -> [u8; 3
         }
         let copy_len = dest.len();
         dest.copy_from_slice(&t[..copy_len]);
+        zeroize_slice(&mut u);
+        zeroize_slice(&mut t);
+        zeroize_slice(&mut init);
     }
     out
 }
@@ -180,12 +199,15 @@ pub fn derive_ptk(
     let counter_pos = buf.len() - 1;
     for i in 0u8..3u8 {
         buf[counter_pos] = i;
-        let digest = hmac_sha1(pmk, &buf);
+        let mut digest = hmac_sha1(pmk, &buf);
         prf[usize::from(i) * 20..usize::from(i) * 20 + 20].copy_from_slice(&digest);
+        zeroize_slice(&mut digest);
     }
+    zeroize_slice(&mut buf);
 
     let mut ptk = [0u8; 48];
     ptk.copy_from_slice(&prf[..48]);
+    zeroize_slice(&mut prf);
     ptk
 }
 
@@ -331,9 +353,9 @@ fn cmac_dbl(block: [u8; 16]) -> [u8; 16] {
 /// Computes 128-bit AES-128-CMAC per RFC 4493 (used by IEEE 802.11 Key Descriptor Version 3).
 pub fn aes128_cmac(key: &[u8; 16], msg: &[u8]) -> [u8; 16] {
     let rk = ZeroizeRk(aes128_key_schedule(key));
-    let l = aes_encrypt_with_rk(&rk.0, &[0u8; 16]);
-    let k1 = cmac_dbl(l);
-    let k2 = cmac_dbl(k1);
+    let mut l = aes_encrypt_with_rk(&rk.0, &[0u8; 16]);
+    let mut k1 = cmac_dbl(l);
+    let mut k2 = cmac_dbl(k1);
 
     let n = if msg.is_empty() {
         1
@@ -367,7 +389,13 @@ pub fn aes128_cmac(key: &[u8; 16], msg: &[u8]) -> [u8; 16] {
     for (xi, &mi) in x.iter_mut().zip(m_last.iter()) {
         *xi ^= mi;
     }
-    aes_encrypt_with_rk(&rk.0, &x)
+    let out = aes_encrypt_with_rk(&rk.0, &x);
+    zeroize_slice(&mut l);
+    zeroize_slice(&mut k1);
+    zeroize_slice(&mut k2);
+    zeroize_slice(&mut m_last);
+    zeroize_slice(&mut x);
+    out
 }
 
 #[rustfmt::skip]
@@ -514,13 +542,17 @@ pub fn aes_key_unwrap(kek: &[u8; 16], wrapped: &[u8]) -> Option<Vec<u8>> {
             let mut block = [0u8; 16];
             block[0..8].copy_from_slice(&a_xor.to_be_bytes());
             block[8..16].copy_from_slice(&r[i - 1]);
-            let b = aes128_decrypt_with_rk(&rk.0, &block);
+            let mut b = aes128_decrypt_with_rk(&rk.0, &block);
             a.copy_from_slice(&b[0..8]);
             r[i - 1].copy_from_slice(&b[8..16]);
+            zeroize_slice(&mut block);
+            zeroize_slice(&mut b);
         }
     }
 
-    if a != [0xA6u8; 8] {
+    let ok = ct_eq(&a, &[0xA6u8; 8]);
+    zeroize_slice(&mut a);
+    if !ok {
         for chunk in &mut r {
             zeroize_slice(chunk);
         }
@@ -625,13 +657,16 @@ fn ccmp_cbc_mac(
         auth.push(0);
     }
 
+    let mut inp = [0u8; 16];
     for blk in auth.as_chunks::<16>().0 {
-        let mut inp = [0u8; 16];
         for (idx, (&xi, &bi)) in x.iter().zip(blk.iter()).enumerate() {
             inp[idx] = xi ^ bi;
         }
         x = exp.encrypt_block(&inp);
     }
+    zeroize_slice(&mut inp);
+    zeroize_slice(&mut b0);
+    zeroize_slice(&mut auth);
     x
 }
 
@@ -684,16 +719,24 @@ fn decrypt_ccmp_inner(mpdu: &[u8], exp: &AesExpandedKey, mic_len: usize) -> Opti
     let mut a0 = [0u8; 16];
     a0[0] = 0x01;
     a0[1..14].copy_from_slice(&nonce);
-    let s0 = exp.encrypt_block(&a0);
-    let expected_mic = ccmp_cbc_mac(exp, &nonce, &aad, &pt, mic_len);
+    let mut s0 = exp.encrypt_block(&a0);
+    let mut expected_mic = ccmp_cbc_mac(exp, &nonce, &aad, &pt, mic_len);
+    let mut rx_mic = [0u8; 16];
     for (i, (&ct_m, &s0_i)) in enc_and_mic[payload_len..]
         .iter()
         .zip(s0[..mic_len].iter())
         .enumerate()
     {
-        if (ct_m ^ s0_i) != expected_mic[i] {
-            return None;
-        }
+        rx_mic[i] = ct_m ^ s0_i;
+    }
+    let ok = ct_eq(&rx_mic[..mic_len], &expected_mic[..mic_len]);
+    zeroize_slice(&mut a0);
+    zeroize_slice(&mut s0);
+    zeroize_slice(&mut expected_mic);
+    zeroize_slice(&mut rx_mic);
+    if !ok {
+        zeroize_slice(&mut pt);
+        return None;
     }
     Some(pt)
 }
@@ -733,7 +776,10 @@ pub fn verify_bip_cmac128_mmie(mpdu: &[u8], igtk: &[u8; 16]) -> bool {
     bip_msg.extend_from_slice(&mpdu[4..22]); // Addr1..Addr3
     bip_msg.extend_from_slice(&mpdu[hdr_len..mpdu.len() - 8]);
     bip_msg.extend_from_slice(&[0u8; 8]);
-    aes128_cmac(igtk, &bip_msg)[..8] == mpdu[mpdu.len() - 8..]
+    let mut tag = aes128_cmac(igtk, &bip_msg);
+    let ok = ct_eq(&tag[..8], &mpdu[mpdu.len() - 8..]);
+    zeroize_slice(&mut tag);
+    ok
 }
 
 const SHA256_K: [u32; 64] = [
@@ -754,6 +800,19 @@ pub struct Sha256Hasher {
     buf: [u8; 64],
     buf_len: usize,
     total_bytes: u64,
+}
+
+impl Drop for Sha256Hasher {
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.buf);
+        for word in &mut self.h {
+            // SAFETY: `word` is a valid aligned mutable reference to a `u32`.
+            unsafe {
+                core::ptr::write_volatile(word, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Default for Sha256Hasher {
@@ -818,6 +877,12 @@ impl Sha256Hasher {
         self.h[5] = self.h[5].wrapping_add(f);
         self.h[6] = self.h[6].wrapping_add(g);
         self.h[7] = self.h[7].wrapping_add(hh);
+        for word in &mut w {
+            // SAFETY: `word` is a valid aligned mutable reference to a stack `u32`.
+            unsafe {
+                core::ptr::write_volatile(word, 0);
+            }
+        }
     }
 
     pub fn update(&mut self, mut data: &[u8]) {
@@ -958,12 +1023,14 @@ fn derive_ptk_sha256_raw(
         msg.extend_from_slice(min_nonce);
         msg.extend_from_slice(max_nonce);
         msg.extend_from_slice(&bit_len.to_le_bytes());
-        let block = hmac_sha256(pmk, &msg);
+        let mut block = hmac_sha256(pmk, &msg);
         if ctr == 1 {
             out[0..32].copy_from_slice(&block);
         } else {
             out[32..64].copy_from_slice(&block);
         }
+        zeroize_slice(&mut block);
+        zeroize_slice(&mut msg);
     }
     out
 }
@@ -1198,7 +1265,9 @@ pub fn decrypt_gcmp_mpdu(mpdu: &[u8], tk: &[u8]) -> Option<Vec<u8>> {
     for i in 0..16 {
         expected_tag[i] = s[i] ^ e_j0[i];
     }
-    if rx_tag != expected_tag {
+    let ok = ct_eq(rx_tag, &expected_tag);
+    zeroize_slice(&mut expected_tag);
+    if !ok {
         return None;
     }
 
@@ -1215,15 +1284,26 @@ pub fn parse_hex_bytes(raw: &str) -> Option<Vec<u8>> {
     {
         return None;
     }
-    let cleaned: String = raw.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    let mut cleaned: String = raw.chars().filter(|c| c.is_ascii_hexdigit()).collect();
     if cleaned.is_empty() || !cleaned.len().is_multiple_of(2) {
+        zeroize_string(&mut cleaned);
         return None;
     }
     let mut out = Vec::with_capacity(cleaned.len() / 2);
     for pair in cleaned.as_bytes().as_chunks::<2>().0 {
-        let s = std::str::from_utf8(pair).ok()?;
-        out.push(u8::from_str_radix(s, 16).ok()?);
+        let Some(s) = std::str::from_utf8(pair).ok() else {
+            zeroize_string(&mut cleaned);
+            zeroize_slice(&mut out);
+            return None;
+        };
+        let Some(b) = u8::from_str_radix(s, 16).ok() else {
+            zeroize_string(&mut cleaned);
+            zeroize_slice(&mut out);
+            return None;
+        };
+        out.push(b);
     }
+    zeroize_string(&mut cleaned);
     Some(out)
 }
 
@@ -1332,6 +1412,17 @@ pub fn summarize_llc_payload(pt: &[u8]) -> String {
     }
 }
 
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= core::hint::black_box(x ^ y);
+    }
+    core::hint::black_box(diff) == 0
+}
+
 pub(crate) fn zeroize_slice(bytes: &mut [u8]) {
     for b in bytes.iter_mut() {
         // SAFETY: `b` is a valid, aligned, exclusively borrowed mutable reference to a `u8`.
@@ -1340,4 +1431,13 @@ pub(crate) fn zeroize_slice(bytes: &mut [u8]) {
         }
     }
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Overwrites a `String`'s UTF-8 backing capacity with zeros before clearing its length.
+pub fn zeroize_string(s: &mut String) {
+    // SAFETY: Writing `0x00` across the entire UTF-8 capacity leaves valid zero bytes, and `s.clear()` immediately sets length to 0.
+    unsafe {
+        zeroize_slice(s.as_bytes_mut());
+    }
+    s.clear();
 }

@@ -106,7 +106,7 @@ pub use vendor_ie::{
 pub use what_if::{
     WhatIfBssidDelta, WhatIfChannelDelta, WhatIfClientDelta, WhatIfConfig, WhatIfResult,
     WhatIfScenarioReport, WhatIfValidationReport, WhatIfValidationRow, bootstrap_what_if_interval,
-    simulate_what_if, validate_what_if_before_after,
+    bootstrap_what_if_interval_for_tree, simulate_what_if, validate_what_if_before_after,
 };
 pub use wifi_oui;
 
@@ -848,6 +848,169 @@ pub fn normalize_frame_to_radiotap<'a>(link: DataLink, data: &'a [u8]) -> Option
     }
 }
 
+const MAX_PCAPNG_SHB_BYTES: u32 = 65_536;
+const MAX_PCAPNG_IDB_BYTES: u32 = 65_536;
+const MAX_PCAPNG_SECTION_IDB_BYTES: u64 = 512 * 1024;
+const MAX_PCAPNG_BLOCK_BYTES: u32 = 8_000_000;
+
+/// Streaming PCAPNG block-header validator enforcing per-block and per-section IDB limits before
+/// `pcap-file` allocates and retains cloned interface descriptions.
+struct PcapNgBlockGuard<R> {
+    inner: R,
+    le: bool,
+    hdr: [u8; 12],
+    hdr_fill: usize,
+    hdr_need: usize,
+    hdr_emit: usize,
+    body_rem: usize,
+    section_idb_bytes: u64,
+}
+
+impl<R> PcapNgBlockGuard<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            le: true,
+            hdr: [0u8; 12],
+            hdr_fill: 0,
+            hdr_need: 8,
+            hdr_emit: 0,
+            body_rem: 0,
+            section_idb_bytes: 0,
+        }
+    }
+}
+
+impl<R: Read> Read for PcapNgBlockGuard<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.hdr_emit < self.hdr_fill {
+            let avail = self.hdr_fill - self.hdr_emit;
+            let take = avail.min(buf.len());
+            buf[..take].copy_from_slice(&self.hdr[self.hdr_emit..self.hdr_emit + take]);
+            self.hdr_emit += take;
+            if self.hdr_emit == self.hdr_fill {
+                self.hdr_fill = 0;
+                self.hdr_emit = 0;
+                self.hdr_need = 8;
+            }
+            return Ok(take);
+        }
+        if self.body_rem > 0 {
+            let cap = buf.len().min(self.body_rem);
+            let n = self.inner.read(&mut buf[..cap])?;
+            self.body_rem -= n;
+            return Ok(n);
+        }
+
+        while self.hdr_fill < self.hdr_need {
+            let n = self
+                .inner
+                .read(&mut self.hdr[self.hdr_fill..self.hdr_need])?;
+            if n == 0 {
+                if self.hdr_fill == 0 {
+                    return Ok(0);
+                }
+                let take = self.hdr_fill.min(buf.len());
+                buf[..take].copy_from_slice(&self.hdr[..take]);
+                self.hdr_emit = take;
+                if self.hdr_emit == self.hdr_fill {
+                    self.hdr_fill = 0;
+                    self.hdr_emit = 0;
+                    self.hdr_need = 8;
+                }
+                return Ok(take);
+            }
+            self.hdr_fill += n;
+            if self.hdr_fill == 8 && self.hdr[0..4] == [0x0A, 0x0D, 0x0D, 0x0A] {
+                self.hdr_need = 12;
+            }
+        }
+
+        let is_shb = self.hdr[0..4] == [0x0A, 0x0D, 0x0D, 0x0A];
+        if is_shb {
+            match self.hdr[8..12] {
+                [0x4D, 0x3C, 0x2B, 0x1A] => self.le = true,
+                [0x1A, 0x2B, 0x3C, 0x4D] => self.le = false,
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "Invalid PCAPNG section byte-order magic.",
+                    ));
+                }
+            }
+        }
+        let u32_from = if self.le {
+            u32::from_le_bytes
+        } else {
+            u32::from_be_bytes
+        };
+        let block_type = u32_from([self.hdr[0], self.hdr[1], self.hdr[2], self.hdr[3]]);
+        let block_len = u32_from([self.hdr[4], self.hdr[5], self.hdr[6], self.hdr[7]]);
+        if block_len < 12 || !block_len.is_multiple_of(4) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Invalid PCAPNG block length.",
+            ));
+        }
+        if is_shb {
+            if !(28..=MAX_PCAPNG_SHB_BYTES).contains(&block_len) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("PCAPNG SHB block length out of bounds ({block_len} bytes)."),
+                ));
+            }
+            self.section_idb_bytes = 0;
+        } else if block_type == 0x0000_0001 {
+            if block_len > MAX_PCAPNG_IDB_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "PCAPNG IDB block exceeds max size ({block_len} > {MAX_PCAPNG_IDB_BYTES} bytes)."
+                    ),
+                ));
+            }
+            let next = self.section_idb_bytes.saturating_add(u64::from(block_len));
+            if next > MAX_PCAPNG_SECTION_IDB_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "PCAPNG cumulative IDB bytes exceed limit ({next} > {MAX_PCAPNG_SECTION_IDB_BYTES})."
+                    ),
+                ));
+            }
+            self.section_idb_bytes = next;
+        } else if block_len > MAX_PCAPNG_BLOCK_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "PCAPNG block exceeds maximum size ({block_len} > {MAX_PCAPNG_BLOCK_BYTES} bytes)."
+                ),
+            ));
+        }
+
+        self.body_rem = (block_len as usize) - self.hdr_fill;
+        let take = self.hdr_fill.min(buf.len());
+        buf[..take].copy_from_slice(&self.hdr[..take]);
+        self.hdr_emit = take;
+        if self.hdr_emit == self.hdr_fill {
+            self.hdr_fill = 0;
+            self.hdr_emit = 0;
+            self.hdr_need = 8;
+        }
+        Ok(take)
+    }
+}
+
+fn format_pcap_err(err: pcap_file::PcapError) -> String {
+    match err {
+        pcap_file::PcapError::IoError(io) => io.to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// Streams 802.11 frames from a `.pcap` or `.pcapng` reader (Radiotap, raw 802.11, or PPI,
 /// normalized to Radiotap) with stop control and optional SHB/IDB metadata callbacks.
 pub fn visit_capture_reader_controlled<R: Read>(
@@ -869,10 +1032,10 @@ pub fn visit_capture_reader_controlled<R: Read>(
 
     // Detect PCAPNG Section Header Block magic (0x0A0D0D0A) vs classic PCAP.
     if peek == [0x0A, 0x0D, 0x0D, 0x0A] {
-        let mut reader = match PcapNgReader::new(chained) {
+        let mut reader = match PcapNgReader::new(PcapNgBlockGuard::new(chained)) {
             Ok(r) => r,
             Err(_) if visitor.should_stop() => return Ok((0, true)),
-            Err(e) => return Err(CoreError::CaptureFormat(e.to_string())),
+            Err(e) => return Err(CoreError::CaptureFormat(format_pcap_err(e))),
         };
         visitor.on_shb(reader.section());
         let mut interfaces: Vec<PcapNgIfaceMeta> = Vec::new();
@@ -893,7 +1056,7 @@ pub fn visit_capture_reader_controlled<R: Read>(
             let block = match block_res {
                 Ok(b) => b,
                 Err(_) if visitor.should_stop() => return Ok((count, true)),
-                Err(e) => return Err(CoreError::CaptureFormat(e.to_string())),
+                Err(e) => return Err(CoreError::CaptureFormat(format_pcap_err(e))),
             };
             match block {
                 Block::SectionHeader(shb) => {
@@ -1099,3 +1262,57 @@ pub struct AnalysisSnapshot {
 mod fuzz_smoke_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    fn push_le_block(buf: &mut Vec<u8>, btype: u32, body: &[u8]) {
+        let pad = (4 - (body.len() % 4)) % 4;
+        let total = (12 + body.len() + pad) as u32;
+        buf.extend_from_slice(&btype.to_le_bytes());
+        buf.extend_from_slice(&total.to_le_bytes());
+        buf.extend_from_slice(body);
+        buf.resize(buf.len() + pad, 0);
+        buf.extend_from_slice(&total.to_le_bytes());
+    }
+
+    fn shb_bytes() -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut body = Vec::new();
+        body.extend_from_slice(&0x1A2B_3C4Du32.to_le_bytes());
+        body.extend_from_slice(&1u16.to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body.extend_from_slice(&(-1i64).to_le_bytes());
+        push_le_block(&mut out, 0x0A0D_0D0A, &body);
+        out
+    }
+
+    #[test]
+    fn rejects_oversized_and_cumulative_idb_blocks_before_cloning() {
+        // 1. Single oversized IDB (> 65_536 bytes) rejected immediately without allocating 8 MB.
+        let mut single = shb_bytes();
+        let mut big_idb_body = vec![0u8; 8];
+        big_idb_body[0..2].copy_from_slice(&127u16.to_le_bytes());
+        big_idb_body.resize(70_000, 0xAA);
+        push_le_block(&mut single, 0x0000_0001, &big_idb_body);
+        let err = visit_capture_frames(&single, |_, _| {}).expect_err("oversized IDB must fail");
+        assert!(err.to_string().contains("IDB"));
+
+        // 2. Multiple valid 32 KiB IDBs exceeding 512 KiB per section rejected before 256-IDB limit.
+        let mut multi = shb_bytes();
+        let mut med_idb_body = vec![0u8; 8];
+        med_idb_body[0..2].copy_from_slice(&127u16.to_le_bytes());
+        // Valid PCAPNG option TLV (opt_code=1 if_name, opt_len=31984) + endofopt (0,0)
+        med_idb_body.extend_from_slice(&1u16.to_le_bytes());
+        med_idb_body.extend_from_slice(&31_984u16.to_le_bytes());
+        med_idb_body.resize(8 + 4 + 31_984, b'x');
+        med_idb_body.extend_from_slice(&[0u8; 4]);
+        for _ in 0..18 {
+            push_le_block(&mut multi, 0x0000_0001, &med_idb_body);
+        }
+        let err =
+            visit_capture_frames(&multi, |_, _| {}).expect_err("cumulative IDB limit must fail");
+        assert!(err.to_string().contains("cumulative IDB"), "got: {err}");
+    }
+}

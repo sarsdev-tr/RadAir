@@ -62,6 +62,17 @@ impl Drop for MacPseudonymizer {
 }
 
 impl MacPseudonymizer {
+    pub fn try_new(key: impl Into<String>, keep_oui: bool) -> Result<Self, &'static str> {
+        let key = key.into();
+        if key.trim().is_empty() {
+            return Err("MAC anonymization key must not be empty or whitespace.");
+        }
+        Ok(Self {
+            key: key.into_bytes(),
+            keep_oui,
+        })
+    }
+
     pub fn new(key: impl Into<String>, keep_oui: bool) -> Self {
         Self {
             key: key.into().into_bytes(),
@@ -105,16 +116,58 @@ pub fn format_mac_str_opt(raw_mac: &str, pseudo: Option<&MacPseudonymizer>) -> S
     }
 }
 
-fn is_colon_mac_slice(s: &[u8]) -> bool {
-    s.len() == 17
-        && [2, 5, 8, 11, 14].iter().all(|&c| s[c] == b':')
-        && [0, 1, 3, 4, 6, 7, 9, 10, 12, 13, 15, 16]
-            .iter()
-            .all(|&h| s[h].is_ascii_hexdigit())
+fn is_hex_pair(bytes: &[u8], pos: usize) -> bool {
+    pos + 1 < bytes.len() && bytes[pos].is_ascii_hexdigit() && bytes[pos + 1].is_ascii_hexdigit()
 }
 
-/// Replaces any standalone 6-octet colon-separated MAC addresses (`XX:XX:XX:XX:XX:XX`) inside
-/// report text using `pseudo`, while keeping 3-octet OUI prefixes (`00:50:F2`) and broadcast intact.
+fn count_sep_hex_octets(bytes: &[u8], start: usize) -> Option<(u8, usize, usize)> {
+    if !is_hex_pair(bytes, start) || start + 2 >= bytes.len() {
+        return None;
+    }
+    let sep = bytes[start + 2];
+    if sep != b':' && sep != b'-' {
+        return None;
+    }
+    let mut count = 1usize;
+    let mut pos = start + 2;
+    while pos + 2 < bytes.len()
+        && bytes[pos] == sep
+        && is_hex_pair(bytes, pos + 1)
+        && (pos + 3 == bytes.len() || !bytes[pos + 3].is_ascii_alphanumeric())
+    {
+        count += 1;
+        pos += 3;
+    }
+    Some((sep, count, pos))
+}
+
+fn preceding_word_is_label(bytes: &[u8], start: usize) -> bool {
+    if start == 0 {
+        return false;
+    }
+    let ws =
+        bytes[start - 1].is_ascii_whitespace() || matches!(bytes[start - 1], b'=' | b'(' | b'[');
+    if !ws {
+        return false;
+    }
+    let prefix = bytes[..start - 1]
+        .iter()
+        .rev()
+        .take_while(|b| b.is_ascii_alphabetic())
+        .count();
+    if prefix == 0 {
+        return false;
+    }
+    let word = &bytes[start - 1 - prefix..start - 1];
+    word.eq_ignore_ascii_case(b"ch")
+        || word.eq_ignore_ascii_case(b"ap")
+        || word.eq_ignore_ascii_case(b"id")
+        || word.eq_ignore_ascii_case(b"channel")
+}
+
+/// Replaces any standalone 6-octet colon- or hyphen-separated MAC addresses inside
+/// report text using `pseudo`, while keeping 3-octet OUI prefixes (`00:50:F2`),
+/// 8-octet EUI-64 sequences, and broadcast intact.
 pub fn anonymize_macs_in_text(text: &str, pseudo: Option<&MacPseudonymizer>) -> String {
     let Some(p) = pseudo else {
         return text.to_owned();
@@ -123,25 +176,38 @@ pub fn anonymize_macs_in_text(text: &str, pseudo: Option<&MacPseudonymizer>) -> 
     let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
     while i < bytes.len() {
-        let prev_colon_octet = i >= 3
-            && bytes[i - 1] == b':'
-            && bytes[i - 2].is_ascii_hexdigit()
-            && bytes[i - 3].is_ascii_hexdigit()
-            && (i == 3 || !bytes[i - 4].is_ascii_alphanumeric());
-        let next_colon_octet = i + 19 < bytes.len()
-            && bytes[i + 17] == b':'
-            && bytes[i + 18].is_ascii_hexdigit()
-            && bytes[i + 19].is_ascii_hexdigit()
-            && (i + 20 == bytes.len() || !bytes[i + 20].is_ascii_alphanumeric());
-        if i + 17 <= bytes.len()
-            && (i == 0 || (!bytes[i - 1].is_ascii_hexdigit() && !prev_colon_octet))
-            && (i + 17 == bytes.len() || (!bytes[i + 17].is_ascii_hexdigit() && !next_colon_octet))
-            && is_colon_mac_slice(&bytes[i..i + 17])
-            && let Ok(mac) = text[i..i + 17].parse::<MacAddr>()
+        if (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && let Some((_, octets, run_end)) = count_sep_hex_octets(bytes, i)
+            && octets >= 6
         {
-            out.push_str(&p.format_mac(mac));
-            i += 17;
-            continue;
+            if octets >= 8 {
+                out.push_str(&text[i..run_end]);
+                i = run_end;
+                continue;
+            }
+            if octets == 7 {
+                let first = &bytes[i..i + 2];
+                let first_is_tag = first.eq_ignore_ascii_case(b"da")
+                    || first.eq_ignore_ascii_case(b"sa")
+                    || first.eq_ignore_ascii_case(b"ta")
+                    || first.eq_ignore_ascii_case(b"ra")
+                    || first.eq_ignore_ascii_case(b"ba")
+                    || first.eq_ignore_ascii_case(b"ap")
+                    || first.eq_ignore_ascii_case(b"ch")
+                    || preceding_word_is_label(bytes, i)
+                    || (first.iter().all(|b| !b.is_ascii_uppercase())
+                        && bytes[i + 3..run_end].iter().any(u8::is_ascii_uppercase));
+                if first_is_tag {
+                    out.push_str(&text[i..i + 3]);
+                    i += 3;
+                    continue;
+                }
+            }
+            if let Ok(mac) = text[i..i + 17].parse::<MacAddr>() {
+                out.push_str(&p.format_mac(mac));
+                i += 17;
+                continue;
+            }
         }
         if let Some(ch) = text[i..].chars().next() {
             out.push(ch);
@@ -549,6 +615,25 @@ mod tests {
         assert!(out.contains("mac:"));
         assert!(out.contains("mld:"));
         assert!(out.contains(":deauth"));
+        assert!(out.contains("00:11:22:33:44:55:66:77"));
+    }
+
+    #[test]
+    fn pseudonymizer_rejects_empty_key_and_anonymizes_adjacent_hex_tokens_and_hyphens() {
+        assert!(MacPseudonymizer::try_new("", false).is_err());
+        assert!(MacPseudonymizer::try_new("   ", true).is_err());
+        let p = MacPseudonymizer::try_new("lab-key-2026", false).expect("non-empty key");
+
+        let input = "da:AA:BB:CC:11:22:33 ch 36:02:11:22:33:44:55 \
+                     AA:BB:CC:44:55:66:36 bssid:12-34-56-78-9A-BC eui=00:11:22:33:44:55:66:77";
+        let out = anonymize_macs_in_text(input, Some(&p));
+        assert!(!out.contains("AA:BB:CC:11:22:33"));
+        assert!(!out.contains("02:11:22:33:44:55"));
+        assert!(!out.contains("AA:BB:CC:44:55:66"));
+        assert!(!out.contains("12-34-56-78-9A-BC"));
+        assert!(out.contains("da:"));
+        assert!(out.contains("ch 36:"));
+        assert!(out.contains(":36"));
         assert!(out.contains("00:11:22:33:44:55:66:77"));
     }
 }

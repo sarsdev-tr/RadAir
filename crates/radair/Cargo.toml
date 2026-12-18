@@ -31,8 +31,6 @@ egui = { version = "0.31", optional = true }
 rfd = { version = "0.15", optional = true }
 crossbeam-channel = "0.5"
 serde = { version = "1.0", features = ["derive"] }
-
-[dev-dependencies]
 tempfile = "3"
 
 [package.metadata.bundle]

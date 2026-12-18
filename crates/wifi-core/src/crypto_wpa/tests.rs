@@ -804,3 +804,34 @@ fn verifies_independent_nist_gcm_ieee_prf384_and_openssl_ccmp_gcmp_vectors() {
         "multicast frame without GTK must not fall back to pairwise TKs"
     );
 }
+
+#[test]
+fn constant_time_eq_zeroize_string_and_unicast_no_fallback() {
+    assert!(ct_eq(b"radair-tag", b"radair-tag"));
+    assert!(!ct_eq(b"radair-tag", b"radair-tah"));
+    assert!(!ct_eq(b"short", b"longer"));
+
+    let mut secret = String::with_capacity(64);
+    secret.push_str("super-secret-passphrase");
+    zeroize_string(&mut secret);
+    assert!(secret.is_empty());
+
+    // A known-station unicast frame that fails its exact (BSSID, STA) TK must not brute-force sibling TKs.
+    let ap = MacAddr([0x02, 0x10, 0x00, 0x00, 0x00, 0x01]);
+    let sta_a = MacAddr([0x02, 0x20, 0x00, 0x00, 0x00, 0x01]);
+    let sta_b = MacAddr([0x02, 0x20, 0x00, 0x00, 0x00, 0x02]);
+    let tk_b = [0x42u8; 16];
+    let mut hdr = vec![0x08, 0x41, 0, 0];
+    hdr.extend_from_slice(&ap.0);
+    hdr.extend_from_slice(&sta_a.0);
+    hdr.extend_from_slice(&ap.0);
+    hdr.extend_from_slice(&[0x10, 0x00]);
+    let enc = encrypt_ccmp_mpdu(&hdr, [1, 0, 0, 0x20, 0, 0, 0, 0], b"hello", &tk_b).unwrap();
+    let mut rt = vec![0u8, 0, 8, 0, 0, 0, 0, 0];
+    rt.extend_from_slice(&enc);
+
+    let mut dec = Wpa2Decryptor::default();
+    dec.register_tk(ap, sta_b, tk_b);
+    assert!(dec.try_decrypt_mpdu(&enc, Some(ap), Some(sta_a)).is_none());
+    assert!(dec.try_decrypt_frame_with_cipher(&rt).is_none());
+}

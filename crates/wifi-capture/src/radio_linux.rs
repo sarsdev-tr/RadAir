@@ -33,21 +33,21 @@ fn read_trimmed(path: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-pub(crate) fn resolve_tool(program: &str) -> String {
+pub(crate) fn resolve_tool(program: &str) -> Option<PathBuf> {
     for dir in ["/usr/sbin", "/sbin", "/usr/bin", "/bin"] {
         let candidate = Path::new(dir).join(program);
-        if candidate.exists() {
-            return candidate.to_string_lossy().into_owned();
+        if candidate.is_file() {
+            return Some(candidate);
         }
     }
-    program.to_owned()
+    None
 }
 
 fn parse_iw_channel(iface: &str) -> Option<u32> {
     if !is_safe_adapter_ident(iface) {
         return None;
     }
-    let iw_bin = resolve_tool("iw");
+    let iw_bin = resolve_tool("iw")?;
     let out = Command::new(iw_bin)
         .args(["dev", iface, "info"])
         .output()
@@ -68,24 +68,14 @@ fn parse_iw_channel(iface: &str) -> Option<u32> {
     None
 }
 
+unsafe extern "C" {
+    fn geteuid() -> u32;
+}
+
 /// Returns `true` when running as effective UID 0 (`root`).
 pub(crate) fn is_effective_root() -> bool {
-    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("Uid:") {
-                let mut cols = rest.split_whitespace();
-                let _ruid = cols.next();
-                if let Some(euid) = cols.next() {
-                    return euid == "0";
-                }
-            }
-        }
-    }
-    Command::new("id")
-        .arg("-u")
-        .output()
-        .ok()
-        .is_some_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "0")
+    // SAFETY: `geteuid()` is a standard POSIX syscall with no pointer arguments or preconditions.
+    unsafe { geteuid() == 0 }
 }
 
 /// Extracts a Linux kernel capability hex bitmask from `/proc/self/status` for `key` (e.g. `"CapEff:"`).
@@ -116,16 +106,22 @@ pub fn has_capture_privileges() -> bool {
     false
 }
 
+fn missing_tool_io_err(program: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        format!(
+            "Required system tool '{program}' was not found in /usr/sbin, /sbin, /usr/bin, or /bin."
+        ),
+    )
+}
+
 fn run_priv_cmd_output(program: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
-    let bin = resolve_tool(program);
+    let bin = resolve_tool(program).ok_or_else(|| missing_tool_io_err(program))?;
     if has_capture_privileges() {
         Command::new(&bin).args(args).output()
     } else {
-        Command::new(resolve_tool("sudo"))
-            .arg("-n")
-            .arg(&bin)
-            .args(args)
-            .output()
+        let sudo = resolve_tool("sudo").ok_or_else(|| missing_tool_io_err("sudo"))?;
+        Command::new(sudo).arg("-n").arg(&bin).args(args).output()
     }
 }
 
@@ -439,27 +435,51 @@ pub fn ensure_usb_driver_ready(adapter_id: &str) -> Result<String, ActionableCap
         let _ = std::fs::write(sg_param, "1\n");
     }
 
-    let modprobe = resolve_tool("modprobe");
+    let modprobe = resolve_tool("modprobe").ok_or_else(|| ActionableCaptureError {
+        what_happened: format!("Failed to auto-start USB {vid}:{pid} ({target_driver}) driver."),
+        why_it_happened:
+            "System 'modprobe' tool was not found in /usr/sbin, /sbin, /usr/bin, or /bin.".into(),
+        what_to_do_next: "Install kmod (modprobe) or load the wireless driver manually.".into(),
+        can_fallback_to_offline: true,
+        requires_elevation: false,
+    })?;
+    let mut modprobe_errs: Vec<String> = Vec::new();
     for module_name in usb_unload_chain_for_driver(target_driver) {
-        let _ = Command::new(&modprobe)
+        if let Ok(out) = Command::new(&modprobe)
             .args(["-r", module_name])
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .output()
+            && !out.status.success()
+        {
+            let msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            if !msg.is_empty() && !msg.contains("is not currently loaded") {
+                modprobe_errs.push(format!("modprobe -r {module_name}: {msg}"));
+            }
+        }
     }
-    let _ = Command::new(&modprobe)
-        .args(["mt76_usb", "disable_usb_sg=1"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = Command::new(&modprobe)
-        .arg(target_driver)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    for args in [vec!["mt76_usb", "disable_usb_sg=1"], vec![target_driver]] {
+        match Command::new(&modprobe)
+            .args(&args)
+            .stdin(Stdio::null())
+            .output()
+        {
+            Ok(out) if !out.status.success() => {
+                let msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                modprobe_errs.push(format!(
+                    "modprobe {} exited {}: {}",
+                    args.join(" "),
+                    out.status,
+                    if msg.is_empty() {
+                        "unknown error"
+                    } else {
+                        &msg
+                    }
+                ));
+            }
+            Err(e) => modprobe_errs.push(format!("modprobe {} failed: {e}", args.join(" "))),
+            _ => {}
+        }
+    }
 
     // Find matching unbound USB device directory (skipping already-bound siblings) and re-authorize.
     if let Ok(entries) = std::fs::read_dir("/sys/bus/usb/devices") {
@@ -496,10 +516,16 @@ pub fn ensure_usb_driver_ready(adapter_id: &str) -> Result<String, ActionableCap
         std::thread::sleep(Duration::from_millis(200));
     }
 
+    let detail = if modprobe_errs.is_empty() {
+        "The network interface did not appear within the timeout after reloading kernel modules."
+            .into()
+    } else {
+        modprobe_errs.join("; ")
+    };
+
     Err(ActionableCaptureError {
         what_happened: format!("Failed to auto-start USB {vid}:{pid} ({target_driver}) driver."),
-        why_it_happened: "The network interface did not appear within the timeout after reloading kernel modules."
-            .into(),
+        why_it_happened: detail,
         what_to_do_next:
             "Unplug and replug the USB adapter, or try a USB 2.0/different port and click Refresh."
                 .into(),
@@ -534,8 +560,10 @@ fn find_bound_iface_for_usb(vid: &str, pid: &str, target_port: Option<&str>) -> 
 pub fn set_monitor_mode(iface: &str, mode: CaptureMode) -> Result<(), ActionableCaptureError> {
     validate_adapter_ident(iface)?;
     let nmcli = resolve_tool("nmcli");
-    if mode == CaptureMode::Monitor {
-        let _ = Command::new(&nmcli)
+    if mode == CaptureMode::Monitor
+        && let Some(ref nmcli_bin) = nmcli
+    {
+        let _ = Command::new(nmcli_bin)
             .args(["device", "set", iface, "managed", "no"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -546,9 +574,9 @@ pub fn set_monitor_mode(iface: &str, mode: CaptureMode) -> Result<(), Actionable
         CaptureMode::Monitor => "monitor",
         CaptureMode::Normal => "managed",
     };
-    let down_out = run_priv_cmd_output("ip", &["link", "set", iface, "down"]);
+    let down_out = run_priv_cmd_output("ip", &["link", "set", "dev", iface, "down"]);
     let iw_out = run_priv_cmd_output("iw", &["dev", iface, "set", "type", target]);
-    let up_out = run_priv_cmd_output("ip", &["link", "set", iface, "up"]);
+    let up_out = run_priv_cmd_output("ip", &["link", "set", "dev", iface, "up"]);
     let iw_ok = iw_out.as_ref().is_ok_and(|o| o.status.success());
     let up_ok = up_out.as_ref().is_ok_and(|o| o.status.success());
     if mode == CaptureMode::Monitor && (!iw_ok || !up_ok) {
@@ -556,16 +584,20 @@ pub fn set_monitor_mode(iface: &str, mode: CaptureMode) -> Result<(), Actionable
         if iw_ok {
             let _ = run_priv_cmd_output("iw", &["dev", iface, "set", "type", "managed"]);
         }
-        let _ = run_priv_cmd_output("ip", &["link", "set", iface, "up"]);
-        let _ = Command::new(&nmcli)
-            .args(["device", "set", iface, "managed", "yes"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let _ = run_priv_cmd_output("ip", &["link", "set", "dev", iface, "up"]);
+        if let Some(ref nmcli_bin) = nmcli {
+            let _ = Command::new(nmcli_bin)
+                .args(["device", "set", iface, "managed", "yes"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
-    if mode == CaptureMode::Normal {
-        let _ = Command::new(&nmcli)
+    if mode == CaptureMode::Normal
+        && let Some(ref nmcli_bin) = nmcli
+    {
+        let _ = Command::new(nmcli_bin)
             .args(["device", "set", iface, "managed", "yes"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -669,7 +701,8 @@ fn run_iw_phy_info(iface: &str) -> Option<String> {
     if !is_safe_adapter_ident(&phy_name) {
         return None;
     }
-    let out = Command::new(resolve_tool("iw"))
+    let iw_bin = resolve_tool("iw")?;
+    let out = Command::new(iw_bin)
         .args(["phy", &phy_name, "info"])
         .stdin(Stdio::null())
         .output()
@@ -945,5 +978,17 @@ Wiphy phy1
         assert_eq!(usb_unload_chain_for_driver("mt76x0u")[0], "mt76x0u");
         assert_eq!(usb_unload_chain_for_driver("mt7663u")[0], "mt7663u");
         assert_eq!(usb_unload_chain_for_driver("mt7921u")[0], "mt7921u");
+    }
+
+    #[test]
+    fn resolve_tool_returns_fixed_system_binary_paths_only() {
+        let sh = resolve_tool("sh").expect("standard system shell should resolve");
+        assert!(sh.is_file());
+        let parent = sh.parent().and_then(|p| p.to_str()).unwrap_or("");
+        assert!(
+            ["/usr/sbin", "/sbin", "/usr/bin", "/bin"].contains(&parent),
+            "unexpected tool parent: {parent}"
+        );
+        assert!(resolve_tool("radair_nonexistent_tool_xyz").is_none());
     }
 }

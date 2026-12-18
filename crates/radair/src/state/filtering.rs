@@ -138,12 +138,16 @@ impl<'a> BssidEvalCtx<'a> {
             } else {
                 self.sec_lower().contains(q)
             }),
-            FilterPredicate::MinRssiDbm(min_dbm) => {
-                Some(self.avg_rssi_dbm.is_some_and(|r| r >= *min_dbm))
-            }
-            FilterPredicate::MaxRssiDbm(max_dbm) => {
-                Some(self.avg_rssi_dbm.is_some_and(|r| r <= *max_dbm))
-            }
+            FilterPredicate::MinRssiDbm { dbm, inclusive } => Some(self.avg_rssi_dbm.is_some_and(
+                |r| {
+                    if *inclusive { r >= *dbm } else { r > *dbm }
+                },
+            )),
+            FilterPredicate::MaxRssiDbm { dbm, inclusive } => Some(self.avg_rssi_dbm.is_some_and(
+                |r| {
+                    if *inclusive { r <= *dbm } else { r < *dbm }
+                },
+            )),
             FilterPredicate::MinRetryPct(pct) => Some(self.retry_pct > *pct),
             FilterPredicate::MinAirtimePct(pct) => Some(self.airtime_pct > *pct),
             FilterPredicate::HasIeTag(tag) => Some(meta.ie_tags.contains(tag)),
@@ -326,12 +330,14 @@ impl RadAirState {
                             FilterPredicate::FrameKindMatch(k) => Some(meta.kind == *k),
                             FilterPredicate::SubtypeContains(q) => Some(subtype_lower.contains(q)),
                             FilterPredicate::StationContains(q) => Some(sta_lower.contains(q)),
-                            FilterPredicate::MinRssiDbm(min_dbm) => {
-                                Some(meta.rssi_dbm.is_some_and(|r| r >= *min_dbm))
-                            }
-                            FilterPredicate::MaxRssiDbm(max_dbm) => {
-                                Some(meta.rssi_dbm.is_some_and(|r| r <= *max_dbm))
-                            }
+                            FilterPredicate::MinRssiDbm { dbm, inclusive } => Some(
+                                meta.rssi_dbm
+                                    .is_some_and(|r| if *inclusive { r >= *dbm } else { r > *dbm }),
+                            ),
+                            FilterPredicate::MaxRssiDbm { dbm, inclusive } => Some(
+                                meta.rssi_dbm
+                                    .is_some_and(|r| if *inclusive { r <= *dbm } else { r < *dbm }),
+                            ),
                             FilterPredicate::DecryptedOnly => Some(
                                 meta.protected
                                     && self
@@ -731,12 +737,16 @@ fn station_matches_filter(
             FilterPredicate::VendorContains(q) => Some(vendor_str.contains(q)),
             FilterPredicate::Channel(ch) => Some(sta.last_channel == *ch),
             FilterPredicate::Band(b) => Some(sta.last_band == *b),
-            FilterPredicate::MinRssiDbm(min_dbm) => {
-                Some(sta.last_rssi_dbm.is_some_and(|r| r >= *min_dbm))
-            }
-            FilterPredicate::MaxRssiDbm(max_dbm) => {
-                Some(sta.last_rssi_dbm.is_some_and(|r| r <= *max_dbm))
-            }
+            FilterPredicate::MinRssiDbm { dbm, inclusive } => Some(sta.last_rssi_dbm.is_some_and(
+                |r| {
+                    if *inclusive { r >= *dbm } else { r > *dbm }
+                },
+            )),
+            FilterPredicate::MaxRssiDbm { dbm, inclusive } => Some(sta.last_rssi_dbm.is_some_and(
+                |r| {
+                    if *inclusive { r <= *dbm } else { r < *dbm }
+                },
+            )),
             _ => Some(any_assoc_bssid(pred)),
         })
         .unwrap_or(true)

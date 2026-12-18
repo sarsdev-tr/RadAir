@@ -5,11 +5,12 @@ use egui::{Margin, RichText, Stroke, Ui};
 use wifi_core::{ByteRole, DecodedIe, MacAddr, VendorIeKey, confidence_for_channel};
 
 use crate::state::{InspectorTab, RadAirState, SelectedEntity};
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, semibold_family};
 use crate::ui::help_text::{MetricHelpKey, help_text};
 use crate::ui::widgets::{
-    compact_button, compact_copy_button, confidence_badge, copy_text_with_notice, explain_banner,
-    friendly_observation_name, industrial_button, status_dot_label, truncate_label,
+    compact_button, confidence_badge, copy_text_with_notice, explain_banner,
+    friendly_observation_name, hover_copy_icon_button, industrial_button, mode_tab,
+    status_dot_label, truncate_label,
 };
 
 pub fn show(ui: &mut Ui, state: &mut RadAirState) {
@@ -75,9 +76,9 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         SelectedEntity::VendorIe(_) => ("Overview", "Fields & TLV", "Hex & Diff"),
         _ => ("Overview", "PHY & Airtime", "IE & Hex"),
     };
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        if compact_button(
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if mode_tab(
             ui,
             tab1,
             state.inspector_tab == InspectorTab::OverviewHealth,
@@ -86,10 +87,10 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         {
             state.inspector_tab = InspectorTab::OverviewHealth;
         }
-        if compact_button(ui, tab2, state.inspector_tab == InspectorTab::AirtimePhy).clicked() {
+        if mode_tab(ui, tab2, state.inspector_tab == InspectorTab::AirtimePhy).clicked() {
             state.inspector_tab = InspectorTab::AirtimePhy;
         }
-        if compact_button(ui, tab3, state.inspector_tab == InspectorTab::IeHex).clicked() {
+        if mode_tab(ui, tab3, state.inspector_tab == InspectorTab::IeHex).clicked() {
             state.inspector_tab = InspectorTab::IeHex;
         }
     });
@@ -157,14 +158,16 @@ fn show_channel_inspector(ui: &mut Ui, state: &mut RadAirState, band: wifi_core:
                     .on_hover_text(help_text(MetricHelpKey::MeasurementConfidence));
                 }
             });
+            let cov_src = match state.snapshot.quality.coverage_source.label() {
+                "inferred_buckets" => "inferred from 1s buckets",
+                "dwell_csv" => "from dwell log",
+                "radiotap" => "from radiotap dwell",
+                other => other,
+            };
             kv_row(
                 ui,
                 "Dwell Coverage",
-                &format!(
-                    "{:.1}% ({})",
-                    conf.coverage_pct,
-                    state.snapshot.quality.coverage_source.label()
-                ),
+                &format!("{:.1}% ({cov_src})", conf.coverage_pct),
             );
             kv_row(ui, "Est. Seq Loss", &format!("{:.1}%", conf.est_loss_pct));
             if state.config.explain_mode {
@@ -788,7 +791,7 @@ fn render_station_ie_peers(ui: &mut Ui, state: &mut RadAirState, peers: &[MacAdd
     ui.add_space(6.0);
     egui::Frame::new()
         .fill(ThemeTokens::STATUS_WARNING.gamma_multiply(0.10))
-        .stroke(Stroke::new(1.0_f32, ThemeTokens::STATUS_WARNING))
+        .stroke(Stroke::NONE)
         .inner_margin(Margin::same(8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1023,13 +1026,17 @@ fn render_ie_entry(
                 .map(|b| format!("{b:02X}"))
                 .collect::<Vec<_>>()
                 .join(" ");
+            let row_hovered = ui.rect_contains_pointer(egui::Rect::from_min_size(
+                ui.cursor().min,
+                egui::vec2(ui.available_width(), 22.0),
+            ));
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("Hex:")
                         .size(10.5)
                         .color(ThemeTokens::TEXT_MUTED),
                 );
-                if compact_copy_button(ui, "Copy IE hex payload to clipboard") {
+                if hover_copy_icon_button(ui, row_hovered, "Copy IE hex payload to clipboard") {
                     copy_text_with_notice(ui.ctx(), status_notice, "IE hex", &hex_str);
                 }
             });
@@ -1048,7 +1055,7 @@ fn render_ie_entry(
 fn render_vendor_mutation_card(ui: &mut Ui, rec: &wifi_core::VendorIeTimelineRecord) {
     egui::Frame::new()
         .fill(ThemeTokens::BG_INPUT)
-        .stroke(Stroke::new(1.0_f32, ThemeTokens::BORDER_STRONG))
+        .stroke(Stroke::NONE)
         .inner_margin(Margin::same(8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1189,19 +1196,20 @@ fn show_matching_observations(
     ui.add_space(4.0);
     for obs in matches {
         let col = ThemeTokens::severity_color(obs.severity);
-        let resp = egui::Frame::new()
+        egui::Frame::new()
             .fill(ThemeTokens::BG_ELEVATED)
-            .stroke(Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE))
-            .inner_margin(Margin {
-                left: 11,
-                right: 8,
-                top: 8,
-                bottom: 8,
-            })
+            .stroke(Stroke::new(1.0_f32, col.gamma_multiply(0.32)))
+            .corner_radius(egui::CornerRadius::same(4))
+            .inner_margin(Margin::same(8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                status_dot_label(ui, friendly_observation_name(obs.kind), col);
-                ui.add_space(3.0);
+                ui.label(
+                    RichText::new(friendly_observation_name(obs.kind))
+                        .size(11.0)
+                        .family(semibold_family())
+                        .color(col),
+                );
+                ui.add_space(2.0);
                 ui.add(egui::Label::new(RichText::new(&obs.title).strong().size(12.0)).wrap());
                 ui.add(
                     egui::Label::new(
@@ -1219,26 +1227,21 @@ fn show_matching_observations(
                     )
                     .wrap(),
                 );
-            })
-            .response;
-        ui.painter().rect_filled(
-            egui::Rect::from_min_max(
-                resp.rect.min,
-                egui::pos2(resp.rect.min.x + 3.0, resp.rect.max.y),
-            ),
-            egui::CornerRadius::ZERO,
-            col,
-        );
+            });
         ui.add_space(4.0);
     }
 }
 
 fn kv_row(ui: &mut Ui, key: &str, val: &str) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new(format!("{key}:"))
-                .size(11.5)
-                .color(ThemeTokens::TEXT_SECONDARY),
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [116.0, 16.0],
+            egui::Label::new(
+                RichText::new(key)
+                    .size(11.5)
+                    .color(ThemeTokens::TEXT_SECONDARY),
+            )
+            .truncate(),
         );
         ui.add(
             egui::Label::new(
@@ -1253,11 +1256,19 @@ fn kv_row(ui: &mut Ui, key: &str, val: &str) {
 }
 
 fn kv_row_copyable(ui: &mut Ui, status_notice: &mut Option<String>, key: &str, val: &str) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new(format!("{key}:"))
-                .size(11.5)
-                .color(ThemeTokens::TEXT_SECONDARY),
+    let row_hovered = ui.rect_contains_pointer(egui::Rect::from_min_size(
+        ui.cursor().min,
+        egui::vec2(ui.available_width(), 22.0),
+    ));
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [116.0, 16.0],
+            egui::Label::new(
+                RichText::new(key)
+                    .size(11.5)
+                    .color(ThemeTokens::TEXT_SECONDARY),
+            )
+            .truncate(),
         );
         ui.add(
             egui::Label::new(
@@ -1268,7 +1279,7 @@ fn kv_row_copyable(ui: &mut Ui, status_notice: &mut Option<String>, key: &str, v
             )
             .wrap(),
         );
-        if compact_copy_button(ui, &format!("Copy {key} to clipboard")) {
+        if hover_copy_icon_button(ui, row_hovered, &format!("Copy {key} to clipboard")) {
             copy_text_with_notice(ui.ctx(), status_notice, key, val);
         }
     });

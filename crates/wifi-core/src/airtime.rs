@@ -153,7 +153,7 @@ pub fn calculate_frame_airtime(
                 .saturating_add(signal_ext_us)
         };
         return AirtimeResult {
-            total_us: preamble_us + payload_us,
+            total_us: preamble_us.saturating_add(payload_us),
             preamble_us,
             payload_us,
             phy,
@@ -191,7 +191,7 @@ pub fn calculate_frame_airtime(
             ceil_to_symbol_us(on_air_bytes, rate_kbps, sym_ns)
         };
         return AirtimeResult {
-            total_us: preamble_us + payload_us,
+            total_us: preamble_us.saturating_add(payload_us),
             preamble_us,
             payload_us,
             phy: PhyMode::Vht11ac,
@@ -229,7 +229,7 @@ pub fn calculate_frame_airtime(
             ceil_to_symbol_us(on_air_bytes, rate_kbps, sym_ns).saturating_add(signal_ext_us)
         };
         return AirtimeResult {
-            total_us: preamble_us + payload_us,
+            total_us: preamble_us.saturating_add(payload_us),
             preamble_us,
             payload_us,
             phy: PhyMode::Ht11n,
@@ -265,7 +265,7 @@ pub fn calculate_frame_airtime(
     let is_cck = matches!(rate_kbps, 1_000 | 2_000 | 5_500 | 11_000)
         || (!known_ofdm_rate && rt.is_cck_channel());
     if is_cck {
-        let preamble_us = if rt.short_preamble && rate_kbps > 1_000 {
+        let preamble_us: u64 = if rt.short_preamble && rate_kbps > 1_000 {
             96
         } else {
             192
@@ -274,7 +274,7 @@ pub fn calculate_frame_airtime(
             .saturating_mul(8_000)
             .div_ceil(u64::from(rate_kbps));
         return AirtimeResult {
-            total_us: preamble_us + payload_us,
+            total_us: preamble_us.saturating_add(payload_us),
             preamble_us,
             payload_us,
             phy: PhyMode::Dsss11b,
@@ -296,13 +296,16 @@ pub fn calculate_frame_airtime(
         PhyMode::Ofdm11a
     };
     let n_dbps = ofdm_n_dbps(rate_kbps);
-    let symbols = (16 + (on_air_bytes as u64) * 8 + 6).div_ceil(n_dbps);
+    let symbols = (on_air_bytes as u64)
+        .saturating_mul(8)
+        .saturating_add(22)
+        .div_ceil(n_dbps);
     let signal_ext_us = if is_24g { 6 } else { 0 };
-    let preamble_us = 20;
-    let payload_us = 4 * symbols + signal_ext_us;
+    let preamble_us = 20u64;
+    let payload_us = symbols.saturating_mul(4).saturating_add(signal_ext_us);
 
     AirtimeResult {
-        total_us: preamble_us + payload_us,
+        total_us: preamble_us.saturating_add(payload_us),
         preamble_us,
         payload_us,
         phy,
@@ -547,5 +550,14 @@ mod tests {
         let eht16 = calculate_frame_airtime(&rt_eht_16ss, 1500, FrameKind::Data, false);
         assert_eq!(eht16.nss, 16);
         assert_eq!(eht16.preamble_us, 40 + (16 * 7_200u64).div_ceil(1_000));
+
+        // Legacy OFDM path must saturate instead of panicking on extreme on_air_bytes.
+        let rt_ofdm = RadiotapInfo {
+            freq_mhz: Some(5180),
+            rate_500kbps: Some(12),
+            ..Default::default()
+        };
+        let huge = calculate_frame_airtime(&rt_ofdm, usize::MAX, FrameKind::Data, false);
+        assert!(huge.total_us > 0);
     }
 }

@@ -201,7 +201,7 @@ impl BssidMetadata {
                 Band::from_channel(self.channel)
             };
         }
-        if ies.channel_width_mhz > self.channel_width_mhz {
+        if !ies.ie_truncated && ies.channel_width_mhz > self.channel_width_mhz {
             self.channel_width_mhz = ies.channel_width_mhz;
         }
         if let Some(phy) = ies.max_phy
@@ -311,6 +311,7 @@ pub struct NodeTree {
     pub total_bad_fcs: u64,
     pub overall_mgmt_pct: f32,
     pub overall_retry_pct: f32,
+    pub filtered: bool,
     pub channels: Vec<ChannelNode>,
 }
 
@@ -604,6 +605,7 @@ impl NodeTree {
             total_bad_fcs: slice.totals.bad_fcs_count,
             overall_mgmt_pct,
             overall_retry_pct: slice.totals.retry_pct(),
+            filtered: !filter.is_empty(),
             channels,
         }
     }

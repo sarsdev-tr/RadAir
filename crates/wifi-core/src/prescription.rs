@@ -9,7 +9,7 @@ use crate::json_min::{escape_json_string, finite_f32};
 use crate::model::Band;
 use crate::provenance::{MacPseudonymizer, ProvenanceMetadata, format_mac_str_opt};
 use crate::quality::{ConfidenceLevel, confidence_for_channel, confidence_for_trace};
-use crate::what_if::{WhatIfConfig, bootstrap_what_if_interval, simulate_what_if};
+use crate::what_if::{WhatIfConfig, bootstrap_what_if_interval_for_tree, simulate_what_if};
 
 /// Single ranked, plain-English RF remediation recommendation backed by standalone simulation.
 #[derive(Debug, Clone)]
@@ -148,8 +148,13 @@ fn eval_candidate(
     if sim.overall_reduction_pct < 0.1 || sim.total_saved_us == 0 {
         return None;
     }
-    let (ci_low, ci_high) =
-        bootstrap_what_if_interval(buckets, &snap.quality, &cfg, sim.overall_reduction_pct);
+    let (ci_low, ci_high) = bootstrap_what_if_interval_for_tree(
+        buckets,
+        &snap.quality,
+        &cfg,
+        sim.overall_reduction_pct,
+        Some(&snap.tree),
+    );
     let top_ch = sim.channels.first().filter(|c| c.saved_airtime_us > 0);
     let (target_band, target_channel, ch_saving_pp) = top_ch.map_or((None, None, 0.0), |c| {
         (Some(c.band), Some(c.channel), c.saved_util_pct)

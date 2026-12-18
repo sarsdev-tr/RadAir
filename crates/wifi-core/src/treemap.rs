@@ -86,14 +86,13 @@ pub fn layout_squarified<T: Clone>(
         i += 1;
 
         while i < scaled.len() {
-            let mut candidate = row.clone();
-            candidate.push(scaled[i]);
-            let cand_worst = worst_aspect_ratio(&candidate, short_side);
+            row.push(scaled[i]);
+            let cand_worst = worst_aspect_ratio(&row, short_side);
             if cand_worst <= best_worst {
-                row = candidate;
                 best_worst = cand_worst;
                 i += 1;
             } else {
+                row.pop();
                 break;
             }
         }

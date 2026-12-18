@@ -181,8 +181,14 @@ impl RadAirState {
         self.last_file_metadata = None;
         self.status_notice = None;
         self.dropped_raw_packets = 0;
-        if let Some(mut w) = self.ring_writer.take() {
-            let _ = w.flush();
+        if let Some(mut w) = self.ring_writer.take()
+            && let Err(err) = w.flush()
+        {
+            self.ring_record_failed = true;
+            self.status_notice = Some(format!(
+                "Ring recorder final flush failed: {}",
+                err.what_happened
+            ));
         }
         self.ring_recorded_packets = 0;
         self.ring_record_failed = false;
@@ -227,8 +233,14 @@ impl RadAirState {
     }
 
     fn flush_capture_writers(&mut self) {
-        if let Some(ref mut w) = self.ring_writer {
-            let _ = w.flush();
+        if let Some(ref mut w) = self.ring_writer
+            && let Err(err) = w.flush()
+        {
+            self.ring_record_failed = true;
+            self.status_notice = Some(format!(
+                "Ring recorder final flush failed: {}",
+                err.what_happened
+            ));
         }
     }
 

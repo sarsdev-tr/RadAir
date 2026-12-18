@@ -197,11 +197,11 @@ fn parse_cli_args(args: &[String]) -> CliCommand {
             _ => {}
         }
     }
-    if let Some(pos) = args.iter().position(|a| a == "--capture-worker") {
-        let guid = args.get(pos + 1).cloned().unwrap_or_default();
-        let dev = args.get(pos + 2).cloned().unwrap_or_else(|| guid.clone());
+    if args.get(1).map(String::as_str) == Some("--capture-worker") {
+        let guid = args.get(2).cloned().unwrap_or_default();
+        let dev = args.get(3).cloned().unwrap_or_else(|| guid.clone());
         let plan_arg = args
-            .get(pos + 3)
+            .get(4)
             .cloned()
             .unwrap_or_else(|| String::from("hopper"));
         return CliCommand::CaptureWorker {
@@ -290,6 +290,8 @@ impl eframe::App for RadAirApp {
         if !self.theme_initialized {
             apply_industrial_theme(ctx);
             self.theme_initialized = true;
+            ctx.request_repaint();
+            return;
         }
 
         self.state.poll_worker(ctx);
@@ -312,62 +314,109 @@ impl eframe::App for RadAirApp {
             self.state.start_loading_file(path);
         }
 
-        // Zone 1: 40px Top Command Bar
-        egui::TopBottomPanel::top("top_command_bar")
+        // Zone 1: 40px Top Command Bar (tonal panel + single subtle bottom divider)
+        let top_resp = egui::TopBottomPanel::top("top_command_bar")
             .exact_height(40.0)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(ThemeTokens::BG_PANEL)
-                    .stroke(egui::Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE))
-                    .inner_margin(egui::Margin::symmetric(8, 4)),
+                    .stroke(egui::Stroke::NONE)
+                    .inner_margin(egui::Margin::symmetric(10, 4)),
             )
             .show(ctx, |ui| {
                 ui::top_bar::show(ui, &mut self.state);
             });
+        ctx.layer_painter(top_resp.response.layer_id).line_segment(
+            [
+                egui::pos2(
+                    top_resp.response.rect.left(),
+                    top_resp.response.rect.bottom(),
+                ),
+                egui::pos2(
+                    top_resp.response.rect.right(),
+                    top_resp.response.rect.bottom(),
+                ),
+            ],
+            egui::Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE),
+        );
 
-        // Zone 4: 26px Status Footer
-        egui::TopBottomPanel::bottom("status_footer")
+        // Zone 4: 26px Status Footer (tonal panel + single subtle top divider)
+        let bot_resp = egui::TopBottomPanel::bottom("status_footer")
             .exact_height(26.0)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(ThemeTokens::BG_PANEL)
-                    .stroke(egui::Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE))
-                    .inner_margin(egui::Margin::symmetric(8, 3)),
+                    .stroke(egui::Stroke::NONE)
+                    .inner_margin(egui::Margin::symmetric(10, 3)),
             )
             .show(ctx, |ui| {
                 ui::status_footer::show(ui, &mut self.state);
             });
+        ctx.layer_painter(bot_resp.response.layer_id).line_segment(
+            [
+                egui::pos2(bot_resp.response.rect.left(), bot_resp.response.rect.top()),
+                egui::pos2(bot_resp.response.rect.right(), bot_resp.response.rect.top()),
+            ],
+            egui::Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE),
+        );
 
-        // Zone 2: 60px Time-Bucket Scrubber (visible when data is loaded)
+        // Zone 2: 66px Time-Bucket Scrubber (visible when data is loaded)
         if self.state.analyzer.store.bucket_count() > 0 {
-            egui::TopBottomPanel::top("timeline_scrubber")
-                .exact_height(60.0)
+            let tl_resp = egui::TopBottomPanel::top("timeline_scrubber")
+                .exact_height(66.0)
+                .show_separator_line(false)
                 .frame(
                     egui::Frame::new()
-                        .fill(ThemeTokens::BG_PANEL)
-                        .stroke(egui::Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE))
-                        .inner_margin(egui::Margin::symmetric(8, 4)),
+                        .fill(ThemeTokens::BG_CANVAS)
+                        .stroke(egui::Stroke::NONE)
+                        .inner_margin(egui::Margin::symmetric(10, 4)),
                 )
                 .show(ctx, |ui| {
                     ui::timeline::show(ui, &mut self.state);
                 });
+            ctx.layer_painter(tl_resp.response.layer_id).line_segment(
+                [
+                    egui::pos2(tl_resp.response.rect.left(), tl_resp.response.rect.bottom()),
+                    egui::pos2(
+                        tl_resp.response.rect.right(),
+                        tl_resp.response.rect.bottom(),
+                    ),
+                ],
+                egui::Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE.gamma_multiply(0.75)),
+            );
         }
 
         // 360px right-hand context inspector drawer (hidden when nothing is selected)
         if self.state.selected != state::SelectedEntity::None {
-            egui::SidePanel::right("context_inspector")
+            let side_resp = egui::SidePanel::right("context_inspector")
                 .default_width(360.0)
                 .min_width(320.0)
                 .resizable(true)
+                .show_separator_line(false)
                 .frame(
                     egui::Frame::new()
                         .fill(ThemeTokens::BG_PANEL)
-                        .stroke(egui::Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE))
-                        .inner_margin(egui::Margin::same(10)),
+                        .stroke(egui::Stroke::NONE)
+                        .inner_margin(egui::Margin::same(12)),
                 )
                 .show(ctx, |ui| {
                     ui::inspector::show(ui, &mut self.state);
                 });
+            ctx.layer_painter(side_resp.response.layer_id).line_segment(
+                [
+                    egui::pos2(
+                        side_resp.response.rect.left(),
+                        side_resp.response.rect.top(),
+                    ),
+                    egui::pos2(
+                        side_resp.response.rect.left(),
+                        side_resp.response.rect.bottom(),
+                    ),
+                ],
+                egui::Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE),
+            );
         }
 
         // Zone 3: Center Workspace (shows only active ViewMode + inline Error Banner if present)
@@ -507,7 +556,19 @@ fn build_viewport_builder() -> egui::ViewportBuilder {
 }
 
 fn main() -> eframe::Result<()> {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = match std::env::args_os()
+        .map(|os| os.into_string())
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(v) => v,
+        Err(bad) => {
+            eprintln!(
+                "radair error: non-UTF-8 command-line argument '{}'",
+                bad.to_string_lossy()
+            );
+            std::process::exit(2);
+        }
+    };
     let parsed_cmd = parse_cli_args(&args);
     #[cfg(windows)]
     if !matches!(parsed_cmd, CliCommand::Gui(_)) {
@@ -645,7 +706,12 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "RadAir",
         native_options,
-        Box::new(move |_cc| Ok(Box::new(RadAirApp::new(config)))),
+        Box::new(move |cc| {
+            apply_industrial_theme(&cc.egui_ctx);
+            let mut app = RadAirApp::new(config);
+            app.theme_initialized = true;
+            Ok(Box::new(app))
+        }),
     )
 }
 
@@ -928,5 +994,14 @@ mod tests {
         let viewport = build_viewport_builder();
         assert_eq!(viewport.app_id.as_deref(), Some("radair"));
         assert!(viewport.icon.is_some());
+    }
+
+    #[test]
+    fn double_dash_capture_worker_stays_positional_file_not_worker_mode() {
+        let CliCommand::Gui(cfg) = parse_cli_args(&args(&["radair", "--", "--capture-worker"]))
+        else {
+            panic!("expected Gui launch config after --");
+        };
+        assert!(cfg.startup_error.is_some());
     }
 }

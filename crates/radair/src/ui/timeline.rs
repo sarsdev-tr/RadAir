@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! 60px Time-Bucket Scrubber displaying stacked Data / Mgmt / Ctrl / Retry airtime buckets.
 
-use egui::{Button, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui};
+use std::collections::BTreeMap;
+
+use egui::{Align2, Button, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui};
 use wifi_core::ObservationSeverity;
 
 use crate::state::RadAirState;
 use crate::theme::ThemeTokens;
-use crate::ui::widgets::status_dot_label;
+use crate::ui::widgets::{show_delayed_pointer_tooltip, status_dot_label};
 
 pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     let bucket_count = state.analyzer.store.bucket_count();
@@ -17,8 +19,8 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.set_width(188.0);
-            ui.spacing_mut().item_spacing.y = 4.0;
-            ui.spacing_mut().interact_size.y = 18.0;
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.spacing_mut().interact_size.y = 16.0;
             let has_range =
                 state.time_range_start_us.is_some() && state.time_range_end_us.is_some();
             ui.horizontal(|ui| {
@@ -48,22 +50,23 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                 }
             });
             ui.horizontal(|ui| {
-                let range_text =
-                    if let (Some(s), Some(e)) = (state.time_range_start_us, state.time_range_end_us) {
-                        RichText::new(format!(
-                            "{:.1}s - {:.1}s",
-                            s as f64 / 1e6,
-                            (e + 1) as f64 / 1e6
-                        ))
+                let range_text = if let (Some(s), Some(e)) =
+                    (state.time_range_start_us, state.time_range_end_us)
+                {
+                    RichText::new(format!(
+                        "{:.1}s - {:.1}s",
+                        s as f64 / 1e6,
+                        (e + 1) as f64 / 1e6
+                    ))
+                    .monospace()
+                    .size(11.0)
+                    .color(ThemeTokens::ACCENT_PRIMARY)
+                } else {
+                    RichText::new(format!("Full ({bucket_count}s)"))
                         .monospace()
                         .size(11.0)
-                        .color(ThemeTokens::ACCENT_PRIMARY)
-                    } else {
-                        RichText::new(format!("Full ({bucket_count}s)"))
-                            .monospace()
-                            .size(11.0)
-                            .color(ThemeTokens::TEXT_SECONDARY)
-                    };
+                        .color(ThemeTokens::TEXT_SECONDARY)
+                };
                 ui.add(egui::Label::new(range_text).truncate());
                 let alert_buckets = state.cached_alert_buckets();
                 if !alert_buckets.is_empty() {
@@ -86,21 +89,32 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                     );
                 }
             });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (lbl, col) in [
+                    ("Data", ThemeTokens::TREEMAP_DATA),
+                    ("Mgmt", ThemeTokens::TREEMAP_MGMT),
+                    ("Retry", ThemeTokens::TREEMAP_RETRY),
+                ] {
+                    ui.label(RichText::new(format!("■ {lbl}")).size(9.5).color(col));
+                }
+            });
         });
 
         let avail = ui.available_rect_before_wrap();
-        let bar_rect = Rect::from_min_size(avail.min, egui::vec2(avail.width().max(60.0), 48.0));
+        let bar_rect = Rect::from_min_size(avail.min, egui::vec2(avail.width().max(60.0), 54.0));
         let response = ui.allocate_rect(bar_rect, Sense::click_and_drag());
 
         let painter = ui.painter_at(bar_rect);
         painter.rect_filled(bar_rect, CornerRadius::ZERO, ThemeTokens::BG_INPUT);
-        painter.rect_stroke(
-            bar_rect,
-            CornerRadius::ZERO,
+        let axis_y = bar_rect.max.y - 13.0;
+        painter.hline(
+            bar_rect.x_range(),
+            axis_y,
             Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE),
-            StrokeKind::Inside,
         );
 
+        let _ = state.cached_alert_buckets();
         let buckets = state.analyzer.store.buckets();
         let max_airtime = buckets
             .values()
@@ -108,6 +122,14 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             .max()
             .unwrap_or(1)
             .max(1) as f32;
+        let scale_max = max_airtime.max(wifi_core::BUCKET_DURATION_US as f32);
+
+        let mid_y = bar_rect.min.y + 4.0 + (axis_y - bar_rect.min.y - 4.0) * 0.5;
+        painter.hline(
+            bar_rect.x_range(),
+            mid_y,
+            Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE.gamma_multiply(0.5)),
+        );
 
         let min_idx = buckets.first_key_value().map(|(i, _)| *i).unwrap_or(0);
         let max_idx = buckets.last_key_value().map(|(i, _)| *i).unwrap_or(0);
@@ -121,7 +143,11 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         };
         let slot_w = (bar_rect.width() - 4.0) / span as f32;
 
-        let alerts = &state.cached_alert_buckets.as_ref().unwrap().buckets;
+        static EMPTY_ALERTS: BTreeMap<u64, ObservationSeverity> = BTreeMap::new();
+        let alerts = state
+            .cached_alert_buckets
+            .as_ref()
+            .map_or(&EMPTY_ALERTS, |c| &c.buckets);
         let mut iter = buckets.iter().enumerate().peekable();
         while let Some((slot_pos, (&idx, mut b))) = iter.next() {
             let rel = if use_compressed {
@@ -133,18 +159,35 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             let mut severity = alerts.get(&idx).copied();
             let mut end_idx = idx;
             while let Some(&(pos, (&next_idx, next))) = iter.peek() {
-                let next_rel = if use_compressed { pos } else { (next_idx - min_idx) as usize };
-                if (next_rel as f32 * slot_w).floor() != pixel { break; }
-                if next.totals.total_airtime_us > b.totals.total_airtime_us { b = next; }
-                severity = severity.into_iter().chain(alerts.get(&next_idx).copied()).min();
+                let next_rel = if use_compressed {
+                    pos
+                } else {
+                    (next_idx - min_idx) as usize
+                };
+                if (next_rel as f32 * slot_w).floor() != pixel {
+                    break;
+                }
+                if next.totals.total_airtime_us > b.totals.total_airtime_us {
+                    b = next;
+                }
+                severity = severity
+                    .into_iter()
+                    .chain(alerts.get(&next_idx).copied())
+                    .min();
                 end_idx = next_idx;
                 iter.next();
             }
             let x0 = bar_rect.min.x + 2.0 + pixel;
-            let bar_w = (slot_w - 1.5).max(1.0);
-            let h_avail = bar_rect.height() - 6.0;
+            let gap = if slot_w >= 16.0 { 4.0 } else { 1.5 };
+            let bar_w = (slot_w - gap).max(1.5);
+            let h_avail = (axis_y - bar_rect.min.y - 4.0).max(8.0);
 
-            let total_h = (b.totals.total_airtime_us as f32 / max_airtime) * h_avail;
+            let raw_h = (b.totals.total_airtime_us as f32 / scale_max) * h_avail;
+            let total_h = if b.totals.total_airtime_us > 0 {
+                raw_h.max(2.0).min(h_avail)
+            } else {
+                0.0
+            };
             let data_frac =
                 b.totals.data_airtime_us as f32 / b.totals.total_airtime_us.max(1) as f32;
             let mgmt_frac =
@@ -157,7 +200,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             let ctrl_h = (total_h - data_h - mgmt_h).max(0.0);
             let retry_h = (total_h * retry_frac).min(total_h);
 
-            let bottom = bar_rect.max.y - 2.0;
+            let bottom = axis_y;
             if data_h > 0.5 {
                 painter.rect_filled(
                     Rect::from_min_max(
@@ -165,7 +208,12 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                         Pos2::new(x0 + bar_w, bottom),
                     ),
                     CornerRadius::ZERO,
-                    ThemeTokens::TREEMAP_DATA.gamma_multiply(0.82),
+                    ThemeTokens::TREEMAP_DATA.gamma_multiply(0.45),
+                );
+                painter.hline(
+                    x0..=(x0 + bar_w),
+                    bottom - data_h,
+                    Stroke::new(1.5_f32, ThemeTokens::TREEMAP_DATA),
                 );
             }
             if mgmt_h > 0.5 {
@@ -229,7 +277,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                     painter.rect_filled(
                         Rect::from_min_max(
                             Pos2::new(x0, bar_rect.min.y + 1.0),
-                            Pos2::new(x0 + bar_w, bar_rect.max.y - 1.0),
+                            Pos2::new(x0 + bar_w, axis_y),
                         ),
                         CornerRadius::ZERO,
                         ThemeTokens::ACCENT_PRIMARY.gamma_multiply(0.18),
@@ -238,6 +286,34 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             }
         }
 
+        // Subtle time axis labels (start / mid / end)
+        let total_s = max_idx.saturating_sub(min_idx).saturating_add(1);
+        let axis_label_y = bar_rect.max.y - 1.0;
+        let axis_font = FontId::monospace(9.5);
+        painter.text(
+            Pos2::new(bar_rect.min.x + 3.0, axis_label_y),
+            Align2::LEFT_BOTTOM,
+            "0s",
+            axis_font.clone(),
+            ThemeTokens::TEXT_MUTED,
+        );
+        if total_s >= 4 {
+            painter.text(
+                Pos2::new(bar_rect.center().x, axis_label_y),
+                Align2::CENTER_BOTTOM,
+                format!("+{}s", total_s / 2),
+                axis_font.clone(),
+                ThemeTokens::TEXT_MUTED,
+            );
+        }
+        painter.text(
+            Pos2::new(bar_rect.max.x - 3.0, axis_label_y),
+            Align2::RIGHT_BOTTOM,
+            format!("+{total_s}s"),
+            axis_font,
+            ThemeTokens::TEXT_MUTED,
+        );
+
         let pos_to_slot = |x: f32| -> usize {
             let inner_w = (bar_rect.width() - 4.0).max(1.0);
             let norm = ((x - (bar_rect.min.x + 2.0)) / inner_w).clamp(0.0, 1.0 - f32::EPSILON);
@@ -245,47 +321,84 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         };
         let slot_to_bucket = |slot_idx: usize| -> u64 {
             if use_compressed {
-                buckets
-                    .keys()
-                    .nth(slot_idx)
-                    .copied()
-                    .unwrap_or(min_idx)
+                buckets.keys().nth(slot_idx).copied().unwrap_or(min_idx)
             } else {
                 min_idx + slot_idx as u64
             }
         };
 
-        // Hover tooltip on timeline bucket slot
+        // Hover tooltip on timeline bucket slot (delayed & anchored at cursor tip)
         let pointer_pos = ui.input(|i| i.pointer.hover_pos());
-        let hover_tip = pointer_pos.filter(|p| bar_rect.contains(*p)).and_then(|pos| {
-            let slot_idx = pos_to_slot(pos.x);
-            let b_opt = if use_compressed {
-                buckets.iter().nth(slot_idx).map(|(i, b)| (*i, b))
-            } else {
-                let idx = min_idx + slot_idx as u64;
-                buckets.get(&idx).map(|b| (idx, b))
-            };
-            b_opt.map(|(idx, b)| {
-                let alert_line = match alerts.get(&idx) {
-                    Some(sev) => format!("\nALERT [{}]: Inspect this second!", sev.label()),
-                    None => String::new(),
+        let hover_data = pointer_pos
+            .filter(|p| bar_rect.contains(*p))
+            .and_then(|pos| {
+                let slot_idx = pos_to_slot(pos.x);
+                let b_opt = if use_compressed {
+                    buckets.iter().nth(slot_idx).map(|(i, b)| (*i, b))
+                } else {
+                    let idx = min_idx + slot_idx as u64;
+                    buckets.get(&idx).map(|b| (idx, b))
                 };
-                format!(
-                    "Bucket {idx}s\nAirtime: {:.2} ms · {} pkt (Retry {:.1}%)\nDeauth: {} · Auth: {} · ProbeReq: {}{alert_line}\n(Click or drag to isolate)",
-                    b.totals.total_airtime_us as f64 / 1000.0,
-                    b.totals.packet_count,
-                    b.totals.retry_pct(),
-                    b.deauth_disassoc_count,
-                    b.auth_frame_count,
-                    b.probe_req_count,
-                )
-            })
-        });
-        let response = if let Some(tip) = hover_tip {
-            response.on_hover_text(tip)
-        } else {
-            response
-        };
+                b_opt.map(|(idx, b)| {
+                    (
+                        idx,
+                        b.totals.total_airtime_us as f64 / 1000.0,
+                        b.totals.packet_count,
+                        b.totals.retry_pct(),
+                        b.deauth_disassoc_count,
+                        b.auth_frame_count,
+                        b.probe_req_count,
+                        alerts.get(&idx).copied(),
+                    )
+                })
+            });
+        show_delayed_pointer_tooltip(
+            ui.ctx(),
+            ui.make_persistent_id("timeline_bucket_tip"),
+            hover_data.as_ref().map(|d| d.0),
+            0.38,
+            |ui| {
+                if let Some((idx, ms, pkts, retry, deauth, auth, probes, sev_opt)) = hover_data {
+                    ui.label(
+                        RichText::new(format!("Bucket {idx}s"))
+                            .monospace()
+                            .strong()
+                            .size(12.0)
+                            .color(ThemeTokens::TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Airtime: {ms:.2} ms · {pkts} pkt (Retry {retry:.1}%)"
+                        ))
+                        .monospace()
+                        .size(11.0)
+                        .color(ThemeTokens::TEXT_SECONDARY),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Deauth: {deauth} · Auth: {auth} · ProbeReq: {probes}"
+                        ))
+                        .monospace()
+                        .size(11.0)
+                        .color(ThemeTokens::TEXT_SECONDARY),
+                    );
+                    if let Some(sev) = sev_opt {
+                        ui.label(
+                            RichText::new(format!("ALERT [{}]: Inspect this second", sev.label()))
+                                .monospace()
+                                .size(11.0)
+                                .color(ThemeTokens::severity_color(sev)),
+                        );
+                    }
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("Click or drag to isolate")
+                            .size(10.5)
+                            .color(ThemeTokens::TEXT_MUTED),
+                    );
+                }
+            },
+        );
 
         let drag_origin_key = egui::Id::new("timeline_drag_origin");
         if response.drag_started()
@@ -320,9 +433,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                         false
                     }
                 });
-            if drag_tick
-                && let Some(cur) = cur_pos
-            {
+            if drag_tick && let Some(cur) = cur_pos {
                 let b_b = slot_to_bucket(pos_to_slot(cur.x));
                 let b_a = ui
                     .ctx()

@@ -29,7 +29,7 @@ pub struct ReportExportOptions {
 fn build_pseudonymizer(opts: &ReportExportOptions) -> Option<MacPseudonymizer> {
     opts.anonymize_key
         .as_deref()
-        .map(|k| MacPseudonymizer::new(k, opts.keep_oui))
+        .and_then(|k| MacPseudonymizer::try_new(k, opts.keep_oui).ok())
 }
 
 struct AuditReportData<'a> {
@@ -64,7 +64,10 @@ impl RadAirState {
             let pseudo = build_pseudonymizer(opts);
             prov.filter_dsl = Some(anonymize_macs_in_text(&self.filter_text, pseudo.as_ref()));
         }
-        prov.anonymized_macs = opts.anonymize_key.is_some();
+        prov.anonymized_macs = opts
+            .anonymize_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty());
         prov.keep_oui = opts.keep_oui;
         if let Some(ref meta) = self.last_file_metadata {
             prov.input_bytes = Some(meta.file_bytes);
@@ -140,6 +143,9 @@ impl RadAirState {
     }
 
     pub fn export_filtered_pcapng(&mut self) {
+        if self.filter_dirty {
+            self.rebuild_snapshot();
+        }
         if self.raw_packets.is_empty() {
             self.status_notice = Some("No captured frames to export.".into());
             return;
@@ -187,6 +193,9 @@ impl RadAirState {
 
     /// Opens a file dialog to save the active What-If scenario JSON.
     pub fn export_what_if_scenario(&mut self) {
+        if self.filter_dirty {
+            self.rebuild_snapshot();
+        }
         if self.snapshot.tree.total_packets == 0 {
             self.status_notice =
                 Some("Load or capture a trace before exporting a What-If scenario.".into());
@@ -310,6 +319,9 @@ impl RadAirState {
 
     /// Opens a file dialog to save the Vendor-IE (`0xDD`) matrix as CSV or JSONL.
     pub fn export_vendor_ie_dialog(&mut self, jsonl: bool) {
+        if self.filter_dirty {
+            self.rebuild_snapshot();
+        }
         if self.matching_vendor_ie_records().is_empty() {
             self.status_notice = Some("No Vendor IE (0xDD) records to export.".into());
             return;
@@ -856,7 +868,7 @@ impl RadAirState {
             escape_json_string(&self.source_label),
             tree.total_packets,
             escape_json_string(&data.filter_label),
-            0u64,
+            self.dropped_raw_packets,
             self.analyzer.wpa_decryptor.handshakes_captured,
             escape_json_string(trace_conf.label),
             self.snapshot.quality.to_json_object(pseudo.as_ref()),
@@ -1086,6 +1098,9 @@ impl RadAirState {
     }
 
     pub fn export_audit_report(&mut self) {
+        if self.filter_dirty {
+            self.rebuild_snapshot();
+        }
         if self.snapshot.tree.total_packets == 0 {
             self.status_notice =
                 Some("Load or capture a trace before exporting an audit report.".into());

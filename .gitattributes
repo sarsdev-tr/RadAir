@@ -5,3 +5,4 @@
 *.ico binary
 *.bin binary
 *.pcapng binary
+*.ttf binary

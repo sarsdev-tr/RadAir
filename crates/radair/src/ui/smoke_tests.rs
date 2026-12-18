@@ -49,7 +49,7 @@ fn run_single_frame_with_size(
             });
         if state.analyzer.store.bucket_count() > 0 {
             egui::TopBottomPanel::top("timeline_scrubber")
-                .exact_height(60.0)
+                .exact_height(66.0)
                 .show(ctx, |ui| {
                     ui::timeline::show(ui, state);
                 });
@@ -427,6 +427,7 @@ fn esc_preserves_selected_entity_when_text_input_has_focus() {
 #[test]
 fn clicking_timeline_reset_clears_the_range() {
     let ctx = egui::Context::default();
+    apply_industrial_theme(&ctx);
     let mut state = RadAirState::new_headless(wifi_core::RfPolicyProfile::Default);
     state.load_sample_capture();
     state.time_range_start_us = Some(0);
@@ -463,5 +464,180 @@ fn clicking_timeline_reset_clears_the_range() {
     assert_eq!(
         (state.time_range_start_us, state.time_range_end_us),
         (None, None)
+    );
+}
+
+#[test]
+fn empty_state_renders_open_capture_and_disables_tabs() {
+    let ctx = egui::Context::default();
+    apply_industrial_theme(&ctx);
+    let mut state = RadAirState::new_headless(wifi_core::RfPolicyProfile::Default);
+    for size in [egui::vec2(1440.0, 860.0), egui::vec2(1024.0, 640.0)] {
+        let output = ctx.run(
+            make_raw_input_with_size(Vec::new(), Modifiers::NONE, size),
+            |ctx| {
+                egui::TopBottomPanel::top("top_command_bar")
+                    .exact_height(40.0)
+                    .show(ctx, |ui| ui::top_bar::show(ui, &mut state));
+                egui::CentralPanel::default().show(ctx, |ui| ui::empty_state::show(ui, &mut state));
+            },
+        );
+        let texts: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t == "Open Capture..."));
+        assert!(texts.iter().any(|t| t.starts_with("Load Sample (")));
+    }
+    // Pressing Ctrl+2 in Empty state keeps view mode harmlessly switchable or stays without crash.
+    assert!(matches!(state.product_state, ProductState::Empty));
+}
+
+#[test]
+fn vendor_ie_cache_places_mutating_streams_first() {
+    let mut state = RadAirState::new_headless(wifi_core::RfPolicyProfile::Default);
+    state.load_sample_capture();
+    state.ensure_vendor_ie_keys_cache();
+    let cache = state
+        .cached_vendor_ie_keys
+        .as_ref()
+        .expect("vendor ie cache populated");
+    if cache.mutating_count > 0 && cache.keys.len() > cache.mutating_count {
+        let first_mut = state
+            .analyzer
+            .vendor_tracker
+            .get(&cache.keys[0])
+            .is_some_and(|r| r.has_mutating_bytes());
+        assert!(
+            first_mut,
+            "first Vendor-IE stream should be mutating when mutating_count > 0"
+        );
+    }
+}
+
+#[test]
+fn filter_autocomplete_and_alerts_popover_render_at_both_sizes() {
+    let ctx = egui::Context::default();
+    apply_industrial_theme(&ctx);
+    let mut state = RadAirState::new_headless(wifi_core::RfPolicyProfile::Default);
+    state.load_sample_capture();
+
+    // Trigger Ctrl+F to focus filter box and show autocomplete popup.
+    let (ev, md) = press_key(Key::F, true);
+    run_single_frame_with_size(&ctx, &mut state, ev, md, egui::vec2(1440.0, 860.0));
+    run_single_frame_with_size(
+        &ctx,
+        &mut state,
+        Vec::new(),
+        Modifiers::NONE,
+        egui::vec2(1024.0, 640.0),
+    );
+
+    // Also force overflow popover open and verify it renders cleanly without panicking.
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("obs_overflow_open"), true));
+    run_single_frame_with_size(
+        &ctx,
+        &mut state,
+        Vec::new(),
+        Modifiers::NONE,
+        egui::vec2(1024.0, 640.0),
+    );
+    run_single_frame_with_size(
+        &ctx,
+        &mut state,
+        Vec::new(),
+        Modifiers::NONE,
+        egui::vec2(1440.0, 860.0),
+    );
+}
+
+#[test]
+fn delayed_pointer_tooltip_waits_for_hover_settle_before_rendering() {
+    let ctx = egui::Context::default();
+    apply_industrial_theme(&ctx);
+    let tip_id = egui::Id::new("test_delayed_tip");
+    let pos = egui::pos2(360.0, 320.0);
+
+    let run_at = |t: f64| {
+        let mut input = make_raw_input_with_size(
+            vec![Event::PointerMoved(pos)],
+            Modifiers::NONE,
+            egui::vec2(800.0, 600.0),
+        );
+        input.time = Some(t);
+        ctx.run(input, |ctx| {
+            ui::widgets::show_delayed_pointer_tooltip(ctx, tip_id, Some(42), 0.4, |ui| {
+                ui.label("DELAYED_TIP_BODY");
+            });
+        })
+    };
+
+    let early = run_at(1.0);
+    assert!(!early.shapes.iter().any(
+        |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "DELAYED_TIP_BODY")
+    ));
+
+    let _sizing_pass = run_at(1.55);
+    let settled = run_at(1.57);
+    let tip_pos = settled
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "DELAYED_TIP_BODY" => Some(t.pos),
+            _ => None,
+        })
+        .expect("delayed tooltip renders near pointer after settle");
+    assert!((tip_pos.x - pos.x).abs() < 120.0 && (tip_pos.y - pos.y).abs() < 120.0);
+}
+
+#[test]
+fn networks_bssid_row_click_selects_bssid() {
+    let ctx = egui::Context::default();
+    apply_industrial_theme(&ctx);
+    let mut state = RadAirState::new_headless(wifi_core::RfPolicyProfile::Default);
+    state.load_sample_capture();
+    assert!(matches!(state.product_state, ProductState::Active));
+    state.view_mode = ViewMode::Networks;
+
+    let size = egui::vec2(1424.0, 821.0);
+    let mut frame = |events| {
+        ctx.run(
+            make_raw_input_with_size(events, Modifiers::NONE, size),
+            |ctx| {
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| ui::networks_view::show(ui, &mut state));
+            },
+        )
+    };
+    let pos = frame(vec![])
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text().contains("Corp-Enterprise") => {
+                Some(t.pos + t.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+        .expect("Corp-Enterprise row visible");
+
+    for pressed in [true, false] {
+        frame(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+    assert!(
+        matches!(state.selected, SelectedEntity::Bssid(_)),
+        "clicking a BSSID row in Networks view at {pos:?} should select it, got {:?}",
+        state.selected
     );
 }

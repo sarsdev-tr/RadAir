@@ -236,21 +236,21 @@ impl RoamingTracker {
                         RoamMechanism::AssocFailed
                     } else if st.saw_ft_11r {
                         RoamMechanism::FastTransition11r
-                    } else if st
-                        .saw_btm_11v_ts_us
-                        .is_some_and(|t| frame.capture_ts_us.saturating_sub(t) <= 5_000_000)
-                    {
+                    } else if st.saw_btm_11v_ts_us.is_some_and(|t| {
+                        frame.capture_ts_us >= t && frame.capture_ts_us - t <= 5_000_000
+                    }) {
                         RoamMechanism::BtmAssisted11v
-                    } else if st
-                        .saw_rrm_11k_ts_us
-                        .is_some_and(|t| frame.capture_ts_us.saturating_sub(t) <= 5_000_000)
-                    {
+                    } else if st.saw_rrm_11k_ts_us.is_some_and(|t| {
+                        frame.capture_ts_us >= t && frame.capture_ts_us - t <= 5_000_000
+                    }) {
                         RoamMechanism::RrmAssisted11k
                     } else {
                         RoamMechanism::StandardAssoc
                     };
                     if status == 0 {
                         st.current_bssid = Some(to_bss);
+                        st.saw_btm_11v_ts_us = None;
+                        st.saw_rrm_11k_ts_us = None;
                     }
                     st.pending_target_bssid = None;
                     st.pending_start_ts_us = None;
@@ -342,5 +342,106 @@ impl RoamingTracker {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ParsedFrame;
+    use crate::airtime::AirtimeResult;
+    use crate::model::{Band, FrameKind, FrameSubtype, PhyMode};
+    use crate::radiotap_ext::RadiotapInfo;
+
+    fn roam_frame(ts_us: u64, subtype: FrameSubtype, bssid: MacAddr, sta: MacAddr) -> ParsedFrame {
+        ParsedFrame {
+            capture_ts_us: ts_us,
+            band: Band::Band5Ghz,
+            channel: 36,
+            rssi_dbm: Some(-55),
+            bad_fcs: false,
+            has_fcs_at_end: false,
+            ampdu_ref: None,
+            kind: FrameKind::Management,
+            subtype,
+            retry: false,
+            to_ds: false,
+            from_ds: false,
+            protected: false,
+            sequence_number: Some(1),
+            fragment_number: Some(0),
+            qos_tid: None,
+            receiver: Some(sta),
+            transmitter: Some(bssid),
+            bssid: Some(bssid),
+            station_mac: Some(sta),
+            beacon_tsf_us: None,
+            beacon_interval_tu: None,
+            reason_code: None,
+            status_code: Some(0),
+            auth_algorithm: None,
+            auth_seq: None,
+            assoc_id: None,
+            action_category: None,
+            action_code: None,
+            on_air_bytes: 128,
+            airtime: AirtimeResult {
+                total_us: 100,
+                preamble_us: 20,
+                payload_us: 80,
+                phy: PhyMode::Ofdm11a,
+                rate_kbps: 24_000,
+                bw_mhz: 20,
+                mcs_index: None,
+                nss: 1,
+                gi_ns: 800,
+                is_ampdu_subframe: false,
+                estimated: false,
+            },
+            ies: None,
+            radiotap: RadiotapInfo::default(),
+        }
+    }
+
+    #[test]
+    fn ignores_out_of_order_btm_and_clears_assisted_flags_after_roam() {
+        let mut tracker = RoamingTracker::default();
+        let ap1 = MacAddr([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        let ap2 = MacAddr([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+        let ap3 = MacAddr([0x02, 0x00, 0x00, 0x00, 0x00, 0x03]);
+        let sta = MacAddr([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+
+        // Seed initial association on ap1 before testing subsequent roam transitions.
+        tracker.observe_frame(
+            &roam_frame(1_000_000, FrameSubtype::AssocResponse, ap1, sta),
+            0,
+        );
+
+        // Future BTM frame observed out of order before an earlier association must not attribute 11v.
+        let mut btm_future = roam_frame(100_000_000, FrameSubtype::Action, ap1, sta);
+        btm_future.action_category = Some(10);
+        btm_future.action_code = Some(7);
+        tracker.observe_frame(&btm_future, 1);
+        tracker.observe_frame(
+            &roam_frame(10_000_000, FrameSubtype::AssocResponse, ap2, sta),
+            2,
+        );
+        assert_eq!(tracker.events[0].mechanism, RoamMechanism::StandardAssoc);
+
+        // BTM at 105s assists roam at 106s, then must be cleared before unassisted roam at 108s.
+        let mut btm = roam_frame(105_000_000, FrameSubtype::Action, ap2, sta);
+        btm.action_category = Some(10);
+        btm.action_code = Some(7);
+        tracker.observe_frame(&btm, 3);
+        tracker.observe_frame(
+            &roam_frame(106_000_000, FrameSubtype::AssocResponse, ap3, sta),
+            4,
+        );
+        tracker.observe_frame(
+            &roam_frame(108_000_000, FrameSubtype::AssocResponse, ap1, sta),
+            5,
+        );
+        assert_eq!(tracker.events[1].mechanism, RoamMechanism::BtmAssisted11v);
+        assert_eq!(tracker.events[2].mechanism, RoamMechanism::StandardAssoc);
     }
 }

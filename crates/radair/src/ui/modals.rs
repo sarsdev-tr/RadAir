@@ -1,20 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Modal dialogs triggered from the top bar (About, Filter Help, WPA Keyring, Remote Sensor, Diff).
 
-use egui::{Color32, RichText, TextEdit, Ui};
+use egui::{Color32, CornerRadius, FontId, RichText, TextEdit, Ui};
 
 use crate::state::RadAirState;
-use crate::theme::ThemeTokens;
-use crate::ui::widgets::industrial_button;
-
-pub(crate) const FILTER_DSL_HELP: &str = "Boolean logic: () grouping · space / AND / && = AND · OR / || = OR · ! / - = NOT · quotes for spaces\n\
-Example: (band:5 OR band:6) !ssid:\"Guest WiFi\" rssi>=-70\n\
-• Free text (eduroam, Apple) - matches SSID, BSSID, or vendor\n\
-• ssid:\"name\" · bssid:<hex> · sta:<mac> · vendor:<name>\n\
-• ch:<num> · band:2.4|5|6 · bw:20|40|80|160|320 · phy:11b|n|ac|ax|be\n\
-• sec:open|wep|wpa2|wpa3|weak · rssi>-65 · rssi>=-70 · rssi<-80 · rssi<=-85\n\
-• retry>40 · airtime>10 · warn:any · wids:any\n\
-• ie:0xdd · oui:0050f2 · type:mgmt|data|ctrl · subtype:deauth · decrypted:true";
+use crate::theme::{ThemeTokens, semibold_family};
+use crate::ui::widgets::{compact_button, industrial_button, primary_button};
 
 pub fn show_all_modals(ctx: &egui::Context, state: &mut RadAirState) {
     let any_open = state.show_about_modal
@@ -24,15 +15,29 @@ pub fn show_all_modals(ctx: &egui::Context, state: &mut RadAirState) {
         || state.show_diff_modal;
     if any_open {
         let screen = ctx.screen_rect();
-        egui::Area::new(egui::Id::new("modal_backdrop_scrim"))
+        let scrim = egui::Area::new(egui::Id::new("modal_backdrop_scrim"))
             .order(egui::Order::Middle)
             .fixed_pos(screen.min)
-            .interactable(false)
+            .interactable(true)
             .show(ctx, |ui| {
-                ui.allocate_exact_size(screen.size(), egui::Sense::hover());
+                let r = ui
+                    .allocate_exact_size(screen.size(), egui::Sense::click())
+                    .1;
                 ui.painter()
                     .rect_filled(screen, 0.0, Color32::from_black_alpha(150));
-            });
+                r
+            })
+            .inner;
+        if scrim.clicked() {
+            state.show_about_modal = false;
+            state.show_filter_help = false;
+            state.show_wpa_modal = false;
+            state.show_remote_modal = false;
+            if state.show_diff_modal {
+                state.cancel_diff_worker();
+                state.show_diff_modal = false;
+            }
+        }
     }
     if state.show_about_modal {
         show_about_modal(ctx, state);
@@ -53,9 +58,10 @@ pub fn show_all_modals(ctx: &egui::Context, state: &mut RadAirState) {
 
 fn modal_frame(ctx: &egui::Context) -> egui::Frame {
     egui::Frame::window(&ctx.style())
-        .fill(ThemeTokens::BG_PANEL)
+        .fill(ThemeTokens::BG_ELEVATED)
         .stroke(egui::Stroke::new(1.0_f32, ThemeTokens::BORDER_STRONG))
-        .inner_margin(egui::Margin::same(14))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::same(16))
 }
 
 fn show_about_modal(ctx: &egui::Context, state: &mut RadAirState) {
@@ -101,29 +107,48 @@ fn show_about_modal(ctx: &egui::Context, state: &mut RadAirState) {
                 .size(11.5)
                 .color(ThemeTokens::TEXT_SECONDARY),
             );
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.label(
                 RichText::new("Keyboard Shortcuts")
-                    .size(11.0)
-                    .strong()
+                    .font(FontId::new(11.5, semibold_family()))
                     .color(ThemeTokens::TEXT_SECONDARY),
             );
-            ui.label(
-                RichText::new(
-                    "Ctrl+O: Open trace   ·   Ctrl+F: Focus filter   ·   1-5: Switch view\n\
-                     Space: Live capture start/stop   ·   Backspace: Treemap up   ·   Esc: Close drawer/dialog",
-                )
-                .monospace()
-                .size(11.0)
-                .color(ThemeTokens::TEXT_PRIMARY),
-            );
-            ui.add_space(8.0);
-            if industrial_button(ui, "Close", false)
-                .on_hover_text("Close dialog (Esc)")
-                .clicked()
-            {
-                close_clicked = true;
-            }
+            ui.add_space(4.0);
+            egui::Grid::new("about_shortcuts_grid")
+                .num_columns(2)
+                .spacing([18.0, 4.0])
+                .show(ui, |ui| {
+                    for (k, v) in [
+                        ("Ctrl+O", "Open trace file"),
+                        ("Ctrl+F", "Focus filter box"),
+                        ("1 - 5", "Switch primary view"),
+                        ("Space", "Start / stop live capture"),
+                        ("Backspace", "Step up treemap level"),
+                        ("Esc", "Close dialog or inspector"),
+                    ] {
+                        ui.label(
+                            RichText::new(k)
+                                .monospace()
+                                .size(11.5)
+                                .color(ThemeTokens::ACCENT_PRIMARY),
+                        );
+                        ui.label(
+                            RichText::new(v)
+                                .size(11.5)
+                                .color(ThemeTokens::TEXT_PRIMARY),
+                        );
+                        ui.end_row();
+                    }
+                });
+            ui.add_space(12.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if primary_button(ui, "Close", 26.0)
+                    .on_hover_text("Close dialog (Esc)")
+                    .clicked()
+                {
+                    close_clicked = true;
+                }
+            });
         });
     state.show_about_modal = open && !close_clicked;
 }
@@ -139,16 +164,72 @@ fn show_filter_help_modal(ctx: &egui::Context, state: &mut RadAirState) {
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .collapsible(false)
         .resizable(false)
-        .default_width(500.0)
+        .default_width(540.0)
         .show(ctx, |ui| {
-            ui.label(RichText::new(FILTER_DSL_HELP).monospace().size(11.5));
-            ui.add_space(6.0);
-            if industrial_button(ui, "Close", false)
-                .on_hover_text("Close dialog (Esc)")
-                .clicked()
-            {
-                close_clicked = true;
-            }
+            ui.label(
+                RichText::new("Boolean logic: () grouping · space / AND / && · OR / || · ! / - negation · quotes for spaces")
+                    .size(11.5)
+                    .color(ThemeTokens::TEXT_SECONDARY),
+            );
+            ui.add_space(8.0);
+            egui::Grid::new("filter_dsl_help_grid")
+                .num_columns(2)
+                .spacing([14.0, 5.0])
+                .show(ui, |ui| {
+                    for (syntax, meaning) in [
+                        ("Free text (Apple, eduroam)", "Matches SSID, BSSID, or vendor"),
+                        ("ssid:\"name\" · bssid:<hex> · sta:<mac>", "Target network or station MAC"),
+                        ("ch:<num> · band:2.4|5|6 · bw:20|40|80|160|320", "Radio channel, band, or width"),
+                        ("phy:11b|n|ac|ax|be · ie:0xdd · oui:<hex>", "PHY generation, Vendor IE, or OUI"),
+                        ("sec:open|wep|wpa2|wpa3|weak", "Security posture"),
+                        ("rssi>-65 · rssi>=-70 · retry>40 · airtime>10", "Signal, retry, and airtime thresholds"),
+                        ("warn:any · wids:any", "RF health or WIDS intrusion alerts"),
+                        ("type:mgmt|data|ctrl · subtype:deauth · decrypted:true", "Frame-level filters (Packets view)"),
+                    ] {
+                        ui.label(
+                            RichText::new(syntax)
+                                .monospace()
+                                .size(11.0)
+                                .color(ThemeTokens::ACCENT_PRIMARY),
+                        );
+                        ui.label(
+                            RichText::new(meaning)
+                                .size(11.5)
+                                .color(ThemeTokens::TEXT_PRIMARY),
+                        );
+                        ui.end_row();
+                    }
+                });
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("Click an example to apply:")
+                    .size(11.0)
+                    .color(ThemeTokens::TEXT_MUTED),
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for example in [
+                    "(band:5 OR band:6) !ssid:\"Guest WiFi\" rssi>=-70",
+                    "sec:weak",
+                    "retry>40 warn:any",
+                    "type:mgmt subtype:deauth",
+                ] {
+                    if compact_button(ui, example, state.filter_text == example).clicked() {
+                        state.filter_text = example.to_owned();
+                        state.rebuild_snapshot();
+                        close_clicked = true;
+                    }
+                }
+            });
+            ui.add_space(10.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if primary_button(ui, "Close", 26.0)
+                    .on_hover_text("Close dialog (Esc)")
+                    .clicked()
+                {
+                    close_clicked = true;
+                }
+            });
         });
     state.show_filter_help = open && !close_clicked;
 }
@@ -182,12 +263,14 @@ fn show_wpa_modal(ctx: &egui::Context, state: &mut RadAirState) {
             );
             let wpa_edit = ui.add(
                 TextEdit::singleline(&mut state.wpa_psk_input)
+                    .password(true)
                     .desired_width(420.0)
                     .hint_text("Corp-WiFi:secretpass123")
                     .font(egui::TextStyle::Monospace),
             );
             if wpa_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 state.apply_wpa_psk();
+                wifi_core::crypto_wpa::zeroize_string(&mut state.wpa_psk_input);
             }
             if let Some(ref err) = state.wpa_modal_error {
                 ui.label(
@@ -204,19 +287,20 @@ fn show_wpa_modal(ctx: &egui::Context, state: &mut RadAirState) {
                         .color(ThemeTokens::STATUS_HEALTHY),
                 );
             }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if industrial_button(ui, "Apply Key", true)
+            ui.add_space(10.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if primary_button(ui, "Apply Key", 26.0)
                     .on_hover_text("Apply passphrase or key entries (Enter)")
                     .clicked()
                 {
                     state.apply_wpa_psk();
+                    wifi_core::crypto_wpa::zeroize_string(&mut state.wpa_psk_input);
                 }
                 if industrial_button(ui, "Clear Keys", false)
                     .on_hover_text("Remove all configured decryption keys")
                     .clicked()
                 {
-                    state.wpa_psk_input.clear();
+                    wifi_core::crypto_wpa::zeroize_string(&mut state.wpa_psk_input);
                     state.apply_wpa_psk();
                 }
                 if industrial_button(ui, "Close", false)
@@ -285,9 +369,9 @@ fn show_remote_modal(ctx: &egui::Context, state: &mut RadAirState) {
                     }
                 });
             }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if industrial_button(ui, "Connect & Stream", true)
+            ui.add_space(10.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if primary_button(ui, "Connect & Stream", 26.0)
                     .on_hover_text("Connect and begin streaming remote Radiotap frames (Enter)")
                     .clicked()
                 {
@@ -340,9 +424,9 @@ fn show_diff_modal(ctx: &egui::Context, state: &mut RadAirState) {
                     .color(ThemeTokens::STATUS_WARNING),
                 );
             }
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                if industrial_button(ui, "Compare File…", true)
+                if primary_button(ui, "Compare File...", 26.0)
                     .on_hover_text("Select an After .pcap/.pcapng trace to compare against baseline")
                     .clicked()
                     && let Some(path) = rfd::FileDialog::new()
@@ -367,12 +451,14 @@ fn show_diff_modal(ctx: &egui::Context, state: &mut RadAirState) {
                 if export_clicked {
                     state.export_diff_markdown();
                 }
-                if industrial_button(ui, "Close", false)
-                    .on_hover_text("Close dialog (Esc)")
-                    .clicked()
-                {
-                    close_clicked = true;
-                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if industrial_button(ui, "Close", false)
+                        .on_hover_text("Close dialog (Esc)")
+                        .clicked()
+                    {
+                        close_clicked = true;
+                    }
+                });
             });
 
             if state.diff_in_progress {

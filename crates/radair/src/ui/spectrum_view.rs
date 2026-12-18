@@ -3,17 +3,15 @@
 
 use std::collections::BTreeMap;
 
-use egui::{
-    Align2, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind,
-    Ui,
-};
+use egui::{Align2, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui};
 use wifi_core::{Band, BssidNode, MacAddr, confidence_for_channel};
 
 use crate::state::{RadAirState, SelectedEntity};
 use crate::theme::ThemeTokens;
 use crate::ui::help_text::{MetricHelpKey, help_text};
 use crate::ui::widgets::{
-    confidence_badge, explain_banner, industrial_button, status_dot_label, truncate_label,
+    confidence_badge, explain_banner, segmented_control, show_delayed_pointer_tooltip,
+    status_dot_label, truncate_label,
 };
 
 /// Computes the IEEE 802.11 center frequency in MHz for `(band, channel)`.
@@ -193,38 +191,43 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
 
     // 1. Band Selector & Summary Bar
     ui.horizontal_wrapped(|ui| {
-        if industrial_button(
+        let lbl_24 = format!("2.4 GHz ({count_24})");
+        let lbl_5 = format!("5 GHz ({count_5})");
+        let lbl_6 = format!("6 GHz ({count_6})");
+        let _ = segmented_control(
             ui,
-            &format!("2.4 GHz ({count_24})"),
-            band == Band::Band24Ghz,
-        )
-        .on_hover_text("Inspect 2.4 GHz channel overlap and RSSI spectral envelope")
-        .clicked()
-        {
-            state.spectrum_band = Band::Band24Ghz;
-        }
-        if industrial_button(ui, &format!("5 GHz ({count_5})"), band == Band::Band5Ghz)
-            .on_hover_text("Inspect 5 GHz UNII channel overlap and RSSI spectral envelope")
-            .clicked()
-        {
-            state.spectrum_band = Band::Band5Ghz;
-        }
-        if industrial_button(ui, &format!("6 GHz ({count_6})"), band == Band::Band6Ghz)
-            .on_hover_text("Inspect 6 GHz channel overlap and RSSI spectral envelope")
-            .clicked()
-        {
-            state.spectrum_band = Band::Band6Ghz;
-        }
-        ui.separator();
+            &[
+                (
+                    Band::Band24Ghz,
+                    lbl_24.as_str(),
+                    "Inspect 2.4 GHz channel overlap and RSSI spectral envelope",
+                ),
+                (
+                    Band::Band5Ghz,
+                    lbl_5.as_str(),
+                    "Inspect 5 GHz UNII channel overlap and RSSI spectral envelope",
+                ),
+                (
+                    Band::Band6Ghz,
+                    lbl_6.as_str(),
+                    "Inspect 6 GHz channel overlap and RSSI spectral envelope",
+                ),
+            ],
+            &mut state.spectrum_band,
+        );
         ui.label(
             RichText::new("Channel BW: 20-320 MHz · Click curve to inspect")
                 .size(11.5)
                 .color(ThemeTokens::TEXT_SECONDARY),
         );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            status_dot_label(ui, "Alert", ThemeTokens::STATUS_CRITICAL);
+            status_dot_label(ui, "Selected", ThemeTokens::BORDER_FOCUS);
+        });
     });
     ui.add_space(6.0);
 
-    // 2. Spectral Envelope Canvas
+    // 2. Spectral Envelope Canvas (borderless tonal plot with axis hairlines)
     let avail = ui.available_size();
     let chart_h = (avail.y * 0.50).clamp(200.0, 360.0);
     let (chart_rect, response) =
@@ -232,20 +235,33 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
 
     let painter = ui.painter_at(chart_rect);
     painter.rect_filled(chart_rect, CornerRadius::ZERO, ThemeTokens::BG_INPUT);
-    painter.rect_stroke(
-        chart_rect,
-        CornerRadius::ZERO,
-        Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE),
-        StrokeKind::Inside,
-    );
 
     let pad_l = 48.0;
     let pad_r = 16.0;
-    let pad_t = 16.0;
+    let pad_t = 22.0;
     let pad_b = 26.0;
     let plot = Rect::from_min_max(
         Pos2::new(chart_rect.min.x + pad_l, chart_rect.min.y + pad_t),
         Pos2::new(chart_rect.max.x - pad_r, chart_rect.max.y - pad_b),
+    );
+    painter.text(
+        Pos2::new(plot.min.x - 6.0, plot.min.y - 4.0),
+        Align2::RIGHT_BOTTOM,
+        "dBm",
+        FontId::monospace(9.5),
+        ThemeTokens::TEXT_MUTED,
+    );
+    painter.hline(
+        plot.x_range(),
+        plot.max.y,
+        Stroke::new(1.0_f32, ThemeTokens::BORDER_STRONG),
+    );
+    painter.text(
+        Pos2::new(chart_rect.max.x - 6.0, chart_rect.max.y - 3.0),
+        Align2::RIGHT_BOTTOM,
+        "MHz",
+        FontId::monospace(9.5),
+        ThemeTokens::TEXT_MUTED,
     );
 
     let (min_mhz, max_mhz, ticks) = band_freq_bounds(band);
@@ -308,8 +324,18 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             .unwrap_or(-95)
     });
 
-    let mut hit_targets: Vec<(Rect, MacAddr, String)> = Vec::new();
-    let mut placed_labels: Vec<(f32, f32)> = Vec::new();
+    struct CurveHitTarget {
+        rect: Rect,
+        bssid: MacAddr,
+        ssid: String,
+        channel: u8,
+        bw_mhz: u16,
+        rssi: f32,
+        airtime_pct: f32,
+        retry_pct: f32,
+    }
+    let mut hit_targets: Vec<CurveHitTarget> = Vec::new();
+    let mut placed_labels: Vec<(f32, f32, f32)> = Vec::new();
     let palette = [
         ThemeTokens::ACCENT_PRIMARY,
         ThemeTokens::BAND_5GHZ,
@@ -335,8 +361,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
 
         let x_l = freq_to_x(low_mhz);
         let x_r = freq_to_x(high_mhz);
-        let bw_px = (x_r - x_l).max(6.0);
-        let shoulder = (bw_px * 0.14).clamp(3.0, 18.0);
+        let bw_px = (x_r - x_l).max(8.0);
         let y_top = dbm_to_y(rssi);
         let y_bot = plot.max.y;
 
@@ -349,78 +374,98 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             palette[idx % palette.len()]
         };
 
-        let pts = vec![
-            Pos2::new(x_l, y_bot),
-            Pos2::new(x_l + shoulder, y_top),
-            Pos2::new(x_r - shoulder, y_top),
-            Pos2::new(x_r, y_bot),
-        ];
-        let fill_alpha = if is_selected { 0.30 } else { 0.14 };
-        painter.add(Shape::convex_polygon(
-            pts.clone(),
-            base_col.gamma_multiply(fill_alpha),
-            Stroke::new(if is_selected { 2.0_f32 } else { 1.2_f32 }, base_col),
+        // Smooth 16-segment raised-cosine RF envelope drawn with convex vertical strips
+        const STEPS: usize = 16;
+        let fill_alpha = if is_selected { 0.28 } else { 0.14 };
+        let fill_col = base_col.gamma_multiply(fill_alpha);
+        let mut top_pts = Vec::with_capacity(STEPS + 1);
+        for s in 0..=STEPS {
+            let t = s as f32 / STEPS as f32;
+            let edge = t.min(1.0 - t);
+            let roll = (edge / 0.24).clamp(0.0, 1.0);
+            let env = 0.5 - 0.5 * (roll * std::f32::consts::PI).cos();
+            let x = x_l + t * bw_px;
+            let y = y_bot - env * (y_bot - y_top);
+            top_pts.push(Pos2::new(x, y));
+        }
+        for pair in top_pts.windows(2) {
+            painter.add(Shape::convex_polygon(
+                vec![
+                    Pos2::new(pair[0].x, y_bot),
+                    pair[0],
+                    pair[1],
+                    Pos2::new(pair[1].x, y_bot),
+                ],
+                fill_col,
+                Stroke::NONE,
+            ));
+        }
+        painter.add(Shape::line(
+            top_pts,
+            Stroke::new(if is_selected { 2.0_f32 } else { 1.3_f32 }, base_col),
         ));
 
-        let cx = freq_to_x(center_mhz);
-        let label = format!(
-            "{} ({}M)",
-            truncate_label(&b.meta.ssid, 14),
-            b.meta.channel_width_mhz
-        );
-        let mut label_y = (y_top - 3.0).max(plot.min.y + 12.0);
-        while placed_labels
-            .iter()
-            .any(|&(px, py)| (px - cx).abs() < 95.0 && (py - label_y).abs() < 12.0)
-            && label_y > plot.min.y + 12.0
-        {
-            label_y = (label_y - 13.0).max(plot.min.y + 12.0);
-        }
-        if placed_labels
-            .iter()
-            .any(|&(px, py)| (px - cx).abs() < 95.0 && (py - label_y).abs() < 12.0)
-        {
-            let mut down_y = (y_top + 10.0).min(plot.max.y - 6.0);
-            while placed_labels
-                .iter()
-                .any(|&(px, py)| (px - cx).abs() < 95.0 && (py - down_y).abs() < 12.0)
-                && down_y < plot.max.y - 13.0
-            {
-                down_y += 13.0;
+        let draw_label = idx < 40 || is_selected;
+        let mut label_y = (y_top - 4.0).max(plot.min.y + 12.0);
+        if draw_label {
+            let cx = freq_to_x(center_mhz);
+            let label = format!(
+                "{} ({}M)",
+                truncate_label(&b.meta.ssid, 14),
+                b.meta.channel_width_mhz
+            );
+            let lbl_w = (label.len() as f32 * 6.2).max(48.0);
+            let overlaps = |lx: f32, ly: f32, placed: &[(f32, f32, f32)]| -> bool {
+                placed.iter().any(|&(px, pw, py)| {
+                    (px - lx).abs() < (pw + lbl_w) * 0.5 + 8.0 && (py - ly).abs() < 13.0
+                })
+            };
+            while overlaps(cx, label_y, &placed_labels) && label_y > plot.min.y + 12.0 {
+                label_y = (label_y - 13.0).max(plot.min.y + 12.0);
             }
-            if !placed_labels
-                .iter()
-                .any(|&(px, py)| (px - cx).abs() < 95.0 && (py - down_y).abs() < 12.0)
-            {
-                label_y = down_y;
+            if overlaps(cx, label_y, &placed_labels) {
+                let mut down_y = (y_top + 12.0).min(plot.max.y - 6.0);
+                while overlaps(cx, down_y, &placed_labels) && down_y < plot.max.y - 13.0 {
+                    down_y += 13.0;
+                }
+                if !overlaps(cx, down_y, &placed_labels) {
+                    label_y = down_y;
+                }
+            }
+            if !overlaps(cx, label_y, &placed_labels) || is_selected {
+                placed_labels.push((cx, lbl_w, label_y));
+                if y_top - label_y > 8.0 {
+                    painter.line_segment(
+                        [Pos2::new(cx, y_top - 1.0), Pos2::new(cx, label_y + 1.0)],
+                        Stroke::new(1.0_f32, base_col.gamma_multiply(0.45)),
+                    );
+                }
+                painter.text(
+                    Pos2::new(cx, label_y),
+                    Align2::CENTER_BOTTOM,
+                    label,
+                    FontId::monospace(10.0),
+                    if is_selected {
+                        ThemeTokens::TEXT_PRIMARY
+                    } else {
+                        base_col
+                    },
+                );
             }
         }
-        placed_labels.push((cx, label_y));
-        painter.text(
-            Pos2::new(cx, label_y),
-            Align2::CENTER_BOTTOM,
-            label,
-            FontId::monospace(10.0),
-            if is_selected {
-                ThemeTokens::TEXT_PRIMARY
-            } else {
-                base_col
-            },
-        );
 
         let hit_top = (y_top - 12.0).min(label_y - 12.0).max(plot.min.y);
         let hit_rect = Rect::from_min_max(Pos2::new(x_l, hit_top), Pos2::new(x_r, y_bot));
-        let tip = format!(
-            "{} ({})\nCH {} ({} MHz) · {:.0} dBm · Airtime {:.1}% · Retry {:.1}%",
-            b.meta.ssid,
-            b.meta.bssid,
-            b.meta.channel,
-            b.meta.channel_width_mhz,
+        hit_targets.push(CurveHitTarget {
+            rect: hit_rect,
+            bssid: b.meta.bssid,
+            ssid: b.meta.ssid.clone(),
+            channel: b.meta.channel,
+            bw_mhz: b.meta.channel_width_mhz,
             rssi,
-            b.airtime_pct_of_channel,
-            b.counters.retry_pct()
-        );
-        hit_targets.push((hit_rect, b.meta.bssid, tip));
+            airtime_pct: b.airtime_pct_of_channel,
+            retry_pct: b.counters.retry_pct(),
+        });
     }
 
     if band_bssids.is_empty() {
@@ -436,30 +481,95 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         );
     }
 
+    let mut hovered_hit: Option<(u64, &CurveHitTarget)> = None;
     if let Some(pos) = response.hover_pos()
-        && let Some((_, _, tip)) = hit_targets.iter().rev().find(|(r, _, _)| r.contains(pos))
+        && plot.contains(pos)
     {
-        response.clone().on_hover_text(tip.clone());
+        painter.line_segment(
+            [Pos2::new(pos.x, plot.min.y), Pos2::new(pos.x, plot.max.y)],
+            Stroke::new(1.0_f32, ThemeTokens::TEXT_MUTED.gamma_multiply(0.5)),
+        );
+        let t_x = ((pos.x - plot.min.x) / plot.width().max(1.0)).clamp(0.0, 1.0);
+        let t_y = ((plot.max.y - pos.y) / plot.height().max(1.0)).clamp(0.0, 1.0);
+        let hover_mhz = min_mhz + t_x * (max_mhz - min_mhz);
+        let hover_dbm = min_dbm + t_y * (max_dbm - min_dbm);
+        painter.text(
+            Pos2::new(plot.max.x - 4.0, plot.min.y - 4.0),
+            Align2::RIGHT_BOTTOM,
+            format!("{hover_mhz:.0} MHz · {hover_dbm:.0} dBm"),
+            FontId::monospace(10.0),
+            ThemeTokens::ACCENT_PRIMARY,
+        );
+        if let Some(hit) = hit_targets.iter().rev().find(|h| h.rect.contains(pos)) {
+            let mut key = 0u64;
+            for b in hit.bssid.0 {
+                key = (key << 8) | u64::from(b);
+            }
+            hovered_hit = Some((key, hit));
+        }
     }
+    show_delayed_pointer_tooltip(
+        ui.ctx(),
+        ui.make_persistent_id("spectrum_curve_tip"),
+        hovered_hit.map(|h| h.0),
+        0.40,
+        |ui| {
+            if let Some((_, hit)) = hovered_hit {
+                ui.label(
+                    RichText::new(&hit.ssid)
+                        .strong()
+                        .size(12.0)
+                        .color(ThemeTokens::TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new(hit.bssid.to_string())
+                        .monospace()
+                        .size(11.0)
+                        .color(ThemeTokens::ACCENT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "CH {} ({} MHz) · {:.0} dBm · Airtime {:.1}% · Retry {:.1}%",
+                        hit.channel, hit.bw_mhz, hit.rssi, hit.airtime_pct, hit.retry_pct
+                    ))
+                    .monospace()
+                    .size(11.0)
+                    .color(ThemeTokens::TEXT_SECONDARY),
+                );
+            }
+        },
+    );
     let mut clicked_bssid: Option<MacAddr> = None;
     if response.clicked()
         && let Some(pos) = response.interact_pointer_pos()
-        && let Some((_, bssid, _)) = hit_targets.iter().rev().find(|(r, _, _)| r.contains(pos))
+        && let Some(hit) = hit_targets.iter().rev().find(|h| h.rect.contains(pos))
     {
-        clicked_bssid = Some(*bssid);
+        clicked_bssid = Some(hit.bssid);
     }
 
     ui.add_space(8.0);
 
     // 3. Bottom Split: CCI/ACI Channel Overlap Table + Selected Entity RSSI Sparkline
-    let channel_utils: BTreeMap<(Band, u8), f32> = state
-        .snapshot
-        .tree
-        .channels
-        .iter()
-        .map(|c| ((c.band, c.channel), c.utilization_pct))
-        .collect();
-    let overlap_rows = compute_channel_overlap_rows(&all_bssids, &channel_utils, band);
+    let overlap_cache_id = ui.make_persistent_id("radair_spectrum_overlap_cache");
+    let cached_overlap =
+        ui.data(|d| d.get_temp::<(u64, Band, Vec<ChannelOverlapRow>)>(overlap_cache_id));
+    let overlap_rows = match cached_overlap {
+        Some((ep, b, rows)) if ep == state.snapshot_epoch && b == band => rows,
+        _ => {
+            let channel_utils: BTreeMap<(Band, u8), f32> = state
+                .snapshot
+                .tree
+                .channels
+                .iter()
+                .map(|c| ((c.band, c.channel), c.utilization_pct))
+                .collect();
+            let rows = compute_channel_overlap_rows(&all_bssids, &channel_utils, band);
+            ui.data_mut(|d| {
+                d.insert_temp(overlap_cache_id, (state.snapshot_epoch, band, rows.clone()));
+            });
+            rows
+        }
+    };
     if let Some(bssid) = clicked_bssid {
         state.select_entity(SelectedEntity::Bssid(bssid), false);
     }
@@ -504,7 +614,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                     );
                     egui::Frame::new()
                         .fill(ThemeTokens::BG_PANEL)
-                        .stroke(Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE))
+                        .stroke(Stroke::NONE)
                         .inner_margin(Margin::symmetric(8, 4))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -563,8 +673,8 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                             confidence_for_channel(&state.snapshot.quality, row.band, row.channel);
                         egui::Frame::new()
                             .fill(ThemeTokens::BG_PANEL)
-                            .stroke(Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE))
-                            .inner_margin(Margin::symmetric(8, 4))
+                            .stroke(Stroke::NONE)
+                            .inner_margin(Margin::symmetric(8, 5))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal_wrapped(|ui| {
@@ -587,6 +697,42 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                                     )
                                     .on_hover_text(row.diagnostic_note);
                                 });
+                                let bar_w = ui.available_width().max(60.0);
+                                let (bar_r, _) = ui.allocate_exact_size(
+                                    egui::vec2(bar_w, 5.0),
+                                    Sense::hover(),
+                                );
+                                let p = ui.painter();
+                                p.rect_filled(bar_r, CornerRadius::same(1), ThemeTokens::BG_INPUT);
+                                let comp_w =
+                                    bar_w * (row.computed_util_pct / 100.0).clamp(0.0, 1.0);
+                                let unexp_w =
+                                    bar_w * (row.unexplained_pct / 100.0).clamp(0.0, 1.0);
+                                if comp_w > 0.5 {
+                                    p.rect_filled(
+                                        Rect::from_min_max(
+                                            bar_r.min,
+                                            Pos2::new(
+                                                (bar_r.min.x + comp_w).min(bar_r.max.x),
+                                                bar_r.max.y,
+                                            ),
+                                        ),
+                                        CornerRadius::ZERO,
+                                        ThemeTokens::ACCENT_PRIMARY,
+                                    );
+                                }
+                                let u_x0 = (bar_r.min.x + comp_w).min(bar_r.max.x);
+                                let u_x1 = (u_x0 + unexp_w).min(bar_r.max.x);
+                                if u_x1 - u_x0 > 0.5 {
+                                    p.rect_filled(
+                                        Rect::from_min_max(
+                                            Pos2::new(u_x0, bar_r.min.y),
+                                            Pos2::new(u_x1, bar_r.max.y),
+                                        ),
+                                        CornerRadius::ZERO,
+                                        ThemeTokens::STATUS_WARNING,
+                                    );
+                                }
                             });
                     }
                 });
@@ -706,11 +852,10 @@ fn show_rssi_sparkline(ui: &mut Ui, state: &RadAirState) {
     );
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::ZERO, ThemeTokens::BG_INPUT);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::ZERO,
+    painter.hline(
+        rect.x_range(),
+        rect.max.y - 1.0,
         Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE),
-        StrokeKind::Inside,
     );
 
     if samples.is_empty() {
@@ -735,15 +880,21 @@ fn show_rssi_sparkline(ui: &mut Ui, state: &RadAirState) {
         let airtime_us = samples[start..end].iter().map(|s| s.2).max().unwrap_or(0);
         let frac = (airtime_us as f32 / bar_denom).clamp(0.0, 1.0);
         let h = frac * inner.height();
+        let gap = if slot_w >= 8.0 { 2.0 } else { 0.8 };
         let x0 = inner.min.x + b as f32 * slot_w;
-        let x1 = (x0 + (slot_w - 0.5).max(1.0)).min(inner.max.x);
+        let x1 = (x0 + (slot_w - gap).max(1.0)).min(inner.max.x);
         if h > 0.5 && x1 > x0 {
             let bar_rect =
                 Rect::from_min_max(Pos2::new(x0, inner.max.y - h), Pos2::new(x1, inner.max.y));
             painter.rect_filled(
                 bar_rect,
                 CornerRadius::ZERO,
-                ThemeTokens::BAND_5GHZ.gamma_multiply(0.28),
+                ThemeTokens::ACCENT_PRIMARY.gamma_multiply(0.18),
+            );
+            painter.hline(
+                x0..=x1,
+                inner.max.y - h,
+                Stroke::new(1.0_f32, ThemeTokens::ACCENT_PRIMARY.gamma_multiply(0.45)),
             );
         }
     }
@@ -789,13 +940,36 @@ fn show_rssi_sparkline(ui: &mut Ui, state: &RadAirState) {
         painter.circle_filled(rssi_points[0].0, 3.0, ThemeTokens::ACCENT_PRIMARY);
     }
 
-    if let (Some(&(_, first_r)), Some(&(_, last_r))) = (rssi_points.first(), rssi_points.last()) {
+    if !rssi_points.is_empty() {
+        let mut min_r = i8::MAX;
+        let mut max_r = i8::MIN;
+        let mut sum_r = 0i64;
+        for &(_, r) in &rssi_points {
+            min_r = min_r.min(r);
+            max_r = max_r.max(r);
+            sum_r += i64::from(r);
+        }
+        let avg_r = sum_r as f32 / rssi_points.len() as f32;
         painter.text(
             Pos2::new(inner.min.x + 2.0, inner.min.y + 2.0),
             Align2::LEFT_TOP,
-            format!("RSSI {first_r} -> {last_r} dBm (bars = airtime)"),
+            format!("Min {min_r} · Avg {avg_r:.0} · Max {max_r} dBm (bars = airtime)"),
             FontId::monospace(10.5),
             ThemeTokens::TEXT_SECONDARY,
+        );
+        painter.text(
+            Pos2::new(inner.max.x - 2.0, inner.min.y + 2.0),
+            Align2::RIGHT_TOP,
+            "-20 dBm",
+            FontId::monospace(9.0),
+            ThemeTokens::TEXT_MUTED,
+        );
+        painter.text(
+            Pos2::new(inner.max.x - 2.0, inner.max.y - 2.0),
+            Align2::RIGHT_BOTTOM,
+            "-100 dBm",
+            FontId::monospace(9.0),
+            ThemeTokens::TEXT_MUTED,
         );
     }
 }

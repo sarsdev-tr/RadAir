@@ -213,7 +213,7 @@ impl SequenceLossTracker {
                     delta_exp = 1;
                     delta_disc = 1;
                 } else {
-                    let delta = (seq + 4096 - prev.seq) & 0x0FFF;
+                    let delta = ((seq & 0x0FFF) + 4096 - (prev.seq & 0x0FFF)) & 0x0FFF;
                     if delta == 0 {
                         if is_frag_continuation {
                             delta_obs = 1;
@@ -350,18 +350,20 @@ impl MeasurementQualitySummary {
         let slice_dur_us = slice.window_us.max(slice.bucket_duration_us.max(1));
         let mut dwell_by_ch: BTreeMap<(Band, u8), u64> = BTreeMap::new();
         let mut dwell_total_us = 0u64;
-        let has_dwell = dwell_segments
-            .iter()
-            .any(|s| s.ok && s.end_ts_us > s.start_ts_us);
+        let is_valid_dwell =
+            |s: &ChannelDwellSegment| s.ok && s.channel > 0 && s.end_ts_us > s.start_ts_us;
+        let has_dwell = dwell_segments.iter().any(is_valid_dwell);
 
         let trace_duration_us = if has_dwell {
             let min_s = dwell_segments
                 .iter()
+                .filter(|s| is_valid_dwell(s))
                 .map(|s| s.start_ts_us)
                 .min()
                 .unwrap_or(0);
             let max_e = dwell_segments
                 .iter()
+                .filter(|s| is_valid_dwell(s))
                 .map(|s| s.end_ts_us)
                 .max()
                 .unwrap_or(0);
@@ -371,13 +373,11 @@ impl MeasurementQualitySummary {
         };
 
         if has_dwell {
-            for seg in dwell_segments {
-                if !seg.ok || seg.end_ts_us <= seg.start_ts_us || seg.channel == 0 {
-                    continue;
-                }
+            for seg in dwell_segments.iter().filter(|s| is_valid_dwell(s)) {
                 let dur = seg.end_ts_us.saturating_sub(seg.start_ts_us);
                 dwell_total_us = dwell_total_us.saturating_add(dur);
-                *dwell_by_ch.entry((seg.band, seg.channel)).or_insert(0) += dur;
+                let slot = dwell_by_ch.entry((seg.band, seg.channel)).or_insert(0);
+                *slot = slot.saturating_add(dur);
             }
         }
 
@@ -443,7 +443,11 @@ impl MeasurementQualitySummary {
                 acc.total_frames
             };
             let ch_listened_us = if has_dwell {
-                dwell_by_ch.get(&(band, ch)).copied().unwrap_or(0)
+                dwell_by_ch
+                    .get(&(band, ch))
+                    .copied()
+                    .unwrap_or(0)
+                    .min(trace_duration_us)
             } else {
                 slice
                     .channel_active_buckets
@@ -772,5 +776,73 @@ mod tests {
         );
         assert_eq!(tracker.seq_states.len(), MAX_SEQ_TRACKERS);
         assert_eq!(tracker.overall.est_missed_frames, 2);
+    }
+
+    #[test]
+    fn dwell_summary_saturates_ignores_failed_zero_ts_and_caps_overlap() {
+        use crate::buckets::TimeSeriesStore;
+
+        let store = TimeSeriesStore::default();
+        let slice = store.slice(None, None);
+        let tracker = SequenceLossTracker::default();
+
+        // Failed zero-ts tune must not collapse coverage on Unix-epoch dwell rows; overlapping rows cap to trace_duration_us.
+        let base = 1_700_000_000_000_000u64;
+        let segs = vec![
+            ChannelDwellSegment {
+                start_ts_us: 0,
+                end_ts_us: 0,
+                band: Band::Band5Ghz,
+                channel: 36,
+                width_mhz: 20,
+                ok: false,
+            },
+            ChannelDwellSegment {
+                start_ts_us: base,
+                end_ts_us: base + 1_000_000,
+                band: Band::Band5Ghz,
+                channel: 36,
+                width_mhz: 20,
+                ok: true,
+            },
+            ChannelDwellSegment {
+                start_ts_us: base,
+                end_ts_us: base + 1_000_000,
+                band: Band::Band5Ghz,
+                channel: 36,
+                width_mhz: 20,
+                ok: true,
+            },
+        ];
+        let summary = MeasurementQualitySummary::build_for_slice(&tracker, &slice, &segs, 1, false);
+        assert_eq!(summary.trace_duration_us, 1_000_000);
+        assert!((summary.coverage_pct - 100.0).abs() < 0.01);
+        assert_eq!(summary.channels[0].listened_us, 1_000_000);
+
+        // Extreme durations saturate instead of panicking or wrapping.
+        let huge = vec![
+            ChannelDwellSegment {
+                start_ts_us: 0,
+                end_ts_us: 10_000_000_000_000_000_000,
+                band: Band::Band5Ghz,
+                channel: 36,
+                width_mhz: 20,
+                ok: true,
+            },
+            ChannelDwellSegment {
+                start_ts_us: 0,
+                end_ts_us: 10_000_000_000_000_000_000,
+                band: Band::Band5Ghz,
+                channel: 36,
+                width_mhz: 20,
+                ok: true,
+            },
+        ];
+        let huge_summary =
+            MeasurementQualitySummary::build_for_slice(&tracker, &slice, &huge, 1, false);
+        assert_eq!(
+            huge_summary.channels[0].listened_us,
+            10_000_000_000_000_000_000
+        );
     }
 }

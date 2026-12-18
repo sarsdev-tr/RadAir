@@ -22,8 +22,8 @@ pub enum FilterPredicate {
     ChannelWidthMhz(u16),
     PhyContains(String),
     SecurityContains(String),
-    MinRssiDbm(i8),
-    MaxRssiDbm(i8),
+    MinRssiDbm { dbm: i8, inclusive: bool },
+    MaxRssiDbm { dbm: i8, inclusive: bool },
     MinRetryPct(f32),
     MinAirtimePct(f32),
     HasIeTag(u8),
@@ -283,21 +283,39 @@ fn parse_single_predicate(token: &str, fully_quoted: bool) -> Result<FilterPredi
         }
         return Err(());
     }
-    if let Some(val) = lower
-        .strip_prefix("rssi>=")
-        .or_else(|| lower.strip_prefix("rssi>"))
-    {
+    if let Some(val) = lower.strip_prefix("rssi>=") {
         if let Ok(dbm) = val.trim_end_matches("dbm").parse::<i8>() {
-            return Ok(FilterPredicate::MinRssiDbm(dbm));
+            return Ok(FilterPredicate::MinRssiDbm {
+                dbm,
+                inclusive: true,
+            });
         }
         return Err(());
     }
-    if let Some(val) = lower
-        .strip_prefix("rssi<=")
-        .or_else(|| lower.strip_prefix("rssi<"))
-    {
+    if let Some(val) = lower.strip_prefix("rssi>") {
         if let Ok(dbm) = val.trim_end_matches("dbm").parse::<i8>() {
-            return Ok(FilterPredicate::MaxRssiDbm(dbm));
+            return Ok(FilterPredicate::MinRssiDbm {
+                dbm,
+                inclusive: false,
+            });
+        }
+        return Err(());
+    }
+    if let Some(val) = lower.strip_prefix("rssi<=") {
+        if let Ok(dbm) = val.trim_end_matches("dbm").parse::<i8>() {
+            return Ok(FilterPredicate::MaxRssiDbm {
+                dbm,
+                inclusive: true,
+            });
+        }
+        return Err(());
+    }
+    if let Some(val) = lower.strip_prefix("rssi<") {
+        if let Ok(dbm) = val.trim_end_matches("dbm").parse::<i8>() {
+            return Ok(FilterPredicate::MaxRssiDbm {
+                dbm,
+                inclusive: false,
+            });
         }
         return Err(());
     }
@@ -631,8 +649,6 @@ impl FilterQuery {
                     | FilterPredicate::SubtypeContains(_)
                     | FilterPredicate::StationContains(_)
                     | FilterPredicate::DecryptedOnly
-                    | FilterPredicate::MinRssiDbm(_)
-                    | FilterPredicate::MaxRssiDbm(_)
             )
         })
     }
@@ -663,12 +679,16 @@ impl FilterQuery {
             } else {
                 sec_lower.contains(q)
             }),
-            FilterPredicate::MinRssiDbm(min_dbm) => {
-                Some(ctx.avg_rssi_dbm.is_some_and(|r| r >= *min_dbm))
-            }
-            FilterPredicate::MaxRssiDbm(max_dbm) => {
-                Some(ctx.avg_rssi_dbm.is_some_and(|r| r <= *max_dbm))
-            }
+            FilterPredicate::MinRssiDbm { dbm, inclusive } => Some(ctx.avg_rssi_dbm.is_some_and(
+                |r| {
+                    if *inclusive { r >= *dbm } else { r > *dbm }
+                },
+            )),
+            FilterPredicate::MaxRssiDbm { dbm, inclusive } => Some(ctx.avg_rssi_dbm.is_some_and(
+                |r| {
+                    if *inclusive { r <= *dbm } else { r < *dbm }
+                },
+            )),
             FilterPredicate::MinRetryPct(pct) => Some(ctx.retry_pct > *pct),
             FilterPredicate::MinAirtimePct(pct) => Some(ctx.airtime_pct > *pct),
             FilterPredicate::HasIeTag(tag) => Some(ctx.ie_tags.contains(tag)),
@@ -811,5 +831,15 @@ mod tests {
         let deep = format!("{}ch:44{}", "(".repeat(200), ")".repeat(200));
         let parsed_deep = FilterQuery::parse(&deep);
         assert!(!parsed_deep.invalid_tokens.is_empty());
+
+        // Strict vs inclusive RSSI comparisons must be preserved.
+        let at_65 = BssidFilterContext {
+            avg_rssi_dbm: Some(-65),
+            ..sample_ctx()
+        };
+        assert!(!FilterQuery::parse("rssi>-65").matches_bssid(&at_65));
+        assert!(FilterQuery::parse("rssi>=-65").matches_bssid(&at_65));
+        assert!(!FilterQuery::parse("rssi<-65").matches_bssid(&at_65));
+        assert!(FilterQuery::parse("rssi<=-65").matches_bssid(&at_65));
     }
 }

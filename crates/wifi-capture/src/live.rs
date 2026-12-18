@@ -333,6 +333,13 @@ struct PcapPkthdrT64 {
     len: u32,
 }
 
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "32",
+    target_env = "gnu",
+    not(target_arch = "x86_64")
+))]
+type FnPcapOpenOffline = unsafe extern "C" fn(*const c_char, *mut c_char) -> *mut c_void;
 type FnPcapCreate = unsafe extern "C" fn(*const c_char, *mut c_char) -> *mut c_void;
 type FnPcapSetInt = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type FnPcapActivate = unsafe extern "C" fn(*mut c_void) -> c_int;
@@ -368,6 +375,13 @@ struct DynPcap {
     set_nonblock: Option<FnPcapSetNonblock>,
     #[cfg(unix)]
     get_selectable_fd: Option<FnPcapGetSelectableFd>,
+    #[cfg(all(
+        target_os = "linux",
+        target_pointer_width = "32",
+        target_env = "gnu",
+        not(target_arch = "x86_64")
+    ))]
+    use_t64: bool,
 }
 
 impl DynPcap {
@@ -421,6 +435,25 @@ impl DynPcap {
 
         // SAFETY: Symbol signatures match the C ABI of libpcap/Npcap; `_lib` keeps the library alive for `Self`.
         unsafe {
+            let next_ex = *lib
+                .get::<FnPcapNextEx>(b"pcap_next_ex\0")
+                .map_err(|e| sym_err(&e))?;
+            let close = *lib
+                .get::<FnPcapClose>(b"pcap_close\0")
+                .map_err(|e| sym_err(&e))?;
+            #[cfg(all(
+                target_os = "linux",
+                target_pointer_width = "32",
+                target_env = "gnu",
+                not(target_arch = "x86_64")
+            ))]
+            let use_t64 = {
+                let open_offline = lib
+                    .get::<FnPcapOpenOffline>(b"pcap_open_offline\0")
+                    .ok()
+                    .map(|sym| *sym);
+                probe_linux32_libpcap_t64(open_offline, next_ex, close)
+            };
             Ok(Self {
                 create: *lib
                     .get::<FnPcapCreate>(b"pcap_create\0")
@@ -448,12 +481,8 @@ impl DynPcap {
                 datalink: *lib
                     .get::<FnPcapDatalink>(b"pcap_datalink\0")
                     .map_err(|e| sym_err(&e))?,
-                next_ex: *lib
-                    .get::<FnPcapNextEx>(b"pcap_next_ex\0")
-                    .map_err(|e| sym_err(&e))?,
-                close: *lib
-                    .get::<FnPcapClose>(b"pcap_close\0")
-                    .map_err(|e| sym_err(&e))?,
+                next_ex,
+                close,
                 geterr: lib
                     .get::<FnPcapGetErr>(b"pcap_geterr\0")
                     .ok()
@@ -476,6 +505,13 @@ impl DynPcap {
                     .get::<FnPcapGetSelectableFd>(b"pcap_get_selectable_fd\0")
                     .ok()
                     .map(|sym| *sym),
+                #[cfg(all(
+                    target_os = "linux",
+                    target_pointer_width = "32",
+                    target_env = "gnu",
+                    not(target_arch = "x86_64")
+                ))]
+                use_t64,
                 _lib: lib,
             })
         }
@@ -1024,12 +1060,114 @@ unsafe extern "C" {
     fn poll(fds: *mut PollFd, nfds: PollNfdsT, timeout: c_int) -> c_int;
 }
 
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "32",
+    target_env = "gnu",
+    not(target_arch = "x86_64")
+))]
+/// Probes once whether the loaded 32-bit Linux libpcap uses 64-bit `time_t` in `pcap_pkthdr`
+/// by reading only the first 16 in-bounds bytes of a 1-packet offline PCAP header.
+unsafe fn probe_linux32_libpcap_t64(
+    open_offline: Option<FnPcapOpenOffline>,
+    next_ex: FnPcapNextEx,
+    close: FnPcapClose,
+) -> bool {
+    let Some(open_fn) = open_offline else {
+        return false;
+    };
+    const PROBE_PCAP: [u8; 44] = [
+        0xD4, 0xC3, 0xB2, 0xA1, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0xFF, 0xFF, 0x00, 0x00, 0x7F, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00,
+        0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0xAA, 0xBB, 0xCC, 0xDD,
+    ];
+    let probe_path = std::env::temp_dir().join(format!(
+        "radair_pcap_abi_{}_{}.pcap",
+        std::process::id(),
+        crate::now_us()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    let Ok(mut f) = opts.open(&probe_path) else {
+        return false;
+    };
+    use std::io::Write;
+    let wrote = f.write_all(&PROBE_PCAP).is_ok() && f.flush().is_ok();
+    drop(f);
+    let mut detected_t64 = false;
+    if wrote && let Ok(c_path) = CString::new(probe_path.to_string_lossy().as_bytes()) {
+        let mut errbuf = [0 as c_char; 256];
+        // SAFETY: `c_path` and `errbuf` are valid NUL-terminated/mutable C buffers.
+        let handle = unsafe { open_fn(c_path.as_ptr(), errbuf.as_mut_ptr()) };
+        if !handle.is_null() {
+            let mut hdr_ptr: *const PcapPkthdr = null();
+            let mut data_ptr: *const u8 = null();
+            // SAFETY: `handle` is open; on `rc == 1`, `hdr_ptr` has at least 16 valid bytes.
+            let rc = unsafe { next_ex(handle, &mut hdr_ptr, &mut data_ptr) };
+            if rc == 1 && !hdr_ptr.is_null() {
+                // SAFETY: Reading the first 16 bytes is valid for both 16B and 24B `pcap_pkthdr` layouts.
+                let first16 = unsafe { std::ptr::read_unaligned(hdr_ptr.cast::<[u8; 16]>()) };
+                let sec64 = i64::from_ne_bytes(first16[0..8].try_into().unwrap_or([0; 8]));
+                let usec64 = i64::from_ne_bytes(first16[8..16].try_into().unwrap_or([0; 8]));
+                detected_t64 = sec64 == 1 && usec64 == 2;
+            }
+            // SAFETY: `handle` was opened by `pcap_open_offline`.
+            unsafe { close(handle) };
+        }
+    }
+    let _ = std::fs::remove_file(&probe_path);
+    detected_t64
+}
+
 /// # Safety
 /// `hdr_ptr` and `data_ptr` must be valid pointers produced by `pcap_next_ex` with `rc == 1`.
+#[cfg(test)]
 unsafe fn extract_pcap_packet(
     hdr_ptr: *const PcapPkthdr,
     data_ptr: *const u8,
 ) -> Option<(u64, Vec<u8>, u32)> {
+    // SAFETY: Caller guarantees `hdr_ptr` points to `PcapPkthdr` and `data_ptr` has `caplen` bytes.
+    unsafe { extract_pcap_packet_with_abi(hdr_ptr, data_ptr, false) }
+}
+
+/// # Safety
+/// `hdr_ptr` and `data_ptr` must be valid pointers produced by `pcap_next_ex` with `rc == 1`,
+/// and `use_t64` must match the loaded libpcap's `pcap_pkthdr` ABI.
+unsafe fn extract_pcap_packet_with_abi(
+    hdr_ptr: *const PcapPkthdr,
+    data_ptr: *const u8,
+    use_t64: bool,
+) -> Option<(u64, Vec<u8>, u32)> {
+    #[cfg(all(
+        target_os = "linux",
+        target_pointer_width = "32",
+        target_env = "gnu",
+        not(target_arch = "x86_64")
+    ))]
+    if use_t64 {
+        let raw_ptr = hdr_ptr.cast::<PcapPkthdrT64>();
+        if (raw_ptr as usize).is_multiple_of(std::mem::align_of::<PcapPkthdrT64>()) {
+            // SAFETY: `use_t64` was verified at load time and `raw_ptr` alignment was checked.
+            let t64 = unsafe { &*raw_ptr };
+            if t64.tv_sec >= 0
+                && (0..1_000_000).contains(&t64.tv_usec)
+                && t64.caplen > 0
+                && t64.caplen <= t64.len
+                && t64.caplen <= 65_535
+            {
+                let us = (t64.tv_sec as u64)
+                    .saturating_mul(1_000_000)
+                    .saturating_add(t64.tv_usec as u64);
+                // SAFETY: `caplen` passed t64 bounds validation (`1..=65_535`, `<= len`).
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(data_ptr, t64.caplen as usize) }.to_vec();
+                return Some((us, bytes, t64.len));
+            }
+        }
+        return None;
+    }
+
+    let _ = use_t64;
     if (hdr_ptr as usize).is_multiple_of(std::mem::align_of::<PcapPkthdr>()) {
         // SAFETY: `hdr_ptr` alignment was verified and libpcap guarantees valid `PcapPkthdr` when `rc == 1`.
         let hdr = unsafe { &*hdr_ptr };
@@ -1050,34 +1188,6 @@ unsafe fn extract_pcap_packet(
             let bytes =
                 unsafe { std::slice::from_raw_parts(data_ptr, hdr.caplen as usize) }.to_vec();
             return Some((us, bytes, hdr.len));
-        }
-    }
-
-    #[cfg(all(
-        target_os = "linux",
-        target_pointer_width = "32",
-        target_env = "gnu",
-        not(target_arch = "x86_64")
-    ))]
-    {
-        let raw_ptr = hdr_ptr.cast::<PcapPkthdrT64>();
-        if (raw_ptr as usize).is_multiple_of(std::mem::align_of::<PcapPkthdrT64>()) {
-            // SAFETY: fallback 64-bit timeval header check for 32-bit `_TIME_BITS=64` glibc libpcap.
-            let t64 = unsafe { &*raw_ptr };
-            if t64.tv_sec >= 0
-                && (0..1_000_000).contains(&t64.tv_usec)
-                && t64.caplen > 0
-                && t64.caplen <= t64.len
-                && t64.caplen <= 65_535
-            {
-                let us = (t64.tv_sec as u64)
-                    .saturating_mul(1_000_000)
-                    .saturating_add(t64.tv_usec as u64);
-                // SAFETY: `caplen` passed t64 bounds validation (`1..=65_535`, `<= len`).
-                let bytes =
-                    unsafe { std::slice::from_raw_parts(data_ptr, t64.caplen as usize) }.to_vec();
-                return Some((us, bytes, t64.len));
-            }
         }
     }
 
@@ -1181,9 +1291,23 @@ fn pump_live_packets(
             needs_poll = !nonblocking || rc == 0;
         }
         if rc == 1 && !hdr_ptr.is_null() && !data_ptr.is_null() {
+            #[cfg(all(
+                target_os = "linux",
+                target_pointer_width = "32",
+                target_env = "gnu",
+                not(target_arch = "x86_64")
+            ))]
+            let use_t64 = pcap.use_t64;
+            #[cfg(not(all(
+                target_os = "linux",
+                target_pointer_width = "32",
+                target_env = "gnu",
+                not(target_arch = "x86_64")
+            )))]
+            let use_t64 = false;
             // SAFETY: `rc == 1` guarantees non-null `hdr_ptr` and `data_ptr` valid until the next pcap call.
             let Some((ts_us, slice, original_len)) =
-                (unsafe { extract_pcap_packet(hdr_ptr, data_ptr) })
+                (unsafe { extract_pcap_packet_with_abi(hdr_ptr, data_ptr, use_t64) })
             else {
                 continue;
             };
@@ -1846,7 +1970,7 @@ pub(crate) fn sudo_list_grants_nopass_for_exe(list_stdout: &str, exe: &std::path
 }
 
 #[cfg(target_os = "linux")]
-fn can_run_sudo_nopass(sudo_bin: &str, exe: &std::path::Path) -> bool {
+fn can_run_sudo_nopass(sudo_bin: &std::path::Path, exe: &std::path::Path) -> bool {
     use std::process::{Command, Stdio};
 
     let Ok(out) = Command::new(sudo_bin)
@@ -1906,16 +2030,27 @@ fn run_elevated_worker_linux(
     let plan_arg = channel_plan.to_cli_arg();
     let sudo_bin = crate::radio_linux::resolve_tool("sudo");
     let pkexec_bin = crate::radio_linux::resolve_tool("pkexec");
-    let can_sudo_nopass = can_run_sudo_nopass(&sudo_bin, &exe);
+    let can_sudo_nopass = sudo_bin
+        .as_deref()
+        .is_some_and(|bin| can_run_sudo_nopass(bin, &exe));
 
-    let mut cmd = if can_sudo_nopass {
-        let mut c = Command::new(&sudo_bin);
+    let mut cmd = if can_sudo_nopass && let Some(ref s_bin) = sudo_bin {
+        let mut c = Command::new(s_bin);
         c.arg("-n").arg(&exe);
         c
-    } else {
-        let mut c = Command::new(&pkexec_bin);
+    } else if let Some(ref p_bin) = pkexec_bin {
+        let mut c = Command::new(p_bin);
         c.arg(&exe);
         c
+    } else {
+        let _ = tx.send(CaptureEvent::Error(ActionableCaptureError {
+            what_happened: "Privilege elevation helper (pkexec / sudo) not found in system paths.".into(),
+            why_it_happened: "Neither /usr/bin/pkexec nor /usr/bin/sudo is installed.".into(),
+            what_to_do_next: "Install PolKit (pkexec), run RadAir with 'sudo -E', or open an offline .pcapng trace.".into(),
+            can_fallback_to_offline: true,
+            requires_elevation: true,
+        }));
+        return;
     };
 
     cmd.args(["--capture-worker", adapter_guid, npf_device, &plan_arg])

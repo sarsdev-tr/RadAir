@@ -104,7 +104,7 @@ pub fn bpf_capture_accessible() -> bool {
 }
 
 pub fn enumerate_adapters() -> Vec<WirelessAdapter> {
-    let parsed = Command::new("networksetup")
+    let parsed = Command::new("/usr/sbin/networksetup")
         .arg("-listallhardwareports")
         .output()
         .ok()
@@ -163,7 +163,7 @@ pub fn set_monitor_mode(iface: &str, mode: CaptureMode) -> Result<(), Actionable
     }
 
     if Path::new(AIRPORT_BIN).exists() {
-        let _ = Command::new(AIRPORT_BIN).arg("-z").output();
+        let _ = Command::new(AIRPORT_BIN).arg(iface).arg("-z").output();
     }
     Ok(())
 }

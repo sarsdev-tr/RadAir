@@ -133,9 +133,21 @@ pub fn run_multi_local_capture(
             });
         }
     }
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     crate::live::reset_signal_stop();
-    let tmp_dir = create_exclusive_temp_dir()?;
+    let tmp_guard = TempDirGuard(create_exclusive_temp_dir()?);
+    let tmp_dir = &tmp_guard.0;
     let cancel_flag = Arc::new(AtomicBool::new(false));
+    let mut coord_bomb = CancelOnPanic {
+        flag: &cancel_flag,
+        disarmed: false,
+    };
     let sig_guard = crate::live::install_signal_stop_watcher(&cancel_flag);
 
     let mut handles = Vec::with_capacity(specs.len());
@@ -146,25 +158,35 @@ pub fn run_multi_local_capture(
         let iface = spec.iface.clone();
         let plan = spec.plan;
         let thread_cancel = Arc::clone(&cancel_flag);
-        handles.push(std::thread::spawn(move || {
-            let mut bomb = CancelOnPanic {
-                flag: &thread_cancel,
-                disarmed: false,
-            };
-            let res = offline::run_headless_capture_to_file_internal(
-                &iface,
-                plan,
-                duration,
-                &tmp_pcap,
-                true,
-                &thread_cancel,
-            );
-            if res.is_err() {
-                thread_cancel.store(true, Ordering::Relaxed);
-            }
-            bomb.disarmed = true;
-            res
-        }));
+        let h = std::thread::Builder::new()
+            .name(format!("radair-cap-{idx}"))
+            .spawn(move || {
+                let mut bomb = CancelOnPanic {
+                    flag: &thread_cancel,
+                    disarmed: false,
+                };
+                let res = offline::run_headless_capture_to_file_internal(
+                    &iface,
+                    plan,
+                    duration,
+                    &tmp_pcap,
+                    true,
+                    &thread_cancel,
+                );
+                if res.is_err() {
+                    thread_cancel.store(true, Ordering::Relaxed);
+                }
+                bomb.disarmed = true;
+                res
+            })
+            .map_err(|e| ActionableCaptureError {
+                what_happened: "Failed spawning multi-adapter capture worker.".into(),
+                why_it_happened: e.to_string(),
+                what_to_do_next: "Reduce adapter count or check OS thread limits.".into(),
+                can_fallback_to_offline: false,
+                requires_elevation: false,
+            })?;
+        handles.push(h);
     }
 
     let mut first_err: Option<ActionableCaptureError> = None;
@@ -193,12 +215,12 @@ pub fn run_multi_local_capture(
         }
     }
     cancel_flag.store(true, Ordering::Relaxed);
+    coord_bomb.disarmed = true;
     if let Some(sig) = sig_guard {
         let _ = sig.join();
     }
 
     if let Some(err) = first_err {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(err);
     }
 
@@ -221,7 +243,7 @@ pub fn run_multi_local_capture(
     });
 
     // Combine any generated dwell logs cleanly before removing temporary files.
-    let merge_res = merge_res.and_then(|report| {
+    merge_res.and_then(|report| {
         let mut combined_dwells = Vec::new();
         for (p, _) in &temp_paths {
             let sidecar = offline::dwell_sidecar_path(p);
@@ -240,10 +262,7 @@ pub fn run_multi_local_capture(
             )?;
         }
         Ok(report)
-    });
-
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    merge_res
+    })
 }
 
 #[cfg(test)]

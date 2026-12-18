@@ -247,8 +247,11 @@ impl CommonCliFlags {
                 Ok(true)
             }
             "--anonymize-macs" if allow_anon => {
-                self.anonymize_key =
-                    Some(take_opt_val(args, i, "--anonymize-macs requires KEY")?.to_owned());
+                let key = take_opt_val(args, i, "--anonymize-macs requires KEY")?;
+                if key.trim().is_empty() {
+                    return Err("--anonymize-macs KEY must not be empty".into());
+                }
+                self.anonymize_key = Some(key.to_owned());
                 Ok(true)
             }
             "--keep-oui" if allow_anon => {
@@ -730,15 +733,7 @@ fn load_state_sync(
     filter: Option<&str>,
 ) -> Result<RadAirState, String> {
     let query = parse_valid_filter(filter)?;
-    if query.predicates.iter().any(|p| {
-        matches!(
-            p,
-            FilterPredicate::FrameKindMatch(_)
-                | FilterPredicate::SubtypeContains(_)
-                | FilterPredicate::DecryptedOnly
-                | FilterPredicate::StationContains(_)
-        )
-    }) {
+    if query.has_packet_level_predicates() {
         return Err("This summary does not support frame filters. Use the frames command.".into());
     }
     let mut state = RadAirState::new_headless(policy);
@@ -865,7 +860,9 @@ pub fn execute_diff(args: &DiffCliArgs) -> Result<(i32, String), String> {
     let pseudo = args
         .anonymize_key
         .as_deref()
-        .map(|k| MacPseudonymizer::new(k, args.keep_oui));
+        .map(|k| MacPseudonymizer::try_new(k, args.keep_oui))
+        .transpose()
+        .map_err(|e| e.to_owned())?;
     let prov = before_state.build_provenance(&opts);
     let diff = diff_snapshots(&before_state.snapshot, &after_state.snapshot);
     let report = match args.format {
@@ -919,42 +916,76 @@ fn frame_matches_filter(
     raw: &[u8],
     analyzer: &CaptureAnalyzer,
 ) -> bool {
+    use std::cell::OnceCell;
+
     if query.is_empty() {
         return true;
     }
     let meta_opt = frame.bssid.and_then(|b| analyzer.catalog.get(&b));
-    let ssid_lower = meta_opt
-        .map(|m| m.ssid.to_ascii_lowercase())
-        .or_else(|| {
-            frame
-                .ies
-                .as_ref()
-                .and_then(|ies| ies.ssid.as_ref())
-                .map(|s| s.to_ascii_lowercase())
-        })
-        .unwrap_or_default();
-    let bssid_lower = frame
-        .bssid
-        .map(|m| m.to_string().to_ascii_lowercase())
-        .unwrap_or_default();
-    let sta_lower = frame
-        .station_mac
-        .map(|m| m.to_string().to_ascii_lowercase())
-        .unwrap_or_default();
-    let subtype_lower = frame.subtype.label().to_ascii_lowercase();
-    let phy_lower = frame.airtime.phy.short_label().to_ascii_lowercase();
+    let ssid_cell: OnceCell<String> = OnceCell::new();
+    let bssid_cell: OnceCell<String> = OnceCell::new();
+    let sta_cell: OnceCell<String> = OnceCell::new();
+    let subtype_cell: OnceCell<String> = OnceCell::new();
+    let phy_cell: OnceCell<String> = OnceCell::new();
+
+    let get_ssid = || -> &str {
+        ssid_cell
+            .get_or_init(|| {
+                meta_opt
+                    .map(|m| m.ssid.to_ascii_lowercase())
+                    .or_else(|| {
+                        frame
+                            .ies
+                            .as_ref()
+                            .and_then(|ies| ies.ssid.as_ref())
+                            .map(|s| s.to_ascii_lowercase())
+                    })
+                    .unwrap_or_default()
+            })
+            .as_str()
+    };
+    let get_bssid = || -> &str {
+        bssid_cell
+            .get_or_init(|| {
+                frame
+                    .bssid
+                    .map(|m| m.to_string().to_ascii_lowercase())
+                    .unwrap_or_default()
+            })
+            .as_str()
+    };
+    let get_sta = || -> &str {
+        sta_cell
+            .get_or_init(|| {
+                frame
+                    .station_mac
+                    .map(|m| m.to_string().to_ascii_lowercase())
+                    .unwrap_or_default()
+            })
+            .as_str()
+    };
+    let get_subtype = || -> &str {
+        subtype_cell
+            .get_or_init(|| frame.subtype.label().to_ascii_lowercase())
+            .as_str()
+    };
+    let get_phy = || -> &str {
+        phy_cell
+            .get_or_init(|| frame.airtime.phy.short_label().to_ascii_lowercase())
+            .as_str()
+    };
 
     query
         .eval_kleene(|pred| match pred {
             FilterPredicate::Channel(ch) => Some(frame.channel == *ch),
             FilterPredicate::Band(b) => Some(frame.band == *b),
             FilterPredicate::ChannelWidthMhz(w) => Some(frame.airtime.bw_mhz == *w),
-            FilterPredicate::PhyContains(q) => Some(phy_lower.contains(q)),
+            FilterPredicate::PhyContains(q) => Some(get_phy().contains(q)),
             FilterPredicate::FrameKindMatch(k) => Some(frame.kind == *k),
-            FilterPredicate::SubtypeContains(q) => Some(subtype_lower.contains(q)),
-            FilterPredicate::StationContains(q) => Some(sta_lower.contains(q)),
-            FilterPredicate::BssidContains(q) => Some(bssid_lower.contains(q)),
-            FilterPredicate::SsidContains(q) => Some(ssid_lower.contains(q)),
+            FilterPredicate::SubtypeContains(q) => Some(get_subtype().contains(q)),
+            FilterPredicate::StationContains(q) => Some(get_sta().contains(q)),
+            FilterPredicate::BssidContains(q) => Some(get_bssid().contains(q)),
+            FilterPredicate::SsidContains(q) => Some(get_ssid().contains(q)),
             FilterPredicate::VendorContains(q) => {
                 Some(meta_opt.is_some_and(|m| m.vendor_short.to_ascii_lowercase().contains(q)))
             }
@@ -965,8 +996,16 @@ fn frame_matches_filter(
                     m.security.label().to_ascii_lowercase().contains(q)
                 }
             })),
-            FilterPredicate::MinRssiDbm(min) => Some(frame.rssi_dbm.is_some_and(|r| r >= *min)),
-            FilterPredicate::MaxRssiDbm(max) => Some(frame.rssi_dbm.is_some_and(|r| r <= *max)),
+            FilterPredicate::MinRssiDbm { dbm, inclusive } => Some(
+                frame
+                    .rssi_dbm
+                    .is_some_and(|r| if *inclusive { r >= *dbm } else { r > *dbm }),
+            ),
+            FilterPredicate::MaxRssiDbm { dbm, inclusive } => Some(
+                frame
+                    .rssi_dbm
+                    .is_some_and(|r| if *inclusive { r <= *dbm } else { r < *dbm }),
+            ),
             FilterPredicate::HasIeTag(tag) => Some(
                 frame
                     .ies
@@ -982,9 +1021,9 @@ fn frame_matches_filter(
                 Some(frame.protected && analyzer.wpa_decryptor.try_decrypt_frame(raw).is_some())
             }
             FilterPredicate::FreeText(q) => Some(
-                ssid_lower.contains(q)
-                    || bssid_lower.contains(q)
-                    || sta_lower.contains(q)
+                get_ssid().contains(q)
+                    || get_bssid().contains(q)
+                    || get_sta().contains(q)
                     || meta_opt.is_some_and(|m| m.vendor_short.to_ascii_lowercase().contains(q)),
             ),
             FilterPredicate::MinRetryPct(_)
@@ -1030,7 +1069,9 @@ pub fn execute_frames_to_writer<W: Write>(
     let pseudo = args
         .anonymize_key
         .as_deref()
-        .map(|k| MacPseudonymizer::new(k, args.keep_oui));
+        .map(|k| MacPseudonymizer::try_new(k, args.keep_oui))
+        .transpose()
+        .map_err(|e| e.to_owned())?;
 
     if !args.jsonl {
         if !args.no_header_comments {
@@ -1160,7 +1201,9 @@ pub fn execute_qbss(args: &QbssCliArgs) -> Result<String, String> {
     let pseudo = args
         .anonymize_key
         .as_deref()
-        .map(|k| MacPseudonymizer::new(k, args.keep_oui));
+        .map(|k| MacPseudonymizer::try_new(k, args.keep_oui))
+        .transpose()
+        .map_err(|e| e.to_owned())?;
     let prov = state.build_provenance(&opts);
     let mut buf = Vec::new();
     if args.jsonl {
@@ -1342,7 +1385,9 @@ pub fn execute_validate(args: &ValidateCliArgs) -> Result<String, String> {
     let pseudo = args
         .anonymize_key
         .as_deref()
-        .map(|k| MacPseudonymizer::new(k, args.keep_oui));
+        .map(|k| MacPseudonymizer::try_new(k, args.keep_oui))
+        .transpose()
+        .map_err(|e| e.to_owned())?;
     let prov = after_state.build_provenance(&opts);
     let report = validate_what_if_before_after(
         &scenario,
@@ -2017,5 +2062,13 @@ mod tests {
             assert!(execute_validate(&args).is_err());
         }
         let _ = std::fs::remove_file(&scen_path);
+
+        assert!(
+            parse_analyze_args(&["--sample".into(), "--anonymize-macs".into(), "".into()]).is_err()
+        );
+        assert!(
+            parse_analyze_args(&["--sample".into(), "--anonymize-macs".into(), "   ".into()])
+                .is_err()
+        );
     }
 }

@@ -465,6 +465,7 @@ struct NonBlockingFifoReader {
     file: File,
     stop_flag: Arc<AtomicBool>,
     saw_any_byte: bool,
+    is_fifo: bool,
 }
 
 #[cfg(unix)]
@@ -480,7 +481,7 @@ impl Read for NonBlockingFifoReader {
                     return Ok(n);
                 }
                 Ok(_) => {
-                    if self.saw_any_byte {
+                    if self.saw_any_byte || !self.is_fifo {
                         return Ok(0);
                     }
                     std::thread::sleep(Duration::from_millis(25));
@@ -720,7 +721,7 @@ fn run_single_remote_session(
         RemoteSensorSpec::Fifo { path } => {
             #[cfg(unix)]
             {
-                use std::os::unix::fs::OpenOptionsExt;
+                use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
                 let file = std::fs::OpenOptions::new()
                     .read(true)
                     .custom_flags(UNIX_O_NONBLOCK)
@@ -734,10 +735,15 @@ fn run_single_remote_session(
                         can_fallback_to_offline: true,
                         requires_elevation: false,
                     })?;
+                let is_fifo = file
+                    .metadata()
+                    .map(|m| m.file_type().is_fifo())
+                    .unwrap_or(false);
                 let fifo_reader = NonBlockingFifoReader {
                     file,
                     stop_flag: Arc::clone(stop_flag),
                     saw_any_byte: false,
+                    is_fifo,
                 };
                 stream_live_pcap_reader_tracked(
                     fifo_reader,
@@ -1549,5 +1555,25 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_blocking_fifo_reader_returns_eof_immediately_on_empty_regular_file() {
+        let path =
+            std::env::temp_dir().join(format!("radair_empty_reg_{}.pcap", std::process::id()));
+        std::fs::write(&path, []).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut reader = NonBlockingFifoReader {
+            file,
+            stop_flag: stop,
+            saw_any_byte: false,
+            is_fifo: false,
+        };
+        let mut buf = [0u8; 16];
+        let n = reader.read(&mut buf).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(n, 0);
     }
 }

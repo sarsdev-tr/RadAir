@@ -269,7 +269,17 @@ fn read_file_packets_with_lengths(
                 Ok(0) => break,
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(e) => {
+                    return Err(ActionableCaptureError {
+                        what_happened: format!("Failed reading capture tail '{}'.", path.display()),
+                        why_it_happened: e.to_string(),
+                        what_to_do_next:
+                            "Verify disk/mount health and check that the file was not truncated or disconnected."
+                                .into(),
+                        can_fallback_to_offline: false,
+                        requires_elevation: false,
+                    });
+                }
             }
         }
     }
@@ -1161,10 +1171,10 @@ pub(crate) fn run_headless_capture_to_file_internal(
     duration: Duration,
     out_path: &Path,
     exclusive_0600: bool,
-    stop_flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    external_cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(u64, usize), ActionableCaptureError> {
     use std::sync::Arc;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let adapters = crate::enumerate_wireless_adapters();
     let (guid_owned, dev_owned) = resolve_headless_adapter_pair(iface, &adapters);
@@ -1174,7 +1184,8 @@ pub(crate) fn run_headless_capture_to_file_internal(
     } else {
         PcapNgSpillWriter::create_output_with_meta(out_path, &meta)?
     };
-    let stop_worker = Arc::clone(stop_flag);
+    let local_stop = Arc::new(AtomicBool::new(false));
+    let stop_worker = Arc::clone(&local_stop);
     let (tx, rx) = crossbeam_channel::bounded::<CaptureEvent>(4_096);
 
     let worker = std::thread::spawn(move || {
@@ -1196,8 +1207,11 @@ pub(crate) fn run_headless_capture_to_file_internal(
     let mut write_err: Option<ActionableCaptureError> = None;
 
     loop {
-        if crate::live::signal_stop_requested() || deadline.is_some_and(|d| Instant::now() >= d) {
-            stop_flag.store(true, Ordering::Relaxed);
+        if external_cancel.load(Ordering::Relaxed)
+            || crate::live::signal_stop_requested()
+            || deadline.is_some_and(|d| Instant::now() >= d)
+        {
+            local_stop.store(true, Ordering::Relaxed);
         }
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(CaptureEvent::Packet {
@@ -1209,7 +1223,7 @@ pub(crate) fn run_headless_capture_to_file_internal(
                 last_pkt_ts = last_pkt_ts.max(ts_us);
                 if let Err(e) = writer.append_packet_with_len(ts_us, &data, original_len) {
                     write_err = Some(e);
-                    stop_flag.store(true, Ordering::Relaxed);
+                    local_stop.store(true, Ordering::Relaxed);
                     break;
                 }
                 written += 1;
@@ -1237,7 +1251,7 @@ pub(crate) fn run_headless_capture_to_file_internal(
         }
     }
 
-    stop_flag.store(true, Ordering::Relaxed);
+    local_stop.store(true, Ordering::Relaxed);
     drop(rx);
     let _ = worker.join();
     if let Err(e) = writer.flush() {

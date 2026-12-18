@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use super::primitives::{
-    aes_key_unwrap, aes128_cmac, decrypt_ccmp_mpdu, decrypt_ccmp256_mpdu, decrypt_gcmp_mpdu,
+    aes_key_unwrap, aes128_cmac, ct_eq, decrypt_ccmp_mpdu, decrypt_ccmp256_mpdu, decrypt_gcmp_mpdu,
     derive_ptk, derive_ptk_sha256, derive_ptk_sha256_512, hmac_sha1, hmac_sha256, mpdu_hdr_probe,
     parse_hex_bytes, pbkdf2_hmac_sha1, summarize_llc_payload, zeroize_slice,
 };
@@ -32,10 +32,16 @@ impl std::fmt::Debug for ConfiguredPsk {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct SessionPtKeys {
     kck: [u8; 16],
     kek: [u8; 16],
+}
+
+impl Drop for SessionPtKeys {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 impl SessionPtKeys {
@@ -55,10 +61,16 @@ impl std::fmt::Debug for SessionPtKeys {
 }
 
 /// Active temporal key supporting CCMP-128 / GCMP-128 (`16B`) or GCMP-256 / CCMP-256 (`32B`).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum SessionTk {
     Key128([u8; 16]),
     Key256([u8; 32]),
+}
+
+impl Drop for SessionTk {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 impl std::fmt::Debug for SessionTk {
@@ -176,40 +188,43 @@ struct EapolM2Context<'a> {
 }
 
 fn verify_eapol_mic(kck: &[u8; 16], key_version: u16, zeroed_eapol: &[u8], rx_mic: &[u8]) -> bool {
-    match key_version {
-        3 => aes128_cmac(kck, zeroed_eapol) == *rx_mic,
-        0 => {
-            aes128_cmac(kck, zeroed_eapol) == *rx_mic
-                || hmac_sha256(kck, zeroed_eapol)[..16] == *rx_mic
-        }
-        1 => hmac_sha1(kck, zeroed_eapol)[..16] == *rx_mic,
-        _ => {
-            hmac_sha256(kck, zeroed_eapol)[..16] == *rx_mic
-                || hmac_sha1(kck, zeroed_eapol)[..16] == *rx_mic
-        }
-    }
+    let mut cmac = aes128_cmac(kck, zeroed_eapol);
+    let mut sha256_mic = hmac_sha256(kck, zeroed_eapol);
+    let mut sha1_mic = hmac_sha1(kck, zeroed_eapol);
+    let ok = match key_version {
+        3 => ct_eq(&cmac, rx_mic),
+        0 => ct_eq(&cmac, rx_mic) || ct_eq(&sha256_mic[..16], rx_mic),
+        1 => ct_eq(&sha1_mic[..16], rx_mic),
+        _ => ct_eq(&sha256_mic[..16], rx_mic) || ct_eq(&sha1_mic[..16], rx_mic),
+    };
+    zeroize_slice(&mut cmac);
+    zeroize_slice(&mut sha256_mic);
+    zeroize_slice(&mut sha1_mic);
+    ok
 }
 
 fn verify_eapol_m2_candidate(
     pmk: &[u8; 32],
     ctx: &EapolM2Context<'_>,
 ) -> Option<(SessionPtKeys, SessionTk)> {
-    let split_tk128 = |ptk: &[u8; 48]| -> (SessionPtKeys, SessionTk) {
+    let split_tk128 = |ptk: &mut [u8; 48]| -> (SessionPtKeys, SessionTk) {
         let mut kck = [0u8; 16];
         kck.copy_from_slice(&ptk[..16]);
         let mut kek = [0u8; 16];
         kek.copy_from_slice(&ptk[16..32]);
         let mut tk = [0u8; 16];
         tk.copy_from_slice(&ptk[32..48]);
+        zeroize_slice(ptk);
         (SessionPtKeys { kck, kek }, SessionTk::Key128(tk))
     };
-    let split_tk256 = |ptk: &[u8; 64]| -> (SessionPtKeys, SessionTk) {
+    let split_tk256 = |ptk: &mut [u8; 64]| -> (SessionPtKeys, SessionTk) {
         let mut kck = [0u8; 16];
         kck.copy_from_slice(&ptk[..16]);
         let mut kek = [0u8; 16];
         kek.copy_from_slice(&ptk[16..32]);
         let mut tk = [0u8; 32];
         tk.copy_from_slice(&ptk[32..64]);
+        zeroize_slice(ptk);
         (SessionPtKeys { kck, kek }, SessionTk::Key256(tk))
     };
 
@@ -220,28 +235,44 @@ fn verify_eapol_m2_candidate(
         // Key Descriptor Version 3: IEEE 802.11-2020 Table 12-7 AES-128-CMAC (AKM 6 / Suite-B)
         3 => {
             if use_512 {
-                let ptk512 =
+                let mut ptk512 =
                     derive_ptk_sha256_512(pmk, ctx.ap_mac, ctx.sta_mac, ctx.anonce, ctx.snonce);
                 let mut kck = [0u8; 16];
                 kck.copy_from_slice(&ptk512[..16]);
-                if aes128_cmac(&kck, ctx.zeroed_eapol) == *ctx.rx_mic {
-                    return Some(split_tk256(&ptk512));
+                let mut tag = aes128_cmac(&kck, ctx.zeroed_eapol);
+                let ok = ct_eq(&tag, ctx.rx_mic);
+                zeroize_slice(&mut kck);
+                zeroize_slice(&mut tag);
+                if ok {
+                    return Some(split_tk256(&mut ptk512));
                 }
+                zeroize_slice(&mut ptk512);
             } else {
-                let ptk = derive_ptk_sha256(pmk, ctx.ap_mac, ctx.sta_mac, ctx.anonce, ctx.snonce);
+                let mut ptk =
+                    derive_ptk_sha256(pmk, ctx.ap_mac, ctx.sta_mac, ctx.anonce, ctx.snonce);
                 let mut kck = [0u8; 16];
                 kck.copy_from_slice(&ptk[..16]);
-                if aes128_cmac(&kck, ctx.zeroed_eapol) == *ctx.rx_mic {
-                    return Some(split_tk128(&ptk));
+                let mut tag = aes128_cmac(&kck, ctx.zeroed_eapol);
+                let ok = ct_eq(&tag, ctx.rx_mic);
+                zeroize_slice(&mut kck);
+                zeroize_slice(&mut tag);
+                if ok {
+                    return Some(split_tk128(&mut ptk));
                 }
+                zeroize_slice(&mut ptk);
                 if unknown_key_len {
-                    let ptk512 =
+                    let mut ptk512 =
                         derive_ptk_sha256_512(pmk, ctx.ap_mac, ctx.sta_mac, ctx.anonce, ctx.snonce);
                     let mut kck512 = [0u8; 16];
                     kck512.copy_from_slice(&ptk512[..16]);
-                    if aes128_cmac(&kck512, ctx.zeroed_eapol) == *ctx.rx_mic {
-                        return Some(split_tk256(&ptk512));
+                    let mut tag512 = aes128_cmac(&kck512, ctx.zeroed_eapol);
+                    let ok512 = ct_eq(&tag512, ctx.rx_mic);
+                    zeroize_slice(&mut kck512);
+                    zeroize_slice(&mut tag512);
+                    if ok512 {
+                        return Some(split_tk256(&mut ptk512));
                     }
+                    zeroize_slice(&mut ptk512);
                 }
             }
             None
@@ -249,50 +280,72 @@ fn verify_eapol_m2_candidate(
         // Key Descriptor Version 0: AKM-defined (WPA3-SAE AKM 8 uses AES-128-CMAC; OWE uses HMAC-SHA256-128)
         0 => {
             let check_kck_v0 = |kck_slice: &[u8]| -> bool {
-                let Ok(kck): Result<[u8; 16], _> = kck_slice[..16].try_into() else {
+                let Ok(mut kck): Result<[u8; 16], _> = kck_slice[..16].try_into() else {
                     return false;
                 };
-                aes128_cmac(&kck, ctx.zeroed_eapol) == *ctx.rx_mic
-                    || hmac_sha256(&kck, ctx.zeroed_eapol)[..16] == *ctx.rx_mic
+                let mut cmac = aes128_cmac(&kck, ctx.zeroed_eapol);
+                let mut h256 = hmac_sha256(&kck, ctx.zeroed_eapol);
+                let ok = ct_eq(&cmac, ctx.rx_mic) || ct_eq(&h256[..16], ctx.rx_mic);
+                zeroize_slice(&mut kck);
+                zeroize_slice(&mut cmac);
+                zeroize_slice(&mut h256);
+                ok
             };
             if use_512 {
-                let ptk512 =
+                let mut ptk512 =
                     derive_ptk_sha256_512(pmk, ctx.ap_mac, ctx.sta_mac, ctx.anonce, ctx.snonce);
                 if check_kck_v0(&ptk512) {
-                    return Some(split_tk256(&ptk512));
+                    return Some(split_tk256(&mut ptk512));
                 }
+                zeroize_slice(&mut ptk512);
             } else {
-                let ptk = derive_ptk_sha256(pmk, ctx.ap_mac, ctx.sta_mac, ctx.anonce, ctx.snonce);
+                let mut ptk =
+                    derive_ptk_sha256(pmk, ctx.ap_mac, ctx.sta_mac, ctx.anonce, ctx.snonce);
                 if check_kck_v0(&ptk) {
-                    return Some(split_tk128(&ptk));
+                    return Some(split_tk128(&mut ptk));
                 }
+                zeroize_slice(&mut ptk);
                 if unknown_key_len {
-                    let ptk512 =
+                    let mut ptk512 =
                         derive_ptk_sha256_512(pmk, ctx.ap_mac, ctx.sta_mac, ctx.anonce, ctx.snonce);
                     if check_kck_v0(&ptk512) {
-                        return Some(split_tk256(&ptk512));
+                        return Some(split_tk256(&mut ptk512));
                     }
+                    zeroize_slice(&mut ptk512);
                 }
             }
             None
         }
         _ => {
             if use_512 {
-                let ptk512 =
+                let mut ptk512 =
                     derive_ptk_sha256_512(pmk, ctx.ap_mac, ctx.sta_mac, ctx.anonce, ctx.snonce);
-                if hmac_sha256(&ptk512[..16], ctx.zeroed_eapol)[..16] == *ctx.rx_mic {
-                    return Some(split_tk256(&ptk512));
+                let mut tag = hmac_sha256(&ptk512[..16], ctx.zeroed_eapol);
+                let ok = ct_eq(&tag[..16], ctx.rx_mic);
+                zeroize_slice(&mut tag);
+                if ok {
+                    return Some(split_tk256(&mut ptk512));
                 }
+                zeroize_slice(&mut ptk512);
                 return None;
             }
-            let ptk = derive_ptk(pmk, ctx.ap_mac, ctx.sta_mac, ctx.anonce, ctx.snonce);
-            if hmac_sha1(&ptk[..16], ctx.zeroed_eapol)[..16] == *ctx.rx_mic {
-                return Some(split_tk128(&ptk));
+            let mut ptk = derive_ptk(pmk, ctx.ap_mac, ctx.sta_mac, ctx.anonce, ctx.snonce);
+            let mut tag1 = hmac_sha1(&ptk[..16], ctx.zeroed_eapol);
+            let ok1 = ct_eq(&tag1[..16], ctx.rx_mic);
+            zeroize_slice(&mut tag1);
+            if ok1 {
+                return Some(split_tk128(&mut ptk));
             }
-            let ptk256 = derive_ptk_sha256(pmk, ctx.ap_mac, ctx.sta_mac, ctx.anonce, ctx.snonce);
-            if hmac_sha256(&ptk256[..16], ctx.zeroed_eapol)[..16] == *ctx.rx_mic {
-                return Some(split_tk128(&ptk256));
+            zeroize_slice(&mut ptk);
+            let mut ptk256 =
+                derive_ptk_sha256(pmk, ctx.ap_mac, ctx.sta_mac, ctx.anonce, ctx.snonce);
+            let mut tag2 = hmac_sha256(&ptk256[..16], ctx.zeroed_eapol);
+            let ok2 = ct_eq(&tag2[..16], ctx.rx_mic);
+            zeroize_slice(&mut tag2);
+            if ok2 {
+                return Some(split_tk128(&mut ptk256));
             }
+            zeroize_slice(&mut ptk256);
             None
         }
     }
@@ -390,7 +443,7 @@ impl Wpa2Decryptor {
         let preserved: Vec<((MacAddr, MacAddr), SessionTk)> = self
             .manual_tk_order
             .iter()
-            .filter_map(|k| self.manual_tks.get(k).copied().map(|tk| (*k, tk)))
+            .filter_map(|k| self.manual_tks.get(k).cloned().map(|tk| (*k, tk)))
             .collect();
         for (key, tk) in preserved {
             self.insert_active_tk(key, tk);
@@ -479,12 +532,16 @@ impl Wpa2Decryptor {
 
     /// Adds a pre-derived 32-byte (64-hex-char) PMK directly (supports WPA3-SAE / 802.1X sessions).
     pub fn add_pmk_hex(&mut self, label: &str, hex_pmk: &str) -> bool {
-        let Some(bytes) = parse_hex_bytes(hex_pmk) else {
+        let Some(mut bytes) = parse_hex_bytes(hex_pmk) else {
             return false;
         };
-        let Ok(pmk): Result<[u8; 32], _> = bytes.try_into() else {
+        if bytes.len() != 32 {
+            zeroize_slice(&mut bytes);
             return false;
-        };
+        }
+        let mut pmk = [0u8; 32];
+        pmk.copy_from_slice(&bytes);
+        zeroize_slice(&mut bytes);
         self.psks.push(ConfiguredPsk {
             ssid: label.to_owned(),
             pmk,
@@ -539,7 +596,7 @@ impl Wpa2Decryptor {
             &mut self.manual_tk_order,
             MAX_ACTIVE_EAPOL_TKS,
             key,
-            tk,
+            tk.clone(),
             |old| old.zeroize(),
         );
         self.insert_active_tk(key, tk);
@@ -656,7 +713,7 @@ impl Wpa2Decryptor {
             && key_mic
             && encr_key_data
             && ((key_pairwise && key_install) || (!key_pairwise && !key_install))
-            && let Some(pt_keys) = self.active_ptk_keys.get(&(ap_mac, sta_mac)).copied()
+            && let Some(pt_keys) = self.active_ptk_keys.get(&(ap_mac, sta_mac)).cloned()
         {
             // EAPOL Message 3 or Group Key M1 (AP -> STA): verify MIC with KCK, then unwrap GTK KDE.
             let rx_mic = &eapol[81..97];
@@ -713,17 +770,14 @@ impl Wpa2Decryptor {
         if sta.is_none() && (mpdu[4] & 0x01) != 0 {
             return None;
         }
-        if let (Some(bss), Some(s)) = (bssid, sta)
-            && let Some(tk) = self.active_tks.get(&(bss, s))
-            && let Some(pt) = tk.try_decrypt_mpdu(mpdu)
-        {
-            return Some(pt);
+        if let (Some(bss), Some(s)) = (bssid, sta) {
+            return self
+                .active_tks
+                .get(&(bss, s))
+                .and_then(|tk| tk.try_decrypt_mpdu(mpdu));
         }
-        for (&(bss, s), tk) in &self.active_tks {
+        for (&(bss, _), tk) in &self.active_tks {
             if bssid.is_some_and(|fb| fb != bss) {
-                continue;
-            }
-            if bssid == Some(bss) && sta == Some(s) {
                 continue;
             }
             if let Some(pt) = tk.try_decrypt_mpdu(mpdu) {
@@ -808,21 +862,21 @@ impl Wpa2Decryptor {
         }
 
         if !is_group_frame {
-            if let (Some(bss), Some(sta)) = (frame.bssid, frame.station_mac)
-                && let Some(tk) = self.active_tks.get(&(bss, sta))
-                && let Some((pt, cipher)) = tk.try_decrypt_mpdu_with_cipher(mpdu)
-            {
-                let summary = format_summary(&pt);
-                return Some((pt, summary, cipher));
-            }
-
-            for ((bss, sta), tk) in &self.active_tks {
-                if frame.bssid.is_none_or(|fb| fb == *bss)
-                    && !(frame.bssid == Some(*bss) && frame.station_mac == Some(*sta))
+            if let (Some(bss), Some(sta)) = (frame.bssid, frame.station_mac) {
+                if let Some(tk) = self.active_tks.get(&(bss, sta))
                     && let Some((pt, cipher)) = tk.try_decrypt_mpdu_with_cipher(mpdu)
                 {
                     let summary = format_summary(&pt);
                     return Some((pt, summary, cipher));
+                }
+            } else {
+                for ((bss, _), tk) in &self.active_tks {
+                    if frame.bssid.is_none_or(|fb| fb == *bss)
+                        && let Some((pt, cipher)) = tk.try_decrypt_mpdu_with_cipher(mpdu)
+                    {
+                        let summary = format_summary(&pt);
+                        return Some((pt, summary, cipher));
+                    }
                 }
             }
         }

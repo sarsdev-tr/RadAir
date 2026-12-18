@@ -41,6 +41,10 @@ The table below reflects the output of `python3 scripts/license_audit.py --markd
 - Used by `egui`/`eframe` when compiled with the `gui` feature (`radair` binary only; omitted from GUI-free `radair-sensor` builds via `--no-default-features`).
 - Embeds unmodified fallback font files licensed under the SIL Open Font License 1.1 (`OFL-1.1`) and the Ubuntu Font Licence 1.0.
 
+### `IBM Plex` Sans & Mono (`assets/fonts/*.ttf`, `OFL-1.1`)
+- Embedded directly into the `radair` GUI binary (`IBMPlexSans-Regular.ttf`, `IBMPlexSans-SemiBold.ttf`, `IBMPlexMono-Regular.ttf`) under the SIL Open Font License 1.1 (`OFL-1.1`, Copyright IBM Corp.).
+- Used across menus, controls, tables, and monospace RF telemetry readouts; omitted from GUI-free `radair-sensor` builds.
+
 ### IEEE MA-L, MA-M, and MA-S OUI registry (`assets/oui_core.tsv`, `assets/oui_compact.bin`)
 - Derived from public IEEE Registration Authority MA-L, MA-M, and MA-S assignment records (`standards-oui.ieee.org`) with curated Wi-Fi vendor short names in `crates/wifi-oui`.
 

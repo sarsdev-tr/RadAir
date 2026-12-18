@@ -7,7 +7,7 @@ use crate::state::{RadAirState, SelectedEntity};
 use crate::theme::ThemeTokens;
 use crate::ui::help_text::{MetricHelpKey, help_text};
 use crate::ui::widgets::{
-    compact_copy_button, copy_text_with_notice, explain_banner, industrial_button,
+    copy_text_with_notice, explain_banner, hover_copy_icon_button, industrial_button,
     status_dot_label, weighted_row,
 };
 
@@ -59,9 +59,9 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     });
     ui.add_space(6.0);
 
-    egui::Frame::new()
-        .fill(ThemeTokens::BG_ELEVATED)
-        .stroke(Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE))
+    let hdr_resp = egui::Frame::new()
+        .fill(ThemeTokens::BG_CANVAS)
+        .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::ZERO)
         .inner_margin(Margin::symmetric(8, 5))
         .show(ui, |ui| {
@@ -150,7 +150,13 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                 }
                 _ => {}
             });
-        });
+        })
+        .response;
+    ui.painter().hline(
+        hdr_resp.rect.x_range(),
+        hdr_resp.rect.bottom(),
+        Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE),
+    );
 
     let keys: &[wifi_core::VendorIeKey] = state
         .cached_vendor_ie_keys
@@ -163,7 +169,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
     egui::ScrollArea::vertical()
         .id_salt("vendor_ie_scroll")
         .auto_shrink([false, false])
-        .show_rows(ui, 46.0, keys.len(), |ui, row_range| {
+        .show_rows(ui, 40.0, keys.len(), |ui, row_range| {
             for vis_idx in row_range {
                 let Some(&key) = keys.get(vis_idx) else {
                     continue;
@@ -180,34 +186,32 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                     matches!(*selected_entity, SelectedEntity::VendorIe(k) if k == key);
                 let row_rect = egui::Rect::from_min_size(
                     ui.cursor().min,
-                    egui::vec2(ui.available_width(), 46.0),
+                    egui::vec2(ui.available_width(), 40.0),
                 );
                 let resp = ui.interact(
                     row_rect,
                     ui.make_persistent_id(("vendor_ie_row", key)),
                     Sense::click(),
                 );
+                let row_hovered = resp.hovered();
                 let fill = if is_selected {
                     ThemeTokens::ACCENT_PRIMARY.gamma_multiply(0.14)
-                } else if resp.hovered() {
+                } else if row_hovered {
                     ThemeTokens::BG_HOVER
-                } else {
+                } else if vis_idx % 2 == 1 {
                     ThemeTokens::BG_PANEL
-                };
-                let border = if is_selected {
-                    ThemeTokens::BORDER_FOCUS
                 } else {
-                    ThemeTokens::BORDER_HAIRLINE
+                    ThemeTokens::BG_CANVAS
                 };
 
-                egui::Frame::new()
+                let frame_resp = egui::Frame::new()
                     .fill(fill)
-                    .stroke(Stroke::new(1.0_f32, border))
+                    .stroke(Stroke::NONE)
                     .corner_radius(CornerRadius::ZERO)
-                    .inner_margin(Margin::symmetric(8, 4))
+                    .inner_margin(Margin::symmetric(8, 3))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        weighted_row(ui, 38.0, &VENDOR_COL_WEIGHTS, |idx, col_ui| match idx {
+                        weighted_row(ui, 34.0, &VENDOR_COL_WEIGHTS, |idx, col_ui| match idx {
                             0 => {
                                 if rec.has_mutating_bytes() {
                                     status_dot_label(
@@ -224,7 +228,12 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                                     )
                                     .on_hover_text("Unrecognized Vendor-IE signature");
                                 } else {
-                                    status_dot_label(col_ui, "Static", ThemeTokens::TEXT_MUTED)
+                                    col_ui
+                                        .label(
+                                            RichText::new("Static")
+                                                .size(11.0)
+                                                .color(ThemeTokens::TEXT_MUTED),
+                                        )
                                         .on_hover_text("Identical bytes observed across frames");
                                 }
                             }
@@ -249,7 +258,11 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                                             .truncate(),
                                         )
                                         .on_hover_text(&bssid_str);
-                                        if compact_copy_button(ui, "Copy BSSID to clipboard") {
+                                        if hover_copy_icon_button(
+                                            ui,
+                                            row_hovered,
+                                            "Copy BSSID to clipboard",
+                                        ) {
                                             copy_action = Some(("BSSID", bssid_str.clone()));
                                         }
                                     });
@@ -279,7 +292,11 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                                             )
                                             .truncate(),
                                         );
-                                        if compact_copy_button(ui, "Copy OUI prefix to clipboard") {
+                                        if hover_copy_icon_button(
+                                            ui,
+                                            row_hovered,
+                                            "Copy OUI prefix to clipboard",
+                                        ) {
                                             copy_action = Some(("OUI", oui_hex.clone()));
                                         }
                                     });
@@ -326,10 +343,14 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                                 });
                             }
                             4 => {
-                                let len_text = format!(
-                                    "{}x  ({}..={} B)",
-                                    rec.seen_count, rec.min_len, rec.max_len
-                                );
+                                let len_text = if rec.min_len == rec.max_len {
+                                    format!("{}x ({} B)", rec.seen_count, rec.min_len)
+                                } else {
+                                    format!(
+                                        "{}x ({}-{} B)",
+                                        rec.seen_count, rec.min_len, rec.max_len
+                                    )
+                                };
                                 col_ui
                                     .add(
                                         egui::Label::new(
@@ -361,7 +382,13 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                                 let summary = if !rec.ascii_strings.is_empty() {
                                     format!("ASCII: {}", rec.ascii_strings.join(", "))
                                 } else if rec.has_mutating_bytes() {
-                                    format!("Mutating offsets: {:?}", rec.mutating_offsets())
+                                    let offsets = rec
+                                        .mutating_offsets()
+                                        .iter()
+                                        .map(|o| o.to_string())
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    format!("Mutating bytes: {offsets}")
                                 } else if !rec.fields.is_empty() {
                                     rec.fields
                                         .iter()
@@ -386,7 +413,18 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                             }
                             _ => {}
                         });
-                    });
+                    })
+                    .response;
+                if is_selected {
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_max(
+                            frame_resp.rect.min,
+                            egui::pos2(frame_resp.rect.min.x + 2.0, frame_resp.rect.max.y),
+                        ),
+                        CornerRadius::ZERO,
+                        ThemeTokens::ACCENT_PRIMARY,
+                    );
+                }
 
                 let vendor_name_copy = rec.vendor_name.clone();
                 resp.context_menu(|ui| {

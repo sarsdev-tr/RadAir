@@ -15,7 +15,19 @@ fn print_help() {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = match std::env::args_os()
+        .map(|os| os.into_string())
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(v) => v,
+        Err(bad) => {
+            eprintln!(
+                "radair-sensor error: non-UTF-8 command-line argument '{}'",
+                bad.to_string_lossy()
+            );
+            std::process::exit(2);
+        }
+    };
     if let Some(sub) = args.get(1).map(String::as_str)
         && args[2..].iter().any(|a| a == "-h" || a == "--help")
         && let Some(help) = sensor::subcommand_help("radair-sensor", sub)

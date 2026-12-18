@@ -149,6 +149,17 @@ fn apply_counter_savings(c: &mut AirtimeCounters, cfg: &WhatIfConfig) -> u64 {
         c.legacy_11b_mgmt_airtime_us = c.legacy_11b_mgmt_airtime_us.saturating_sub(b11_saved);
         c.legacy_11b_airtime_us = c.legacy_11b_airtime_us.saturating_sub(b11_saved);
         c.legacy_11b_packets = c.legacy_11b_packets.saturating_sub(b11_pkt_saved);
+        // Keep retry counters bounded by remaining packet/airtime totals when retried beacons are reduced.
+        c.retry_count = c.retry_count.min(c.packet_count);
+        c.retry_airtime_us = c.retry_airtime_us.min(c.total_airtime_us);
+        c.mgmt_retry_airtime_us = c
+            .mgmt_retry_airtime_us
+            .min(c.retry_airtime_us)
+            .min(c.mgmt_airtime_us);
+        c.ctrl_retry_airtime_us = c
+            .ctrl_retry_airtime_us
+            .min(c.retry_airtime_us)
+            .min(c.ctrl_airtime_us);
     }
 
     // 2. Disabling 802.11b (1-11 Mbps) -> 12 Mbps OFDM minimum, scaling retry & frame-kind pools accurately
@@ -227,10 +238,12 @@ fn apply_counter_savings(c: &mut AirtimeCounters, cfg: &WhatIfConfig) -> u64 {
     }
 
     // 3. Capping excessive retransmission rate across actual retry pools (Data / Mgmt / Ctrl)
-    if let Some(cap) = cfg.retry_cap_pct {
-        let cap = cap.clamp(0.0, 100.0);
+    if let Some(raw_cap) = cfg.retry_cap_pct
+        && raw_cap.is_finite()
+    {
+        let cap = raw_cap.clamp(0.0, 100.0);
         let cur_retry = c.retry_pct();
-        if cur_retry > cap && cur_retry > 0.0 {
+        if cap < 100.0 && cur_retry > cap && cur_retry > 0.0 {
             let non_retries = c.packet_count.saturating_sub(c.retry_count);
             let cap = f64::from(cap);
             let retained = (non_retries as f64 * cap / (100.0 - cap)).floor() as u64;
@@ -388,7 +401,9 @@ pub fn simulate_what_if(tree: &NodeTree, cfg: &WhatIfConfig) -> WhatIfResult {
             }
         }
         let mut ch_unattributed = ch.counters.saturating_sub_counters(&pre_bssids_sum);
-        let _ = apply_counter_savings(&mut ch_unattributed, cfg);
+        if !sim_tree.filtered {
+            let _ = apply_counter_savings(&mut ch_unattributed, cfg);
+        }
 
         let mut sim_ch_counters = ch_unattributed;
         for ap in &mut ch.physical_aps {
@@ -536,6 +551,17 @@ pub fn bootstrap_what_if_interval(
     cfg: &WhatIfConfig,
     point_reduction_pct: f32,
 ) -> (f32, f32) {
+    bootstrap_what_if_interval_for_tree(buckets, quality, cfg, point_reduction_pct, None)
+}
+
+/// Computes a deterministic bootstrap interval scoped to `scope_tree` when a filter is active.
+pub fn bootstrap_what_if_interval_for_tree(
+    buckets: &[&PacketTimeBucket],
+    quality: &MeasurementQualitySummary,
+    cfg: &WhatIfConfig,
+    point_reduction_pct: f32,
+    scope_tree: Option<&NodeTree>,
+) -> (f32, f32) {
     if !cfg.is_active() {
         return (0.0, 0.0);
     }
@@ -545,6 +571,25 @@ pub fn bootstrap_what_if_interval(
             + (100.0 - quality.coverage_pct) * 0.03);
     let unc_margin_pp = unc_margin_pp.max(0.25);
 
+    let scoped = scope_tree.filter(|t| t.filtered);
+    let scoped_channels: Vec<(Band, u8)> = scoped
+        .map(|t| t.channels.iter().map(|c| (c.band, c.channel)).collect())
+        .unwrap_or_default();
+    let scoped_bssids: Vec<(Band, u8, MacAddr)> = scoped
+        .map(|t| {
+            t.channels
+                .iter()
+                .flat_map(|c| {
+                    c.physical_aps.iter().flat_map(move |ap| {
+                        ap.bssids
+                            .iter()
+                            .map(move |b| (c.band, c.channel, b.meta.bssid))
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     let (boot_lo, boot_hi) = if buckets.len() >= 2 {
         const BOOT_ITERS: usize = 200;
         let mut seed: u64 = 0x5241_4441_4952_2026;
@@ -552,6 +597,7 @@ pub fn bootstrap_what_if_interval(
         let mut samples = Vec::with_capacity(BOOT_ITERS);
         for _ in 0..BOOT_ITERS {
             let mut sum = AirtimeCounters::default();
+            let mut base_total = 0u64;
             for _ in 0..n {
                 seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
                 let mut z = seed;
@@ -559,9 +605,29 @@ pub fn bootstrap_what_if_interval(
                 z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
                 z ^= z >> 31;
                 let idx = (z as usize) % n;
-                sum.merge_from(&buckets[idx].totals);
+                let bucket = buckets[idx];
+                if scoped.is_some() {
+                    for key in &scoped_bssids {
+                        if let Some(c) = bucket.by_channel_bssid.get(key) {
+                            sum.merge_from(c);
+                        }
+                    }
+                    let mut ch_base = 0u64;
+                    for key in &scoped_channels {
+                        if let Some(c) = bucket.by_channel.get(key) {
+                            ch_base = ch_base.saturating_add(c.total_airtime_us);
+                        }
+                    }
+                    base_total = base_total.saturating_add(ch_base.max(sum.total_airtime_us));
+                } else {
+                    sum.merge_from(&bucket.totals);
+                }
             }
-            let base = sum.total_airtime_us;
+            let base = if scoped.is_some() {
+                base_total.max(sum.total_airtime_us)
+            } else {
+                sum.total_airtime_us
+            };
             let saved = apply_counter_savings(&mut sum, cfg);
             let pct = if base > 0 {
                 ((saved as f64 / base as f64) * 100.0) as f32
@@ -625,8 +691,13 @@ impl WhatIfScenarioReport {
     ) -> Self {
         let mut res = simulate_what_if(&snap.tree, &cfg);
         let buckets = store.buckets_in_range(start_rel_us, end_rel_us);
-        let (ci_low, ci_high) =
-            bootstrap_what_if_interval(&buckets, &snap.quality, &cfg, res.overall_reduction_pct);
+        let (ci_low, ci_high) = bootstrap_what_if_interval_for_tree(
+            &buckets,
+            &snap.quality,
+            &cfg,
+            res.overall_reduction_pct,
+            Some(&snap.tree),
+        );
         res.ci_low_pct = ci_low;
         res.ci_high_pct = ci_high;
 
@@ -769,10 +840,13 @@ impl WhatIfScenarioReport {
                 .get("retry_cap_pct")
                 .and_then(JsonVal::as_f64)
                 .map(|n| n as f32),
-            beacon_interval_multiplier: cfg_v
-                .get("beacon_interval_multiplier")
-                .and_then(JsonVal::as_u64)
-                .unwrap_or(1) as u8,
+            beacon_interval_multiplier: u8::try_from(
+                cfg_v
+                    .get("beacon_interval_multiplier")
+                    .and_then(JsonVal::as_u64)
+                    .unwrap_or(1),
+            )
+            .map_err(|_| String::from("Invalid beacon_interval_multiplier out of u8 range."))?,
         };
         let provenance = root
             .get("provenance")
@@ -801,7 +875,10 @@ impl WhatIfScenarioReport {
             for item in arr {
                 channels.push(WhatIfChannelDelta {
                     band: parse_band(item.get("band").and_then(JsonVal::as_str).unwrap_or("")),
-                    channel: item.get("channel").and_then(JsonVal::as_u64).unwrap_or(0) as u8,
+                    channel: u8::try_from(
+                        item.get("channel").and_then(JsonVal::as_u64).unwrap_or(0),
+                    )
+                    .map_err(|_| String::from("Invalid channel value out of u8 range."))?,
                     baseline_airtime_us: item
                         .get("baseline_airtime_us")
                         .and_then(JsonVal::as_u64)
@@ -835,7 +912,10 @@ impl WhatIfScenarioReport {
             for item in arr {
                 bssids.push(WhatIfBssidDelta {
                     band: parse_band(item.get("band").and_then(JsonVal::as_str).unwrap_or("")),
-                    channel: item.get("channel").and_then(JsonVal::as_u64).unwrap_or(0) as u8,
+                    channel: u8::try_from(
+                        item.get("channel").and_then(JsonVal::as_u64).unwrap_or(0),
+                    )
+                    .map_err(|_| String::from("Invalid channel value out of u8 range."))?,
                     bssid: item
                         .get("bssid")
                         .and_then(JsonVal::as_str)
@@ -879,7 +959,10 @@ impl WhatIfScenarioReport {
             for item in arr {
                 clients.push(WhatIfClientDelta {
                     band: parse_band(item.get("band").and_then(JsonVal::as_str).unwrap_or("")),
-                    channel: item.get("channel").and_then(JsonVal::as_u64).unwrap_or(0) as u8,
+                    channel: u8::try_from(
+                        item.get("channel").and_then(JsonVal::as_u64).unwrap_or(0),
+                    )
+                    .map_err(|_| String::from("Invalid channel value out of u8 range."))?,
                     bssid: item
                         .get("bssid")
                         .and_then(JsonVal::as_str)
@@ -1022,8 +1105,8 @@ fn extract_util_maps(
 }
 
 fn normalized_pred_util(
+    before_u: f32,
     pred_after_us: u64,
-    pred_saved_us: u64,
     pred_after_pct: f32,
     pred_saved_pct: f32,
     denom_us: Option<u64>,
@@ -1032,7 +1115,7 @@ fn normalized_pred_util(
         && d > 0
     {
         let after_u = ((pred_after_us as f64 / d as f64) * 100.0).min(100.0) as f32;
-        let saved_u = ((pred_saved_us as f64 / d as f64) * 100.0).min(100.0) as f32;
+        let saved_u = (before_u - after_u).max(0.0);
         (after_u, saved_u)
     } else {
         (pred_after_pct, pred_saved_pct)
@@ -1090,8 +1173,8 @@ pub fn validate_what_if_before_after(
             .unwrap_or(pred.baseline_util_pct);
         let after_u = a_ch.get(&(pred.band, pred.channel)).copied().unwrap_or(0.0);
         let (pred_after_u, pred_sav_u) = normalized_pred_util(
+            before_u,
             pred.simulated_airtime_us,
-            pred.saved_airtime_us,
             pred.simulated_util_pct,
             pred.saved_util_pct,
             b_denoms.get(&(pred.band, pred.channel)).copied(),
@@ -1129,8 +1212,8 @@ pub fn validate_what_if_before_after(
             .get(&(pred.band, pred.channel, pred_mac.clone()))
             .map_or(0.0, |(_, u)| *u);
         let (pred_after_u, pred_sav_u) = normalized_pred_util(
+            before_u,
             pred.simulated_airtime_us,
-            pred.saved_airtime_us,
             pred.simulated_util_pct,
             pred.saved_util_pct,
             b_denoms.get(&(pred.band, pred.channel)).copied(),
@@ -1166,8 +1249,8 @@ pub fn validate_what_if_before_after(
             .copied()
             .unwrap_or(0.0);
         let (pred_after_u, pred_sav_u) = normalized_pred_util(
+            before_u,
             pred.simulated_airtime_us,
-            pred.saved_airtime_us,
             pred.simulated_util_pct,
             pred.saved_util_pct,
             b_denoms.get(&(pred.band, pred.channel)).copied(),
@@ -1554,5 +1637,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn retried_beacon_reduction_clamps_retries_and_skips_100pct_cap_nan() {
+        let mut c = AirtimeCounters {
+            packet_count: 10,
+            beacon_count: 10,
+            retry_count: 10,
+            total_airtime_us: 10_000,
+            mgmt_airtime_us: 10_000,
+            beacon_airtime_us: 10_000,
+            retry_airtime_us: 10_000,
+            mgmt_retry_airtime_us: 10_000,
+            ..Default::default()
+        };
+        let cfg = WhatIfConfig {
+            disable_11b_rates: false,
+            retry_cap_pct: Some(100.0),
+            beacon_interval_multiplier: 2,
+        };
+        let saved = apply_counter_savings(&mut c, &cfg);
+        assert_eq!(saved, 5_000);
+        assert_eq!(c.packet_count, 5);
+        assert_eq!(c.retry_count, 5);
+        assert_eq!(c.total_airtime_us, 5_000);
+        assert_eq!(c.retry_airtime_us, 5_000);
+        assert!((c.retry_pct() - 100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn saturated_channel_validate_uses_clamped_before_after_delta() {
+        let (after_u, saved_u) = normalized_pred_util(100.0, 900_000, 90.0, 30.0, Some(1_000_000));
+        assert!((after_u - 90.0).abs() < 0.01);
+        assert!((saved_u - 10.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn from_json_rejects_u8_overflow_values() {
+        let bad_mult = r#"{"config":{"disable_11b_rates":false,"beacon_interval_multiplier":256},"channels":[],"bssids":[],"clients":[]}"#;
+        assert!(WhatIfScenarioReport::from_json(bad_mult).is_err());
+
+        let bad_ch = r#"{"config":{"disable_11b_rates":false,"beacon_interval_multiplier":1},"channels":[{"band":"5 GHz","channel":292,"baseline_airtime_us":1,"simulated_airtime_us":1,"baseline_util_pct":0.0,"simulated_util_pct":0.0,"saved_airtime_us":0,"saved_util_pct":0.0}],"bssids":[],"clients":[]}"#;
+        assert!(WhatIfScenarioReport::from_json(bad_ch).is_err());
     }
 }

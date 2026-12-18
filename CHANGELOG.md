@@ -4,6 +4,46 @@ All notable changes to RadAir are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-18
+
+### Highlights
+
+- Long sensor replays write finished intervals straight to the daily log instead of holding every window in memory.
+- PCAPNG readers check block sizes and interface table limits before allocating memory for incoming packets.
+- Privileged Linux and macOS capture helpers run fixed system binaries, and 32-bit Linux captures probe the `libpcap` header layout once on load.
+- In-memory WPA keys and masked desktop passphrases wipe on clear and drop, and `--anonymize-macs` rejects blank keys.
+- Desktop UI embeds IBM Plex fonts with a Golden Ratio OKLCH dark palette, borderless zebra tables, hover-only copy buttons, smooth Spectrum RF envelopes, and live-verified layouts at `1440x860` and `1024x640`.
+
+### Changed
+
+- `radair sensor --replay` streams completed interval summaries straight to disk and stops once it reaches `--max-intervals`.
+- Config and OUI loaders require regular files, cap sizes at `1 MiB` for `config.toml` and `16 MiB` for OUI tables, deduplicate recent trace paths, and save configs atomically via `tempfile` and `sync_all`.
+- Desktop UI embeds IBM Plex Sans Regular, SemiBold, and Mono (`OFL-1.1`) before the first frame renders and replaces boxy grid lines with flat tonal panels, underline Inspector tabs, segmented view controls, and zebra rows.
+- Painter-drawn vector icons replace missing chevron glyphs, copy icons appear only on hover, and chart tooltips wait briefly and anchor near the cursor tip.
+- The treemap KPI strip and alert bar use single tonal bands with an interactive `+N more` filter popover, dominant treemap tiles (`>= 85%`) show borderless inline child shares, and the 1s timeline scales to bucket capacity with a 50% midline hairline.
+- Inspector key-value rows align to a fixed `116 px` key column, and the Vendor-IE matrix sorts mutating streams first with formatted byte offset lists.
+- Spectrum View draws 16-segment raised-cosine RF curves with a live crosshair, stacked unexplained-occupancy bars, and spaced `Min / Avg / Max` RSSI sparklines.
+- The filter bar adds operator autocomplete and recent history, the dissector prints active frame flags only, and the 18-image gallery in `docs/screenshots/` reflects the `v0.5.0` release UI.
+- Desktop views cache protocol trees, decoded frames, and overlap rows while capping overlapping Spectrum labels at 40; `radair frames --filter` skips extra string cloning; and CLI flag parsing reads `OsString` values directly.
+
+### Fixed
+
+- Checked PCAPNG block bounds and capped cumulative interface descriptions at `512 KiB` per section before copying packets.
+- Fixed dwell overlap clamping, saturating channel totals, What-If retry clamping, and filtered-slice `unattributed` exclusion.
+- Corrected `11v`/`11k` roaming order, truncated-IE width locks, exclusive `rssi>`/`rssi<` bounds, Legacy OFDM overflow guards, and JSON channel range checks.
+- Probed the 32-bit Linux `libpcap` `time_t` layout at startup, switched root checks to `geteuid()`, isolated `capture-multi` stop flags, and returned tail read errors during hashing.
+- Passed the interface to macOS `airport -z`, added `dev` to Linux link resets, and required FIFOs for remote pipes.
+- Skipped out-of-range timestamps in `radair trend`, locked `--capture-worker` to the first argument, flushed filters before diffs and exports, reported dropped packet counts in JSON reports, and surfaced final ring-writer flush errors.
+- Separated Info findings from Warn counts, auto-cleared copy notices after 4 seconds, dismissed modals on backdrop click, and disabled label-text click interception on `Networks` BSSID rows so row clicks always open the Inspector.
+- Humanized inferred coverage labels, fixed KPI right-to-left alert ordering, and removed non-test `.unwrap()` and `.expect()` calls from UI and state code.
+
+### Security
+
+- Wiped intermediate hash, PBKDF2, key-derivation, AES key-wrap, and CCMP buffers along with `SessionPtKeys`, `SessionTk`, and the masked GUI passphrase field (`Drop`).
+- Checked authentication tags and unwrapped keys in constant time and skipped sibling-key brute-forcing when a station MAC is known.
+- Rejected empty or whitespace `--anonymize-macs` keys and masked hyphen-delimited and adjacent-hex 6-octet MAC addresses while keeping 8-octet EUI-64 strings intact.
+- Added `O_NOFOLLOW`, open-handle file verification, `& 0o777` Unix permission masking, `sync_all()`, and Windows read-only target rejection in the shared output writer.
+
 ## [0.4.7] - 2026-11-30
 
 ### Highlights
@@ -88,7 +128,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Fixed
 
-- Tightened `sudo_list_grants_nopass_for_exe` and removed the `sudo -n true` shortcut in `crates/wifi-capture/src/live.rs` so unrelated `NOPASSWD` rules or `(rootless)` entries fall back to `pkexec`.
+- Restricted `sudo_list_grants_nopass_for_exe` and removed the `sudo -n true` shortcut in `crates/wifi-capture/src/live.rs` so unrelated `NOPASSWD` rules or `(rootless)` entries fall back to `pkexec`.
 - Selected valid HT40 extension sidebands and reported Linux width fallbacks accurately in `crates/wifi-capture/src/radio_linux.rs`, `live.rs`, and `remote.rs`.
 - Drained buffered libpcap packets before polling in `crates/wifi-capture/src/live.rs` to reduce per-packet `poll()` overhead on macOS BPF and Linux.
 - Preserved the `1200ms` SSH teardown wait during active traffic, isolated remote `iw` hopper output, replaced the EOF watchdog with a shell reader, and surfaced per-sensor errors in `run_multi_remote_sensor_capture` (`crates/wifi-capture/src/remote.rs`, covered by `multi_remote_sensor_reports_partial_failure_while_keeping_live_stream`).
@@ -116,7 +156,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Highlights
 - Fixed remote SSH capture sessions closing immediately after launch so `ssh://` sensors keep streaming until stopped and tear down `tcpdump` cleanly once stdin closes.
 - Fixed WPA2 filter decryption skipping unnecessary pairwise key scans on multicast traffic, aligned `scripts/compare_reference.py` QBSS comparisons by relative time and band, and smoothed first-click and short-viewport layouts in the packet dissector.
-- Tightened `sudoers` `NOPASSWD: ALL` negation handling, excluded non-LAA `Unknown`-security APs from mixed Evil-Twin alerts, cached critical BSSIDs per snapshot, and hardened Debian and changelog release packaging.
+- Restricted `sudoers` `NOPASSWD: ALL` negation handling, excluded non-LAA `Unknown`-security APs from mixed Evil-Twin alerts, cached critical BSSIDs per snapshot, and updated Debian and changelog release packaging.
 - Refreshed the fullscreen `1920x1080` `About RadAir` screenshot (`docs/screenshots/17_modal_about_license.png`) for `v0.4.2`.
 
 ### Changed
@@ -155,7 +195,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Added `40 MHz` VHT rate entries and removed the `8`-stream cap on `16`-stream EHT airtime lookups in `crates/wifi-core/src/mcs_table.rs`, ignored `SecurityLevel::Unknown` in WIDS security mismatch detection, kept channel `0` APs in `NodeTree`, and preserved confirmed security status on truncated IEs.
 - Fixed `anonymize_macs_in_text` octet boundaries so 8-octet EUI-64 strings remain intact, anonymized `filter_dsl` provenance and report exports under `--anonymize-macs`, and stripped query parameters from single-stream remote capture labels.
 - Restricted passive EAPOL decryption checks in `wifi-core::crypto_wpa` to unicast data MPDUs (`<= 1024` bytes) and avoided redundant multicast key brute-force retries.
-- Added a stdin-EOF watchdog and down-before-managed teardown to SSH remote sessions (`remote.rs`), initialized `Notice` timers on capture startup, checked `phy80211 || wireless` in `radio_linux.rs`, tightened `sudoers` `NOPASSWD`/`PASSWD` negation rules, preserved ring pruning state across restarts, and validated `fixed:` channel arguments.
+- Added a stdin-EOF watchdog and down-before-managed teardown to SSH remote sessions (`remote.rs`), initialized `Notice` timers on capture startup, checked `phy80211 || wireless` in `radio_linux.rs`, updated `sudoers` `NOPASSWD`/`PASSWD` negation rules, preserved ring pruning state across restarts, and validated `fixed:` channel arguments.
 - Fixed `radair frames` `sec:weak` filter evaluation, enforced strict filter validation in `load_state_sync` and `execute_frames_to_writer`, guarded metadata pre-reads on regular files, and subtracted `recorded_s` for live sensor window start timestamps.
 - Fixed `show_remote_modal` reopening after submit, added `pending_refresh` flushing without bypassing filter debounces in `worker.rs`, switched `PacketDecryptCache` to `abs_pkt_idx`, tracked prior-frame text focus before `Esc` clearing, separated alert pills by band, binned RSSI sparklines across pixels, and fixed `1024x640` panel heights and QoS/`+HTC` header span offsets in `packets_view.rs` and `spectrum_view.rs`.
 - Updated `packaging/radair-sensor.service` (`ExecStart=/usr/bin/radair-sensor` with `${RADAIR_SENSOR_*}` defaults) and `.github/workflows/release.yml` (`hicolor/512x512/apps`).
@@ -273,7 +313,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Highlights
 - Added continuous headless sensor telemetry (`radair sensor`) with automatic daily JSONL rotation and `--max-days` log pruning, plus Windows embedded application icons and inline PCAPNG file metadata delivery.
 - Separated A-MPDU preamble tracking per band/channel and made GUI capture worker shutdown non-blocking so switching adapters or closing captures stays responsive.
-- Hardened Windows, macOS, and Linux live capture edge cases, PcapNG interface bounds, and CLI exit code validation.
+- Fixed Windows, macOS, and Linux live capture edge cases, PcapNG interface bounds, and CLI exit code validation.
 
 ### Added
 - Pure-Rust Windows resource script `crates/radair/build.rs` embedding `assets/radair.ico` on `windows` + `msvc` builds.
@@ -303,7 +343,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Highlights
 - Added a standalone `cargo-fuzz` harness and seeded adversarial smoke tests running on every workspace test pass.
 - Upgraded application icons to `512x512` PNG and multi-resolution ICO, and added `SECURITY.md` plus GitHub issue/PR templates.
-- Hardened volatile cryptographic key zeroization and automatic `Drop` cleanup in `Wpa2Decryptor`.
+- Improved volatile cryptographic key zeroization and automatic `Drop` cleanup in `Wpa2Decryptor`.
 
 ### Added
 - Four standalone fuzz targets (`fuzz_radiotap_ieee80211`, `fuzz_pcap_ingest`, `fuzz_filter_json`, `fuzz_wpa_decrypt`) with an isolated workspace manifest in `fuzz/` and `fuzz/README.md`.
@@ -317,14 +357,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Upgraded `assets/radair_icon.png` to `512x512` RGBA PNG and `assets/radair.ico` to multi-resolution ICO (`16`, `32`, `48`, `64`, `128`, `256`).
 
 ### Security
-- Hardened `zeroize_slice` with `core::ptr::write_volatile` and a `SeqCst` compiler fence, implemented `Drop` on `Wpa2Decryptor`, and documented the offline/passive AES S-box model.
+- Switched `zeroize_slice` to `core::ptr::write_volatile` and a `SeqCst` compiler fence, implemented `Drop` on `Wpa2Decryptor`, and documented the offline/passive AES S-box model.
 
 ## [0.1.1] - 2026-11-26
 
 ### Highlights
 - Fixed PcapNG timestamp scaling (`if_tsresol`), non-test `.unwrap()`/`.expect()`/`panic!()` paths, and VHT/HE/EHT airtime math across `wifi-core`.
 - Optimized WPA2/WPA3 decryption with stack-allocated SHA-1/HMAC-SHA1 buffers, precomputed AES round keys, and KeyID-indexed GTK lookup.
-- Hardened GUI filter negation, privilege boundaries, and SPDX boolean expression auditing.
+- Fixed GUI filter negation, privilege boundaries, and SPDX boolean expression auditing.
 
 ### Fixed
 - Fixed PcapNG `if_tsresol` scaling and time-slice boundaries, removed non-test `.unwrap()`/`.expect()`/`panic!()` paths, rewrote `json_min` string escaping in linear time, corrected VHT/HE/EHT rate and preamble math, fixed Radiotap FHSS alignment and MBSSID (`0x47`) / Non-Inheritance (`0xFF` ext `56`) parsing, calibrated WIDS / roaming exclusions, and fixed 95% bootstrap CI percentile indices in `wifi-core`.
@@ -359,6 +399,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Verified `127 / 127` workspace and golden tests, `383`-package `LICENSE AUDIT PASSED`, Linux `MT7612U` live monitor (`2.4 GHz` / `5 GHz` +DFS), `Kismet 2026.10.R1` process-tree benchmark, `86,591`-frame anonymized residential field traces with `tshark 4.2.2` calibration, macOS Apple M2 `11/11 PASS`, and Windows 11 `9/9 PASS` + passive fallback (`4,420` frames).
 - Physical `6 GHz` / `802.11ax` live capture (`MT7921AU`), multi-NIC concurrent arrays (`capture-multi`), physical OpenWrt `iw survey` correlation, and Raspberry Pi field deployment remain pending physical hardware availability.
 
+[0.5.0]: https://github.com/sarsdev-tr/RadAir/compare/v0.4.7...v0.5.0
 [0.4.7]: https://github.com/sarsdev-tr/RadAir/compare/v0.4.6...v0.4.7
 [0.4.6]: https://github.com/sarsdev-tr/RadAir/compare/v0.4.4...v0.4.6
 [0.4.4]: https://github.com/sarsdev-tr/RadAir/compare/v0.4.3...v0.4.4

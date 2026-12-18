@@ -28,7 +28,7 @@ use wifi_core::{
     AnalysisSnapshot, BUCKET_DURATION_US, Band, CaptureAnalyzer, FcsFilterMode, FilterQuery,
     FingerprintCluster, MacAddr, Observation, ObservationEngine, ObservationSeverity,
     PhysicalApKey, RfPolicyProfile, StationProfile, VendorIeKey, WhatIfConfig, WhatIfResult,
-    bootstrap_what_if_interval, simulate_what_if,
+    bootstrap_what_if_interval_for_tree, simulate_what_if,
 };
 
 use crate::config::RadAirConfig;
@@ -236,6 +236,8 @@ pub struct RadAirState {
     pub is_live_capturing: bool,
     pub is_stopping_live: bool,
     pub status_notice: Option<String>,
+    pub(crate) status_notice_last_text: Option<String>,
+    pub(crate) status_notice_set_at: Option<Instant>,
     pub show_filter_help: bool,
     pub show_about_modal: bool,
     pub show_wpa_modal: bool,
@@ -272,6 +274,7 @@ pub struct RadAirState {
     pub filter_dirty: bool,
     pub filter_dirty_since: Option<Instant>,
     pub filter_invalid_tokens: Vec<String>,
+    pub recent_filters: Vec<String>,
     pub focus_filter_next_frame: bool,
     pub(crate) esc_suppressed_by_focus: bool,
     pub wpa_key_revision: u64,
@@ -311,6 +314,7 @@ impl Drop for RadAirState {
             let _ = w.flush();
         }
         self.ring_writer = None;
+        wifi_core::crypto_wpa::zeroize_string(&mut self.wpa_psk_input);
     }
 }
 
@@ -341,14 +345,46 @@ impl RadAirState {
     fn init_with_config(config: RadAirConfig, discover_adapters: bool) -> Self {
         let mut analyzer = CaptureAnalyzer::new(FcsFilterMode::AcceptValidOnly);
         analyzer.policy = config.to_observation_policy();
+        let mut init_notice: Option<String> = None;
         if let Some(ref raw_path) = config.oui_override_path {
             let trimmed = raw_path.trim();
-            if !trimmed.is_empty()
-                && let Ok(tsv) = std::fs::read_to_string(trimmed)
-            {
-                let mut db = wifi_oui::OuiDatabase::embedded().clone();
-                db.merge_tsv(&tsv);
-                analyzer.set_oui_database(db);
+            if !trimmed.is_empty() {
+                const MAX_OUI_OVERRIDE_BYTES: u64 = 16 * 1024 * 1024;
+                let p = std::path::Path::new(trimmed);
+                let read_res = (|| -> std::io::Result<String> {
+                    use std::io::Read;
+                    let meta = p.metadata()?;
+                    if !meta.is_file() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "OUI override path is not a regular file",
+                        ));
+                    }
+                    let mut buf = String::new();
+                    let f = std::fs::File::open(p)?;
+                    f.take(MAX_OUI_OVERRIDE_BYTES + 1)
+                        .read_to_string(&mut buf)?;
+                    if buf.len() as u64 > MAX_OUI_OVERRIDE_BYTES {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "OUI override file exceeds 16 MiB limit",
+                        ));
+                    }
+                    Ok(buf)
+                })();
+                match read_res {
+                    Ok(tsv) => {
+                        let mut db = wifi_oui::OuiDatabase::embedded().clone();
+                        db.merge_tsv(&tsv);
+                        analyzer.set_oui_database(db);
+                    }
+                    Err(err) => {
+                        init_notice = Some(format!(
+                            "Could not load OUI override '{}': {err}",
+                            p.display()
+                        ));
+                    }
+                }
             }
         }
         let snapshot = analyzer.snapshot(None, None, &FilterQuery::default());
@@ -357,8 +393,9 @@ impl RadAirState {
             .saved_remote_sensors
             .first()
             .cloned()
-            .unwrap_or_else(|| String::from("tcp://127.0.0.1:5555"));
+            .unwrap_or_default();
 
+        let init_notice_set_at = init_notice.as_ref().map(|_| Instant::now());
         let mut state = Self {
             config,
             analyzer,
@@ -378,7 +415,9 @@ impl RadAirState {
             last_file_metadata: None,
             is_live_capturing: false,
             is_stopping_live: false,
-            status_notice: None,
+            status_notice: init_notice.clone(),
+            status_notice_last_text: init_notice,
+            status_notice_set_at: init_notice_set_at,
             show_filter_help: false,
             show_about_modal: false,
             show_wpa_modal: false,
@@ -413,6 +452,7 @@ impl RadAirState {
             filter_dirty: false,
             filter_dirty_since: None,
             filter_invalid_tokens: Vec::new(),
+            recent_filters: Vec::new(),
             focus_filter_next_frame: false,
             esc_suppressed_by_focus: false,
             wpa_key_revision: 0,
@@ -582,6 +622,9 @@ impl RadAirState {
 
     pub fn compare_against_file(&mut self, path: &std::path::Path) {
         self.cancel_diff_worker();
+        if self.filter_dirty {
+            self.rebuild_snapshot();
+        }
         let mut fallback_label = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -655,6 +698,9 @@ impl RadAirState {
     pub fn compare_against_sample(&mut self) {
         self.diff_target_path = None;
         self.cancel_diff_worker();
+        if self.filter_dirty {
+            self.rebuild_snapshot();
+        }
         let bytes = wifi_core::synth_pcap::generate_sample_pcapng_bytes();
         match wifi_core::extract_raw_packets_from_bytes(&bytes) {
             Ok(packets) => {
@@ -689,6 +735,12 @@ impl RadAirState {
     pub fn rebuild_snapshot(&mut self) {
         let query = FilterQuery::parse(&self.filter_text);
         self.filter_invalid_tokens = query.invalid_tokens.clone();
+        let trimmed_filter = self.filter_text.trim();
+        if !trimmed_filter.is_empty() && query.invalid_tokens.is_empty() {
+            self.recent_filters.retain(|f| f != trimmed_filter);
+            self.recent_filters.insert(0, trimmed_filter.to_owned());
+            self.recent_filters.truncate(8);
+        }
         self.snapshot =
             self.analyzer
                 .snapshot(self.time_range_start_us, self.time_range_end_us, &query);
@@ -796,11 +848,12 @@ impl RadAirState {
                     .analyzer
                     .store
                     .buckets_in_range(self.time_range_start_us, self.time_range_end_us);
-                let (lo, hi) = bootstrap_what_if_interval(
+                let (lo, hi) = bootstrap_what_if_interval_for_tree(
                     &buckets,
                     &self.snapshot.quality,
                     &self.what_if_config,
                     result.overall_reduction_pct,
+                    Some(&self.snapshot.tree),
                 );
                 result.ci_low_pct = lo;
                 result.ci_high_pct = hi;
@@ -843,8 +896,30 @@ impl RadAirState {
         self.filter_dirty_since = Some(Instant::now());
     }
 
-    /// Rebuilds the filtered snapshot once the debounce interval elapses; schedules a wakeup meanwhile.
+    /// Rebuilds the filtered snapshot once the debounce interval elapses and expires old notices.
     pub fn flush_debounced_filter(&mut self, ctx: &egui::Context) {
+        if self.status_notice != self.status_notice_last_text {
+            self.status_notice_last_text = self.status_notice.clone();
+            self.status_notice_set_at = self.status_notice.as_ref().map(|_| Instant::now());
+        }
+        if let Some(set_at) = self.status_notice_set_at
+            && self.status_notice.is_some()
+        {
+            let elapsed = set_at.elapsed();
+            const NOTICE_TTL: Duration = Duration::from_secs(4);
+            if elapsed >= NOTICE_TTL {
+                self.status_notice = None;
+                self.status_notice_last_text = None;
+                self.status_notice_set_at = None;
+            } else {
+                ctx.request_repaint_after(
+                    NOTICE_TTL
+                        .saturating_sub(elapsed)
+                        .min(Duration::from_millis(500)),
+                );
+            }
+        }
+
         let Some(since) = self.filter_dirty_since else {
             return;
         };
@@ -862,27 +937,31 @@ impl RadAirState {
     pub(crate) fn cached_matching_stations_and_clusters(
         &mut self,
     ) -> (&[StationProfile], &[FingerprintCluster]) {
+        static EMPTY_STATIONS: Vec<StationProfile> = Vec::new();
+        static EMPTY_CLUSTERS: Vec<FingerprintCluster> = Vec::new();
         let cache_hit = self.cached_station_clusters.as_ref().is_some_and(|c| {
             c.snapshot_epoch == self.snapshot_epoch && c.filter_text == self.filter_text
         });
         if !cache_hit {
             let stations = self.matching_stations();
             let clusters = self.matching_fingerprint_clusters();
-            self.cached_station_clusters = Some(StationClusterCache {
+            let cache = self.cached_station_clusters.insert(StationClusterCache {
                 snapshot_epoch: self.snapshot_epoch,
                 filter_text: self.filter_text.clone(),
                 stations,
                 clusters,
             });
+            return (&cache.stations, &cache.clusters);
         }
-        let cache = self
-            .cached_station_clusters
+        self.cached_station_clusters
             .as_ref()
-            .expect("station/cluster cache populated");
-        (&cache.stations, &cache.clusters)
+            .map_or((&EMPTY_STATIONS, &EMPTY_CLUSTERS), |c| {
+                (&c.stations, &c.clusters)
+            })
     }
 
     pub(crate) fn cached_alert_buckets(&mut self) -> &BTreeMap<u64, ObservationSeverity> {
+        static EMPTY_BUCKETS: BTreeMap<u64, ObservationSeverity> = BTreeMap::new();
         let policy_profile = self.analyzer.policy.profile;
         let cache_hit = self.cached_alert_buckets.as_ref().is_some_and(|c| {
             c.snapshot_epoch == self.snapshot_epoch && c.policy_profile == policy_profile
@@ -892,17 +971,16 @@ impl RadAirState {
                 .analyzer
                 .store
                 .all_alert_buckets_with_policy(&self.analyzer.policy);
-            self.cached_alert_buckets = Some(AlertBucketCache {
+            let cache = self.cached_alert_buckets.insert(AlertBucketCache {
                 snapshot_epoch: self.snapshot_epoch,
                 policy_profile,
                 buckets,
             });
+            return &cache.buckets;
         }
-        &self
-            .cached_alert_buckets
+        self.cached_alert_buckets
             .as_ref()
-            .expect("alert bucket cache populated")
-            .buckets
+            .map_or(&EMPTY_BUCKETS, |c| &c.buckets)
     }
 
     pub(crate) fn cached_decrypted_packet(
@@ -942,8 +1020,14 @@ impl RadAirState {
             .is_some_and(|c| c.snapshot_epoch == self.snapshot_epoch);
         if !cache_hit {
             let mut mutating_count = 0usize;
-            let keys: Vec<VendorIeKey> = self
-                .matching_vendor_ie_records()
+            let mut recs = self.matching_vendor_ie_records();
+            recs.sort_by(|a, b| {
+                b.has_mutating_bytes()
+                    .cmp(&a.has_mutating_bytes())
+                    .then_with(|| b.entropy_bits.total_cmp(&a.entropy_bits))
+                    .then_with(|| a.key.cmp(&b.key))
+            });
+            let keys: Vec<VendorIeKey> = recs
                 .into_iter()
                 .map(|rec| {
                     if rec.has_mutating_bytes() {

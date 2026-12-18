@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! View Tab 4: Virtualized Raw Frames Table + Wireshark-style Colorized Hex & ASCII Dissector.
 
+use std::sync::Arc;
+
 use egui::{CornerRadius, Margin, RichText, Sense, Stroke, Ui};
-use wifi_core::{Band, FrameKind, FrameSubtype, ParsedFrame, parse_80211_frame};
+use wifi_core::{Band, FcsFilterMode, FrameKind, FrameSubtype, ParsedFrame, parse_80211_frame};
 
 use crate::state::{RadAirState, SelectedEntity};
 use crate::theme::ThemeTokens;
 use crate::ui::help_text::MetricHelpKey;
 use crate::ui::widgets::{
-    compact_button, compact_copy_button, copy_text_with_notice, explain_banner, industrial_button,
-    status_dot_label, weighted_row,
+    compact_button, copy_text_with_notice, explain_banner, hover_copy_icon_button,
+    industrial_button, status_dot_label, weighted_row,
 };
 
 const PKT_COL_WEIGHTS: [f32; 9] = [0.45, 0.75, 0.95, 1.15, 2.35, 1.05, 0.65, 1.35, 0.45];
@@ -37,7 +39,7 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
             .on_hover_text("IEEE 802.11 MAC header bytes");
         status_dot_label(ui, "Payload / IEs", ThemeTokens::TEXT_PRIMARY)
             .on_hover_text("Management IEs or encrypted/plaintext MSDU body");
-        status_dot_label(ui, "4B FCS", ThemeTokens::STATUS_HEALTHY)
+        status_dot_label(ui, "4B FCS", ThemeTokens::ACCENT_FCS)
             .on_hover_text("4-byte CRC-32 Frame Check Sequence trailer");
     });
     ui.add_space(6.0);
@@ -53,10 +55,10 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
         return;
     }
 
-    // 2. Column Headers (9 proportionally weighted columns)
-    egui::Frame::new()
-        .fill(ThemeTokens::BG_ELEVATED)
-        .stroke(Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE))
+    // 2. Column Headers (9 proportionally weighted columns, borderless tonal strip)
+    let pkt_hdr_resp = egui::Frame::new()
+        .fill(ThemeTokens::BG_CANVAS)
+        .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::ZERO)
         .inner_margin(Margin::symmetric(8, 5))
         .show(ui, |ui| {
@@ -77,7 +79,13 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                     pkt_hdr(col_ui, title);
                 }
             });
-        });
+        })
+        .response;
+    ui.painter().hline(
+        pkt_hdr_resp.rect.x_range(),
+        pkt_hdr_resp.rect.bottom(),
+        Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE),
+    );
 
     if state
         .selected_packet_idx
@@ -212,7 +220,9 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                     }
                 });
 
-                let fill = if is_selected {
+                let ctx_open = resp.context_menu_opened();
+                let is_active_row = is_selected || ctx_open;
+                let fill = if is_active_row {
                     ThemeTokens::ACCENT_PRIMARY.gamma_multiply(0.16)
                 } else if resp.hovered() {
                     ThemeTokens::BG_HOVER
@@ -223,21 +233,20 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                         ThemeTokens::STATUS_CRITICAL.gamma_multiply(0.11)
                     } else if f.retry {
                         ThemeTokens::STATUS_WARNING.gamma_multiply(0.09)
-                    } else {
+                    } else if vis_idx % 2 == 1 {
                         ThemeTokens::BG_PANEL
+                    } else {
+                        ThemeTokens::BG_CANVAS
                     }
-                } else {
+                } else if vis_idx % 2 == 1 {
                     ThemeTokens::BG_PANEL
-                };
-                let border = if is_selected {
-                    ThemeTokens::BORDER_FOCUS
                 } else {
-                    ThemeTokens::BORDER_HAIRLINE
+                    ThemeTokens::BG_CANVAS
                 };
 
-                egui::Frame::new()
+                let row_frame = egui::Frame::new()
                     .fill(fill)
-                    .stroke(Stroke::new(1.0_f32, border))
+                    .stroke(Stroke::NONE)
                     .corner_radius(CornerRadius::ZERO)
                     .inner_margin(Margin::symmetric(8, 3))
                     .show(ui, |ui| {
@@ -434,7 +443,18 @@ pub fn show(ui: &mut Ui, state: &mut RadAirState) {
                             }
                             _ => {}
                         });
-                    });
+                    })
+                    .response;
+                if is_active_row {
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_max(
+                            row_frame.rect.min,
+                            egui::pos2(row_frame.rect.min.x + 2.0, row_frame.rect.max.y),
+                        ),
+                        CornerRadius::ZERO,
+                        ThemeTokens::ACCENT_PRIMARY,
+                    );
+                }
 
                 if resp.clicked() {
                     pending_selection = Some(raw_idx);
@@ -556,7 +576,7 @@ impl FrameSpans {
                 if self.bad_fcs {
                     ThemeTokens::STATUS_CRITICAL
                 } else {
-                    ThemeTokens::STATUS_HEALTHY
+                    ThemeTokens::ACCENT_FCS
                 },
                 "4-byte FCS (CRC-32)",
             )
@@ -701,33 +721,71 @@ fn tree_kv(ui: &mut Ui, label: &str, val: &str) {
     );
 }
 
+#[derive(Clone)]
+struct CachedHexDissector {
+    trace_epoch: u64,
+    abs_pkt_idx: u64,
+    fcs_mode: FcsFilterMode,
+    ts_us: u64,
+    data: Arc<[u8]>,
+    parsed: Option<ParsedFrame>,
+    spans: FrameSpans,
+}
+
 fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel_h: f32) {
     let Some(raw_idx) = state.selected_packet_idx else {
         return;
     };
-    let prev_ampdu = prev_valid_ampdu_ref(state, raw_idx);
-    let Some((ts_us, data, _)) = state.raw_packets.get(raw_idx) else {
-        return;
+    let packet_key = (
+        state.trace_epoch,
+        state.dropped_raw_packets.saturating_add(raw_idx as u64),
+    );
+    let dissector_cache_id = ui.make_persistent_id("radair_hex_dissector_cache");
+    let cached = ui
+        .data(|d| d.get_temp::<CachedHexDissector>(dissector_cache_id))
+        .filter(|c| {
+            c.trace_epoch == packet_key.0
+                && c.abs_pkt_idx == packet_key.1
+                && c.fcs_mode == state.fcs_mode
+        });
+    let entry = if let Some(hit) = cached {
+        hit
+    } else {
+        let prev_ampdu = prev_valid_ampdu_ref(state, raw_idx);
+        let Some((ts_us, raw, _)) = state.raw_packets.get(raw_idx) else {
+            return;
+        };
+        let data: Arc<[u8]> = Arc::from(raw.as_slice());
+        let ts_us = *ts_us;
+        let parsed = parse_80211_frame(&data, ts_us, prev_ampdu).ok();
+        let spans = compute_frame_spans(&data, parsed.as_ref());
+        let built = CachedHexDissector {
+            trace_epoch: packet_key.0,
+            abs_pkt_idx: packet_key.1,
+            fcs_mode: state.fcs_mode,
+            ts_us,
+            data,
+            parsed,
+            spans,
+        };
+        ui.data_mut(|d| d.insert_temp(dissector_cache_id, built.clone()));
+        built
     };
-    let data = data.clone();
-    let ts_us = *ts_us;
-    let parsed = parse_80211_frame(&data, ts_us, prev_ampdu).ok();
-    let spans = compute_frame_spans(&data, parsed.as_ref());
+    let data = &entry.data;
+    let ts_us = entry.ts_us;
+    let parsed = &entry.parsed;
+    let spans = &entry.spans;
 
     let cached_meta = state.packet_meta_at(raw_idx);
     let needs_decrypt = parsed
         .as_ref()
         .is_some_and(|f| f.protected && f.kind == FrameKind::Data);
     let decrypted_payload = if needs_decrypt {
-        state.cached_decrypted_packet(raw_idx, &data).cloned()
+        state.cached_decrypted_packet(raw_idx, data).cloned()
     } else {
         None
     };
 
-    let packet_key = (
-        state.trace_epoch,
-        state.dropped_raw_packets.saturating_add(raw_idx as u64),
-    );
     let sel_id = ui.make_persistent_id(("pkt_byte_sel", packet_key));
     let mut selected_range = ui
         .data(|d| d.get_temp::<Option<(usize, usize)>>(sel_id))
@@ -735,9 +793,9 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
         .filter(|&(s, e)| s < e && e <= data.len());
 
     let inner_h = (panel_h - 16.0).max(40.0);
-    egui::Frame::new()
+    let dis_resp = egui::Frame::new()
         .fill(ThemeTokens::BG_INPUT)
-        .stroke(Stroke::new(1.0_f32, ThemeTokens::BORDER_STRONG))
+        .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::ZERO)
         .inner_margin(Margin::same(8))
         .show(ui, |ui| {
@@ -750,7 +808,7 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
                     raw_idx + 1,
                     data.len(),
                 );
-                if let Some(ref f) = parsed {
+                if let Some(f) = parsed {
                     let seq_str = f
                         .sequence_number
                         .map(|s| format!("Seq {s}"))
@@ -800,7 +858,7 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
                         .on_hover_text("Copy raw frame hex dump to clipboard")
                         .clicked()
                     {
-                        let hex_dump = format_hex_bytes(&data);
+                        let hex_dump = format_hex_bytes(data);
                         copy_text_with_notice(
                             ui.ctx(),
                             &mut state.status_notice,
@@ -855,7 +913,7 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
                                     &mut selected_range,
                                     |ui, _| {
                                         tree_kv(ui, "Arrival Time", &format!("+{rel_s:.6} s"));
-                                        if let Some(ref f) = parsed {
+                                        if let Some(f) = parsed {
                                             let disp_us = cached_meta
                                                 .map(|m| m.airtime_total_us)
                                                 .unwrap_or(f.airtime.total_us);
@@ -878,7 +936,7 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
                                     },
                                 );
 
-                                if let Some(ref f) = parsed {
+                                if let Some(f) = parsed {
                                     let rt_len = spans.radiotap.1 - spans.radiotap.0;
                                     layer_node(
                                         ui,
@@ -959,14 +1017,25 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
                                                 "Type / Subtype",
                                                 &format!("{} / {}", f.kind.label(), f.subtype.label()),
                                             );
-                                            tree_kv(
-                                                ui,
-                                                "Flags",
-                                                &format!(
-                                                    "Retry={} Protected={} ToDS={} FromDS={}",
-                                                    f.retry, f.protected, f.to_ds, f.from_ds
-                                                ),
-                                            );
+                                            let mut active_flags = Vec::new();
+                                            if f.retry {
+                                                active_flags.push("Retry");
+                                            }
+                                            if f.protected {
+                                                active_flags.push("Protected");
+                                            }
+                                            if f.to_ds {
+                                                active_flags.push("ToDS");
+                                            }
+                                            if f.from_ds {
+                                                active_flags.push("FromDS");
+                                            }
+                                            let flags_txt = if active_flags.is_empty() {
+                                                "None".to_owned()
+                                            } else {
+                                                active_flags.join(" · ")
+                                            };
+                                            tree_kv(ui, "Flags", &flags_txt);
                                             if let Some(ra) = f.receiver {
                                                 tree_kv(ui, "Receiver (RA)", &ra.to_string());
                                             }
@@ -1118,14 +1187,21 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
                                                 if let Some((ref pt_bytes, ref pt_summary, cipher_label)) =
                                                     decrypted_payload
                                                 {
+                                                    let pt_row_hovered = ui.rect_contains_pointer(
+                                                        egui::Rect::from_min_size(
+                                                            ui.cursor().min,
+                                                            egui::vec2(ui.available_width(), 22.0),
+                                                        ),
+                                                    );
                                                     ui.horizontal_wrapped(|ui| {
                                                         status_dot_label(
                                                             ui,
                                                             &format!("Decrypted ({cipher_label})"),
                                                             ThemeTokens::STATUS_HEALTHY,
                                                         );
-                                                        if compact_copy_button(
+                                                        if hover_copy_icon_button(
                                                             ui,
+                                                            pt_row_hovered,
                                                             "Copy decrypted plaintext hex to clipboard",
                                                         ) {
                                                             let pt_hex = format_hex_bytes(pt_bytes);
@@ -1325,7 +1401,13 @@ fn show_hex_dissector(ui: &mut Ui, state: &mut RadAirState, first_ts: u64, panel
                     },
                 );
             });
-        });
+        })
+        .response;
+    ui.painter().hline(
+        dis_resp.rect.x_range(),
+        dis_resp.rect.top(),
+        Stroke::new(1.0_f32, ThemeTokens::BORDER_HAIRLINE),
+    );
 
     ui.data_mut(|d| d.insert_temp(sel_id, selected_range));
 }

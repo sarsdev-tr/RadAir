@@ -327,14 +327,14 @@ pub fn unix_to_iso_week(unix_s: u64) -> String {
     let day = unix_s / 86_400;
     let dow = day_of_week_mon0(unix_s);
     // Thursday of current ISO week determines ISO week year cleanly.
-    let thursday_day = (day as i64 + 3 - i64::from(dow)).max(0) as u64;
-    let (iso_year, _, _) = unix_to_utc_ymd(thursday_day * 86_400);
+    let thursday_day = day.saturating_add(3).saturating_sub(u64::from(dow));
+    let (iso_year, _, _) = unix_to_utc_ymd(thursday_day.saturating_mul(86_400));
     // Jan 4 is always in ISO week 1.
     let mut dec_day = thursday_day;
     let mut week = 1u32;
     while dec_day > 0 {
         let prev = dec_day.saturating_sub(7);
-        let (prev_year, _, _) = unix_to_utc_ymd(prev * 86_400);
+        let (prev_year, _, _) = unix_to_utc_ymd(prev.saturating_mul(86_400));
         if prev_year != iso_year {
             break;
         }
@@ -510,83 +510,127 @@ pub fn execute_sensor(args: &SensorCliArgs) -> Result<String, String> {
     let limit = args.max_intervals.unwrap_or(1);
 
     if let Some(ref src) = args.replay_trace {
-        let mut analyzer = CaptureAnalyzer::new(FcsFilterMode::AcceptValidOnly);
-        analyzer.policy = ObservationPolicy::from_profile(args.policy);
-        let interval_us = args.interval_s.saturating_mul(1_000_000).max(1);
-        let mut windows = BTreeMap::<u64, wifi_core::VendorIeMutationTracker>::new();
-        let mut ingest = |ts_us: u64, data: &[u8]| {
-            let origin = analyzer.store.first_ts_us.unwrap_or(ts_us);
-            let idx = ts_us.saturating_sub(origin) / interval_us;
-            if idx < limit {
-                let tracker = windows.entry(idx).or_default();
-                std::mem::swap(tracker, &mut analyzer.vendor_tracker);
-                analyzer.ingest_radiotap_packet(data, ts_us);
-                std::mem::swap(tracker, &mut analyzer.vendor_tracker);
-            } else {
-                analyzer.ingest_radiotap_packet(data, ts_us);
-            }
-            // Match the retention horizon of the snapshot used for the other metrics.
-            if let Some((&oldest, _)) = analyzer.store.buckets().first_key_value() {
-                let first_window =
-                    oldest.saturating_mul(analyzer.store.bucket_duration_us) / interval_us;
-                while windows
-                    .first_key_value()
-                    .is_some_and(|(&i, _)| i < first_window)
-                {
-                    windows.pop_first();
-                }
-            }
-        };
-        if src == "--sample" {
-            wifi_core::visit_capture_reader(
-                std::io::Cursor::new(generate_sample_pcapng_bytes()),
-                ingest,
-            )
-            .map_err(|e| format!("Failed loading sample capture: {e}"))?;
-        } else {
-            let path = Path::new(src);
-            offline::read_file_packets(
-                path,
-                |ts_us, data| {
-                    ingest(ts_us, &data);
-                    true
-                },
-                |_| {},
-            )
-            .map_err(|e| format!("{}: {}", e.what_happened, e.why_it_happened))?;
-            if let Ok(segs) = offline::read_dwell_csv(&offline::dwell_sidecar_path(path)) {
-                analyzer.set_dwell_segments(segs);
-            }
+        if limit == 0 {
+            return Ok(format!(
+                "Sensor replay completed: wrote 0 interval summary record(s) into {}.\n",
+                args.out_dir.display()
+            ));
         }
         let replay = Path::new(src);
         let sidecar = offline::dwell_sidecar_path(replay);
+        let all_dwells = if src == "--sample" {
+            Vec::new()
+        } else {
+            offline::read_dwell_csv(&sidecar).unwrap_or_default()
+        };
         let inputs: &[&Path] = if src == "--sample" {
             &[]
         } else {
             &[replay, &sidecar]
         };
+
+        let make_analyzer = |win_start_ts: Option<u64>, interval_us: u64| -> CaptureAnalyzer {
+            let mut az = CaptureAnalyzer::new(FcsFilterMode::AcceptValidOnly);
+            az.policy = ObservationPolicy::from_profile(args.policy);
+            if !all_dwells.is_empty() {
+                if let Some(ws) = win_start_ts {
+                    let we = ws.saturating_add(interval_us);
+                    let scoped: Vec<_> = all_dwells
+                        .iter()
+                        .filter(|s| s.end_ts_us > ws && s.start_ts_us < we)
+                        .cloned()
+                        .collect();
+                    az.set_dwell_segments(scoped);
+                } else {
+                    az.set_dwell_segments(all_dwells.clone());
+                }
+            }
+            az
+        };
+
+        let interval_us = args.interval_s.saturating_mul(1_000_000).max(1);
+        let mut origin_us: Option<u64> = None;
+        let mut cur_idx = 0u64;
+        let mut analyzer = make_analyzer(None, interval_us);
         let mut last_pruned_day: Option<(i64, u32, u32)> = None;
-        for idx in 0..limit {
-            analyzer.vendor_tracker = windows.remove(&idx).unwrap_or_default();
+        let mut flush_err: Option<String> = None;
+
+        let flush_window = |idx: u64,
+                            az: &CaptureAnalyzer,
+                            last_pruned_day: &mut Option<(i64, u32, u32)>,
+                            windows_written: &mut u64|
+         -> Result<(), String> {
             let win_s = base_ts.saturating_add(idx.saturating_mul(args.interval_s));
-            let start_us = idx.saturating_mul(interval_us);
-            let end_us = (idx + 1).saturating_mul(interval_us).saturating_sub(1);
             let _ = append_sensor_summary_jsonl(
                 &args.out_dir,
                 win_s,
                 args.interval_s,
-                &analyzer,
-                Some((start_us, end_us)),
+                az,
+                None,
                 inputs,
             )?;
-            maybe_prune_sensor_logs(
-                &args.out_dir,
-                win_s,
-                args.max_days,
+            maybe_prune_sensor_logs(&args.out_dir, win_s, args.max_days, last_pruned_day, inputs);
+            *windows_written += 1;
+            Ok(())
+        };
+
+        let mut process_packet = |ts_us: u64, data: &[u8]| -> bool {
+            if cur_idx >= limit || flush_err.is_some() {
+                return false;
+            }
+            let origin = *origin_us.get_or_insert(ts_us);
+            let idx = ts_us.saturating_sub(origin) / interval_us;
+            while cur_idx < idx && cur_idx < limit {
+                if let Err(e) = flush_window(
+                    cur_idx,
+                    &analyzer,
+                    &mut last_pruned_day,
+                    &mut windows_written,
+                ) {
+                    flush_err = Some(e);
+                    return false;
+                }
+                cur_idx += 1;
+                if cur_idx < limit {
+                    let ws = origin.saturating_add(cur_idx.saturating_mul(interval_us));
+                    analyzer = make_analyzer(Some(ws), interval_us);
+                }
+            }
+            if cur_idx >= limit {
+                return false;
+            }
+            analyzer.ingest_radiotap_packet(data, ts_us);
+            true
+        };
+
+        if src == "--sample" {
+            wifi_core::visit_capture_reader(
+                std::io::Cursor::new(generate_sample_pcapng_bytes()),
+                |ts_us, data| {
+                    let _ = process_packet(ts_us, data);
+                },
+            )
+            .map_err(|e| format!("Failed loading sample capture: {e}"))?;
+        } else {
+            offline::read_file_packets(replay, |ts_us, data| process_packet(ts_us, &data), |_| {})
+                .map_err(|e| format!("{}: {}", e.what_happened, e.why_it_happened))?;
+        }
+
+        if let Some(err) = flush_err {
+            return Err(err);
+        }
+        while cur_idx < limit {
+            flush_window(
+                cur_idx,
+                &analyzer,
                 &mut last_pruned_day,
-                inputs,
-            );
-            windows_written += 1;
+                &mut windows_written,
+            )?;
+            cur_idx += 1;
+            if cur_idx < limit {
+                let ws = origin_us.map(|o| o.saturating_add(cur_idx.saturating_mul(interval_us)));
+                analyzer = make_analyzer(ws, interval_us);
+            }
         }
         return Ok(format!(
             "Sensor replay completed: wrote {windows_written} interval summary record(s) into {}.\n",
@@ -769,7 +813,11 @@ pub fn execute_trend(args: &TrendCliArgs) -> Result<String, String> {
                 skipped_lines += 1;
                 continue;
             };
-            let ts = ts.max(0.0) as u64;
+            if !(0.0..=253_402_300_799.0).contains(&ts) {
+                skipped_lines += 1;
+                continue;
+            }
+            let ts = ts as u64;
             let pkts = pkts.max(0.0) as u64;
             let busy = json_num(obj, "busiest_util_pct").unwrap_or(0.0);
             let retry = json_num(obj, "overall_retry_pct").unwrap_or(0.0);
@@ -1598,6 +1646,66 @@ mod tests {
         .expect("trend json");
         assert!(trend_json.contains("\"skipped_lines\": 3"));
         assert!(trend_json.contains("\"total_wids_alerts\":"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sensor_replay_preserves_early_intervals_past_one_hour_and_trend_skips_extreme_ts() {
+        let dir =
+            std::env::temp_dir().join(format!("radair_sensor_long_replay_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let trace_path = dir.join("long.pcapng");
+        let out_dir = dir.join("logs");
+
+        let mut rt = vec![0u8, 0, 8, 0, 0, 0, 0, 0];
+        rt.extend_from_slice(&[0xD4, 0x00, 0x00, 0x00, 0x02, 0, 0, 0, 0, 1]);
+        let pkts = [
+            (5_000_000u64, rt.as_slice()),
+            (65_000_000u64, rt.as_slice()),
+            (4_000_000_000u64, rt.as_slice()),
+        ];
+        wifi_capture::offline::export_packet_slices_to_pcapng(&trace_path, pkts).unwrap();
+
+        let args = parse_sensor_args(&[
+            "--replay".into(),
+            trace_path.to_string_lossy().into_owned(),
+            "--interval".into(),
+            "60".into(),
+            "--max-intervals".into(),
+            "2".into(),
+            "--out".into(),
+            out_dir.to_string_lossy().into_owned(),
+            "--deterministic".into(),
+        ])
+        .unwrap();
+        execute_sensor(&args).unwrap();
+
+        let log_path = out_dir.join("radair_sensor_1970-01-01.jsonl");
+        let mut content = std::fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("\"total_packets\":1"));
+        assert!(lines[1].contains("\"total_packets\":1"));
+
+        // Corrupt 1e20 timestamp must be skipped cleanly instead of overflowing into 1970-W01.
+        content.push_str("{\"window_start_unix_s\":1e20,\"total_packets\":99}\n");
+        std::fs::write(&log_path, content).unwrap();
+        let trend_weekly = execute_trend(
+            &parse_trend_args(&[
+                out_dir.to_string_lossy().into_owned(),
+                "--period".into(),
+                "weekly".into(),
+                "--format".into(),
+                "json".into(),
+                "--deterministic".into(),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(trend_weekly.contains("\"skipped_lines\": 1"));
+        assert!(trend_weekly.contains("\"total_packets\":2"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

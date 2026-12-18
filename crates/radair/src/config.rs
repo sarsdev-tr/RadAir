@@ -76,7 +76,10 @@ impl RadAirConfig {
             {
                 return PathBuf::from(dir).join("RadAir").join("ring_captures");
             }
-            std::env::temp_dir().join(format!("radair-ring-{}", std::process::id()))
+            if let Ok(dir) = tempfile::Builder::new().prefix("radair-ring-").tempdir() {
+                return dir.keep();
+            }
+            std::env::temp_dir().join("radair-ring-fallback")
         }
         #[cfg(not(windows))]
         {
@@ -94,32 +97,104 @@ impl RadAirConfig {
                     .join("radair")
                     .join("ring_captures");
             }
-            std::env::temp_dir().join(format!("radair-ring-{}", std::process::id()))
+            if let Ok(dir) = tempfile::Builder::new().prefix("radair-ring-").tempdir() {
+                return dir.keep();
+            }
+            std::env::temp_dir().join("radair-ring-fallback")
         }
     }
 
     /// Loads config from `path`, returning an optional user-facing warning if an existing file
     /// could not be read or parsed.
     pub fn load_from_path_with_warning(path: &Path) -> (Self, Option<String>) {
-        if !path.exists() {
-            return (Self::default(), None);
-        }
-        let raw = match std::fs::read_to_string(path) {
-            Ok(raw) => raw,
+        const MAX_CONFIG_BYTES: u64 = 1_048_576;
+        let meta = match path.symlink_metadata() {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return (Self::default(), None);
+            }
             Err(err) => {
                 let cfg = Self {
                     loaded_from_corrupt: true,
                     ..Self::default()
                 };
                 let msg = format!(
-                    "Could not read config {} ({err}); using defaults without overwriting existing file.",
+                    "Could not inspect config {} ({err}); using defaults without overwriting existing file.",
                     path.display()
                 );
                 return (cfg, Some(msg));
             }
         };
+        if meta.file_type().is_symlink() {
+            match path.metadata() {
+                Ok(target_meta) if !target_meta.is_file() => {
+                    let cfg = Self {
+                        loaded_from_corrupt: true,
+                        ..Self::default()
+                    };
+                    let msg = format!(
+                        "Config symlink {} does not point to a regular file; using defaults without overwriting.",
+                        path.display()
+                    );
+                    return (cfg, Some(msg));
+                }
+                Err(err) => {
+                    let cfg = Self {
+                        loaded_from_corrupt: true,
+                        ..Self::default()
+                    };
+                    let msg = format!(
+                        "Config symlink {} is unreadable or dangling ({err}); using defaults without overwriting.",
+                        path.display()
+                    );
+                    return (cfg, Some(msg));
+                }
+                Ok(_) => {}
+            }
+        } else if !meta.is_file() {
+            let cfg = Self {
+                loaded_from_corrupt: true,
+                ..Self::default()
+            };
+            let msg = format!(
+                "Config path {} is not a regular file; using defaults without overwriting.",
+                path.display()
+            );
+            return (cfg, Some(msg));
+        }
+
+        let mut raw = String::new();
+        let read_res = (|| -> std::io::Result<()> {
+            use std::io::Read;
+            let file = std::fs::File::open(path)?;
+            let mut limited = file.take(MAX_CONFIG_BYTES + 1);
+            limited.read_to_string(&mut raw)?;
+            if raw.len() as u64 > MAX_CONFIG_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "config exceeds 1 MiB limit",
+                ));
+            }
+            Ok(())
+        })();
+        if let Err(err) = read_res {
+            let cfg = Self {
+                loaded_from_corrupt: true,
+                ..Self::default()
+            };
+            let msg = format!(
+                "Could not read config {} ({err}); using defaults without overwriting existing file.",
+                path.display()
+            );
+            return (cfg, Some(msg));
+        }
         match toml::from_str::<Self>(&raw) {
-            Ok(cfg) => (cfg, None),
+            Ok(mut cfg) => {
+                Self::dedup_recent_files_in(&mut cfg.recent_files);
+                cfg.recent_files.truncate(MAX_RECENT_FILES);
+                cfg.saved_remote_sensors.truncate(MAX_SAVED_SENSORS);
+                (cfg, None)
+            }
             Err(err) => {
                 let cfg = Self {
                     loaded_from_corrupt: true,
@@ -148,17 +223,17 @@ impl RadAirConfig {
     /// Saves config to `path`, creating parent directories as needed via atomic temp-write/rename
     /// with restrictive `0700`/`0600` Unix permissions to protect saved credentials.
     pub fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            #[cfg(unix)]
-            let existed = parent.exists();
-            std::fs::create_dir_all(parent)?;
-            #[cfg(unix)]
-            if !existed {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-            }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        #[cfg(unix)]
+        let existed = parent.exists();
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        if !existed {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
         }
         let body = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
@@ -166,30 +241,22 @@ impl RadAirConfig {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("config.toml");
-        let tmp_name = format!(".{fname}.tmp.{}", std::process::id());
-        let tmp_path = path.with_file_name(tmp_name);
+        let mut tmp = tempfile::Builder::new()
+            .prefix(&format!(".{fname}.tmp."))
+            .tempfile_in(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tmp.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
         {
             use std::io::Write;
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut file = opts.open(&tmp_path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-            }
-            file.write_all(body.as_bytes())?;
-            file.flush()?;
+            tmp.as_file_mut().write_all(body.as_bytes())?;
+            tmp.as_file_mut().flush()?;
+            tmp.as_file().sync_all()?;
         }
-        if let Err(err) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
-        }
+        tmp.persist(path).map_err(|e| e.error)?;
         Ok(())
     }
 
@@ -207,8 +274,10 @@ impl RadAirConfig {
         if cfg!(test) {
             return;
         }
-        if let Some(path) = Self::default_config_path() {
-            let _ = self.save_to_path_if_safe(&path);
+        if let Some(path) = Self::default_config_path()
+            && let Err(err) = self.save_to_path_if_safe(&path)
+        {
+            eprintln!("Warning: could not save config {}: {err}", path.display());
         }
     }
 
@@ -226,12 +295,37 @@ impl RadAirConfig {
         policy
     }
 
+    fn normalize_recent_key(path_str: &str) -> String {
+        let trimmed = path_str.trim();
+        let norm = std::fs::canonicalize(trimmed)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| trimmed.to_owned());
+        #[cfg(windows)]
+        {
+            norm.to_ascii_lowercase()
+        }
+        #[cfg(not(windows))]
+        {
+            norm
+        }
+    }
+
+    fn dedup_recent_files_in(list: &mut Vec<String>) {
+        let mut seen = std::collections::BTreeSet::new();
+        list.retain(|item| {
+            let trimmed = item.trim();
+            !trimmed.is_empty() && seen.insert(Self::normalize_recent_key(trimmed))
+        });
+    }
+
     pub fn record_recent_file(&mut self, path_str: &str) {
         let trimmed = path_str.trim();
         if trimmed.is_empty() {
             return;
         }
-        self.recent_files.retain(|p| p != trimmed);
+        let target_key = Self::normalize_recent_key(trimmed);
+        self.recent_files
+            .retain(|p| Self::normalize_recent_key(p) != target_key);
         self.recent_files.insert(0, trimmed.to_owned());
         self.recent_files.truncate(MAX_RECENT_FILES);
     }
@@ -333,5 +427,41 @@ mod tests {
         assert_eq!(dir_mode, 0o700);
         assert_eq!(file_mode, 0o600);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_dangling_symlink_does_not_overwrite_or_delete_link() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("missing_config.toml");
+        let link = dir.path().join("config.toml");
+        symlink(&target, &link).unwrap();
+
+        let (cfg, warn) = RadAirConfig::load_from_path_with_warning(&link);
+        assert!(cfg.loaded_from_corrupt);
+        assert!(warn.is_some());
+        assert!(!cfg.save_to_path_if_safe(&link).unwrap());
+        assert!(link.is_symlink());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn config_rejects_oversized_file_and_truncates_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.toml");
+        let padding = "# ".to_owned() + &"a".repeat(1_050_000);
+        std::fs::write(&big, padding).unwrap();
+        let (cfg, warn) = RadAirConfig::load_from_path_with_warning(&big);
+        assert!(cfg.loaded_from_corrupt);
+        assert!(warn.is_some());
+
+        let many = dir.path().join("many.toml");
+        let files: Vec<String> = (0..25).map(|i| format!("\"/tmp/f{i}.pcapng\"")).collect();
+        std::fs::write(&many, format!("recent_files = [{}]\n", files.join(", "))).unwrap();
+        let (loaded, warn2) = RadAirConfig::load_from_path_with_warning(&many);
+        assert!(warn2.is_none());
+        assert_eq!(loaded.recent_files.len(), MAX_RECENT_FILES);
     }
 }
